@@ -212,14 +212,12 @@ exchange_store_settle :: proc(store: ^Exchange_Store) {
 	store.oldest = kept
 
 	if kept != nil {
-		budget.arena_wipe(&store.arena, kept)
 		budget.arena_release_before(&store.arena, kept)
 		return
 	}
 
 	assert(store.held == 0 && store.chunks == 0 && store.waits == 0)
 	store.newest = nil
-	budget.arena_wipe(&store.arena)
 
 	if store.ended {
 		budget.arena_destroy(&store.arena)

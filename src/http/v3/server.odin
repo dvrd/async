@@ -2,7 +2,6 @@ package http3
 
 import "base:intrinsics"
 import "base:runtime"
-import "base:sanitizer"
 import "core:crypto"
 import "shared:async/tls"
 import "core:fmt"
@@ -507,7 +506,7 @@ live_frame_settle :: proc(slot: ^In_Stream) {
 live_grown_free :: proc(slot: ^In_Stream) {
 	arena := slot.grown.arena
 	slot.grown = nil
-	request_memory_free(&arena)
+	budget.arena_destroy(&arena)
 }
 
 live_response_room :: proc(state: ^Live, slot: ^In_Stream, least: int) -> bool {
@@ -542,7 +541,7 @@ live_request_memory_give :: proc(state: ^Live, slot: ^In_Stream) {
 	if hold := slot.request.hold; hold != nil {
 		held_memory_keep(hold, state, slot)
 	} else {
-		request_memory_free(&slot.memory)
+		budget.arena_destroy(&slot.memory)
 	}
 
 	slot.memory = {}
@@ -575,16 +574,6 @@ live_requests_fit :: proc(state: ^Live) -> bool {
 	}
 
 	return true
-}
-
-request_memory_free :: proc(arena: ^budget.Arena) {
-	for block := arena.first; block != nil; block = block.next {
-		octets := (cast([^]u8)block)[budget.ARENA_BLOCK_HEADER:block.bytes]
-		sanitizer.address_unpoison(octets)
-		crypto.zero_explicit(raw_data(octets), len(octets))
-	}
-
-	budget.arena_destroy(arena)
 }
 
 request_tally :: proc(r: ^Server_Request) -> ^budget.Block_Tally {
@@ -652,7 +641,7 @@ held_memory_give :: proc(hold: ^Held_Memory) {
 		held_memory_forget(hold)
 	}
 
-	request_memory_free(&hold.arena)
+	budget.arena_destroy(&hold.arena)
 	hold^ = {}
 }
 

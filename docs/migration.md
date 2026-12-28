@@ -151,6 +151,13 @@ A handler that returns `.Done` may free its exchange. In two cases the server us
 - A chunk of a streamed answer cannot be made from it, because the exchange may outlive the request. `request_storage_allocator(r)` gives memory that stays until it is freed.
 - **Hosts check:** a handler that keeps such memory past its request over HTTP/2 or HTTP/3, or takes more of it, uses its own allocator. Saba and surf call neither procedure.
 
+### Nothing of a request is left in memory that another connection gets
+
+The server overwrites the memory of a request or a connection with zeros before it hands the memory to the next one, so that a defect that reads too far cannot show one client what another sent. Two places were missed: over HTTP/1.1 the request's arena (what `request_allocator` gives, so whatever a handler put there), and over HTTP/2 the memory of the connection, whose header tables hold cookies. Both are wiped now, as far as they were used. No way to read such memory is known.
+
+- For a host that keeps an arena of its own (`shared:async/budget`): an arena wipes every block it gives back, up to the furthest octet it ever handed out of it. `arena_wipe` is gone; a call to it before `arena_destroy` or `arena_clear` can be dropped.
+- `arena_alloc_rest` takes the most octets the caller has a use for.
+
 ### An HTTP/1.1 client that reads nothing is disconnected
 
 `write_timeout` (5 s) ends a connection whose client takes nothing of its answer. Over TLS it did not. The server saw the timeout pass and closed the connection politely, which waits until the socket takes what is left, and that wait had no limit. A client that asked for more than its socket holds and never read it kept its connection and all it held for as long as it wanted. Every server begun with `server_begin` since v0.14.0 has this hole. In a measurement 20 of 20 such connections were still open after 60 s. Now none is after 10 s.

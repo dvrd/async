@@ -2204,7 +2204,6 @@ h3_record_new :: proc(l: ^H3_Server, tally: ^budget.Block_Tally = nil) -> ^H3_Re
 
 h3_record_arena_free :: proc(rec: ^H3_Record) {
 	arena := rec._arena
-	budget.arena_wipe(&arena)
 	budget.arena_destroy(&arena)
 }
 

@@ -4334,7 +4334,6 @@ h2_server_stream_unpin :: proc(st: ^H2_Server_Stream) {
 
 	assert(st.store == nil || st.store.arena.pool == nil, "an answer outlives its request")
 	arena := st.arena
-	budget.arena_wipe(&arena)
 	budget.arena_destroy(&arena)
 }
 

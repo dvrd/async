@@ -33,6 +33,7 @@ Arena_Stats :: struct {
 Arena_Block :: struct {
 	next:  ^Arena_Block,
 	bytes: int,
+	used:  int,
 	large: bool,
 }
 
@@ -80,17 +81,18 @@ arena_clear :: proc(arena: ^Arena) {
 	arena_release_after(arena, nil)
 }
 
-arena_wipe :: proc(arena: ^Arena, until: rawptr = nil) {
-	for block := arena.first; block != nil; block = block.next {
-		if until != nil && arena_block_holds(block, until) do break
-		end := arena.offset if block == arena.current else block.bytes
-
-		assert(end >= ARENA_BLOCK_HEADER)
-		assert(end <= block.bytes)
-		used := (cast([^]u8)block)[ARENA_BLOCK_HEADER:end]
-		sanitizer.address_unpoison(used)
-		mem.zero_slice(used)
+arena_note_used :: proc(arena: ^Arena) {
+	if block := arena.current; block != nil {
+		assert(arena.offset >= ARENA_BLOCK_HEADER && arena.offset <= block.bytes)
+		block.used = max(block.used, arena.offset)
 	}
+}
+
+arena_block_wipe :: proc(block: ^Arena_Block) {
+	used := (cast([^]u8)block)[ARENA_BLOCK_HEADER:block.used]
+	sanitizer.address_unpoison(used)
+	mem.zero_slice(used)
+	block.used = ARENA_BLOCK_HEADER
 }
 
 arena_block_holds :: proc(block: ^Arena_Block, memory: rawptr) -> bool {
@@ -108,6 +110,7 @@ arena_unseed :: proc(arena: ^Arena) -> [^]u8 {
 	}
 
 	arena_release_after(arena, first)
+	arena_block_wipe(first)
 	bytes := first.bytes
 	assert(bytes == arena.pool.block_bytes)
 	arena.first, arena.current, arena.offset, arena.last = nil, nil, 0, nil
@@ -186,8 +189,9 @@ arena_alloc_rest :: proc(
 	arena: ^Arena,
 	least: int,
 	alignment: int = mem.DEFAULT_ALIGNMENT,
+	most: int = max(int),
 ) -> ([]u8, Error) {
-	if least < 1 || alignment < 1 || alignment > BLOCK_ALIGNMENT {
+	if least < 1 || most < least || alignment < 1 || alignment > BLOCK_ALIGNMENT {
 		return nil, Allocator_Error.Invalid_Argument
 	}
 
@@ -195,7 +199,7 @@ arena_alloc_rest :: proc(
 		if error := arena_grow(arena, least, alignment); error != nil do return nil, error
 	}
 
-	rest := arena_bump(arena, arena_room(arena, alignment), alignment)
+	rest := arena_bump(arena, min(arena_room(arena, alignment), most), alignment)
 	assert(len(rest) >= least)
 	arena.last = raw_data(rest)
 
@@ -242,7 +246,8 @@ arena_store :: proc(
 
 	for len(left) > 0 {
 		least := len(left) if len(left) <= room else ARENA_PIECE_LEAST
-		storage, failed := arena_alloc_rest(arena, header + least, align_of(Arena_Piece))
+		most := header + len(left)
+		storage, failed := arena_alloc_rest(arena, header + least, align_of(Arena_Piece), most)
 
 		if failed != nil {
 			arena_rewind(arena, mark)
@@ -250,7 +255,6 @@ arena_store :: proc(
 			return {}, failed
 		}
 
-		storage = arena_trim(arena, storage, min(len(storage), header + len(left)))
 		mem.zero_slice(storage[:header])
 		piece := cast(^Arena_Piece)raw_data(storage)
 		piece.data = storage[header:]
@@ -326,6 +330,7 @@ arena_grow :: proc(arena: ^Arena, size, alignment: int) -> Error {
 	block, error := arena_take_block(arena, ARENA_BLOCK_HEADER + size)
 
 	if error != nil do return error
+	arena_note_used(arena)
 	if arena.current == nil do arena.first = block
 	else do arena.current.next = block
 	arena.current, arena.offset = block, ARENA_BLOCK_HEADER
@@ -369,7 +374,7 @@ arena_charge :: proc(arena: ^Arena, bytes: int) -> Scope_Error {
 
 arena_block_begin :: proc(arena: ^Arena, storage: [^]u8, bytes: int, large: bool) -> ^Arena_Block {
 	block := cast(^Arena_Block)storage
-	block^ = { bytes = bytes, large = large }
+	block^ = { bytes = bytes, used = ARENA_BLOCK_HEADER, large = large }
 	arena_poison(block, ARENA_BLOCK_HEADER)
 	arena.stats.blocks += 1
 	arena.stats.held_bytes += u64(bytes)
@@ -445,6 +450,7 @@ arena_refused :: proc(arena: ^Arena, error: Scope_Error) {
 }
 
 arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
+	arena_note_used(arena)
 	given: ^Arena_Block
 
 	if keep == nil {
@@ -481,6 +487,7 @@ arena_give :: proc(arena: ^Arena, given: ^Arena_Block) {
 	for block != nil {
 		next := block.next
 		bytes := block.bytes
+		arena_block_wipe(block)
 		block_tally_add(arena.tally, block.large, -1)
 
 		if block.large && !pool.fixed {
@@ -560,6 +567,7 @@ arena_allocator_proc :: proc(
 }
 
 arena_pop :: proc(arena: ^Arena, memory: rawptr) {
+	arena_note_used(arena)
 	arena.offset = int(uintptr(memory) - uintptr(arena.current))
 	arena.last = nil
 	arena_poison(arena.current, arena.offset)
@@ -656,6 +664,7 @@ arena_resize :: proc(
 		start := int(uintptr(old_memory) - uintptr(arena.current))
 
 		if size <= arena.current.bytes - start {
+			arena_note_used(arena)
 			arena.offset = start + size
 			grown := (cast([^]u8)old_memory)[:size]
 

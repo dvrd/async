@@ -411,32 +411,69 @@ arena_guarded_allocator_is_an_arena_allocator_behind_its_guard :: proc(t: ^testi
 	testing.expect_value(t, gone, mem.Allocator_Error.Out_Of_Memory)
 }
 
+Arena_End :: enum {
+	Destroy,
+	Clear,
+	Reset,
+	Rewind,
+	Pop,
+	Shrink,
+	Unseed,
+}
+
 @(test)
-arena_wipe_zeroes_every_byte_handed_out :: proc(t: ^testing.T) {
-	f: Arena_Fixture
-	arena_fixture_init(&f, 256)
-	defer arena_fixture_destroy(t, &f)
-	arena: Arena
-	testing.expect_value(t, arena_init(&arena, &f.pool), Scope_Error.None)
-	defer arena_destroy(&arena)
-	first, first_error := arena_alloc(&arena, 100, 1, false)
-	testing.expect_value(t, first_error, nil)
-	second, second_error := arena_alloc(&arena, 150, 1, false)
-	testing.expect_value(t, second_error, nil)
-	testing.expect_value(t, arena.stats.blocks, 2)
-	for &b in first do b = 0xa5
-	for &b in second do b = 0x5a
-	current, offset := arena.current, arena.offset
-	arena_wipe(&arena)
-	testing.expect(t, arena.current == current, "the arena keeps its place")
-	testing.expect_value(t, arena.offset, offset)
-	testing.expect_value(t, arena.stats.blocks, 2)
-	for b in first do testing.expect_value(t, b, u8(0))
-	for b in second do testing.expect_value(t, b, u8(0))
-	empty: Arena
-	testing.expect_value(t, arena_init(&empty, &f.pool), Scope_Error.None)
-	arena_wipe(&empty)
-	testing.expect(t, empty.first == nil, "an empty arena stays empty")
+an_arena_gives_back_nothing_of_what_it_held :: proc(t: ^testing.T) {
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+
+	for way in Arena_End {
+		arena: Arena
+		assert(arena_init(&arena, &f.pool) == .None)
+		first, _ := arena_alloc(&arena, 100)
+		mark := arena_mark(&arena)
+		second, _ := arena_alloc(&arena, 3000)
+		third, _ := arena_alloc(&arena, 5000)
+		fourth, _ := arena_alloc(&arena, 3500)
+		testing.expect(t, arena.stats.blocks == 3 && arena.stats.large_blocks == 1)
+
+		for piece in ([][]u8{ first, second, third, fourth }) {
+			for &octet in piece do octet = 0xa5
+		}
+
+		#partial switch way {
+		case .Clear:
+			arena_clear(&arena)
+		case .Reset:
+			arena_reset(&arena)
+		case .Rewind:
+			arena_rewind(&arena, mark)
+		case .Pop:
+			_ = mem.free_bytes(fourth, arena_allocator(&arena))
+			testing.expect_value(t, arena.offset, ARENA_BLOCK_HEADER)
+		case .Shrink:
+			_, _ = arena_resize(&arena, raw_data(fourth), len(fourth), 10, 1, false)
+			testing.expect_value(t, arena.offset, ARENA_BLOCK_HEADER + 10)
+		case .Unseed:
+			storage := arena_unseed(&arena)
+			testing.expect(t, mem.check_zero(storage[ARENA_BLOCK_HEADER:4096]), "a kept block holds something")
+			block_give(&f.pool, storage)
+		}
+
+		arena_destroy(&arena)
+		sanitizer.address_unpoison(f.region)
+		sanitizer.address_unpoison(f.large_region)
+
+		for i in 0 ..< TALLY_BLOCKS {
+			block := f.region[i * 4096:][ARENA_BLOCK_HEADER:4096]
+			testing.expectf(t, mem.check_zero(block), "%v: a block went back with something in it", way)
+		}
+
+		for i in 0 ..< TALLY_LARGE {
+			block := f.large_region[i * 2 * 4096:][ARENA_BLOCK_HEADER:2 * 4096]
+			testing.expectf(t, mem.check_zero(block), "%v: a large block went back with something in it", way)
+		}
+	}
 }
 
 @(test)
@@ -643,7 +680,6 @@ an_arena_gives_back_the_blocks_before_a_piece :: proc(t: ^testing.T) {
 			held -= 1
 		}
 
-		arena_wipe(&arena, pieces.piece)
 		arena_release_before(&arena, pieces.piece)
 		testing.expect_value(t, arena.stats.blocks, held)
 		testing.expect_value(t, tally, Block_Tally{ blocks = held })
@@ -661,26 +697,30 @@ an_arena_gives_back_the_blocks_before_a_piece :: proc(t: ^testing.T) {
 
 @(test)
 an_arena_wipes_only_the_blocks_before_a_piece :: proc(t: ^testing.T) {
-	f: Arena_Fixture
-	arena_fixture_init(&f)
-	defer arena_fixture_destroy(t, &f)
+	SLOTS :: 5
+	region := fixed_region(SLOTS, 4096)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	assert(block_pool_init_fixed(&pool, region, 4096, SLOTS, nil) == .None)
+	defer block_pool_destroy(&pool)
 	arena: Arena
-	assert(arena_init(&arena, &f.pool) == .None)
+	assert(arena_init(&arena, &pool) == .None)
 	defer arena_destroy(&arena)
-	data: [5 * 4000]u8
+	data: [SLOTS * 4000]u8
 	for &octet in data do octet = 0xa5
 	stored, error := arena_store(&arena, data[:])
 	testing.expect_value(t, error, nil)
-	parts: [5][]u8
-	testing.expect_value(t, arena_pieces_parts(stored, parts[:]), 5)
+	parts: [SLOTS][]u8
+	testing.expect_value(t, arena_pieces_parts(stored, parts[:]), SLOTS)
 	keep := stored
 
-	for wiped in 1 ..= 3 {
+	for gone in 1 ..= 3 {
 		arena_pieces_skip(&keep, len(arena_pieces_part(keep)))
-		arena_wipe(&arena, keep.piece)
+		arena_release_before(&arena, keep.piece)
+		sanitizer.address_unpoison(region)
 
 		for part, i in parts {
-			for octet in part do assert(octet == (0 if i < wiped else 0xa5))
+			for octet in part do assert(octet == (0 if i < gone else 0xa5))
 		}
 	}
 }
