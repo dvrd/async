@@ -25,12 +25,14 @@ STATUS :: time.Second
 
 HEAD_MOST :: 16 << 10
 HEAD_FIELD :: 1 << 10
+PATH_MOST :: 126
 
 Mode :: enum {
 	Blocks,
 	Streams,
 	Heads,
 	Requests,
+	Answers,
 }
 
 Options :: struct {
@@ -43,6 +45,7 @@ Options :: struct {
 	ping:    time.Duration,
 	earn:    int,
 	head:    int,
+	path:    string,
 }
 
 Phase :: enum {
@@ -112,6 +115,8 @@ options_parse :: proc() -> Options {
 			o.earn = int(min(number, EARN_MOST))
 		case "head":
 			o.head = int(clamp(number, 0, HEAD_MOST))
+		case "path":
+			o.path = value
 		case "mode":
 			switch value {
 			case "blocks":
@@ -122,6 +127,8 @@ options_parse :: proc() -> Options {
 				o.mode = .Heads
 			case "requests":
 				o.mode = .Requests
+			case "answers":
+				o.mode = .Answers
 			case:
 				fmt.eprintln("unknown mode", value)
 				os.exit(2)
@@ -136,6 +143,15 @@ options_parse :: proc() -> Options {
 
 	if !positive || o.ramp < 0 || o.hold < 0 || o.earn < 0 {
 		fmt.eprintln("port, streams, conns, ping and head are positive; ramp, hold and earn are not negative")
+		os.exit(2)
+	}
+
+	if o.path == "" {
+		o.path = "/page" if o.mode == .Answers else "/up"
+	}
+
+	if len(o.path) > PATH_MOST {
+		fmt.eprintln("path is longer than", PATH_MOST)
 		os.exit(2)
 	}
 
@@ -218,7 +234,7 @@ attacker_plan :: proc(run: ^Run, a: ^Attacker) -> (more: bool) {
 		a.hold = raw.hold_blocks(streams, window, credit)
 	case .Streams:
 		a.hold = raw.hold_streams(streams)
-	case .Heads, .Requests:
+	case .Heads, .Requests, .Answers:
 		return true
 	}
 
@@ -286,7 +302,8 @@ attacker_heads :: proc(run: ^Run, a: ^Attacker) -> (done: bool) {
 
 		rest := run.head[len(run.head) - a.owed:]
 		part := rest[:min(len(rest), quic.CONNECTION_STREAM_BYTES)]
-		n, failed := quic.write(transport, u64(a.streams - 1) << 2, part, false)
+		last := run.options.mode == .Answers && len(part) == len(rest)
+		n, failed := quic.write(transport, u64(a.streams - 1) << 2, part, last)
 
 		if failed != .None || n == 0 {
 			return false
@@ -298,7 +315,10 @@ attacker_heads :: proc(run: ^Run, a: ^Attacker) -> (done: bool) {
 
 head_build :: proc(options: Options) -> []u8 {
 	section := make([dynamic]u8)
-	append(&section, 0, 0, 0xd4, 0xd7, 0x51, 3, '/', 'u', 'p', 0x50, len(NAME))
+	method := u8(0xd1 if options.mode == .Answers else 0xd4)
+	append(&section, 0, 0, method, 0xd7, 0x51, u8(len(options.path)))
+	append(&section, options.path)
+	append(&section, 0x50, len(NAME))
 	append(&section, NAME)
 
 	for len(section) < options.head {
@@ -490,7 +510,7 @@ main :: proc() {
 
 	assert(added && roots_error == nil)
 
-	if run.options.mode == .Heads || run.options.mode == .Requests {
+	if run.options.mode >= .Heads {
 		run.head = head_build(run.options)
 	}
 
@@ -498,7 +518,7 @@ main :: proc() {
 	run.fds = make([]posix.pollfd, run.options.conns)
 	run.began = time.tick_now()
 	fmt.printf(
-		"begin port=%d mode=%v streams=%d conns=%d ramp=%v hold=%v ping=%v earn=%d head=%d\n",
+		"begin port=%d mode=%v streams=%d conns=%d ramp=%v hold=%v ping=%v earn=%d head=%d path=%s\n",
 		run.options.port,
 		run.options.mode,
 		run.options.streams,
@@ -508,6 +528,7 @@ main :: proc() {
 		run.options.ping,
 		run.options.earn,
 		run.options.head,
+		run.options.path,
 	)
 	os.flush(os.stdout)
 	reported := run.began

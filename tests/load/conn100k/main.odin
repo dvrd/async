@@ -21,6 +21,7 @@ PAGE_TAIL :: "</p></body></html>\n"
 RESOURCE_BYTES :: 2 * 1024
 RESOURCE_PREFIX :: "/r/"
 UPLOAD_CHUNK :: 16 * 1024
+STREAM_CHUNK :: 16 * 1024
 
 Options :: struct {
 	port:            int,
@@ -35,6 +36,7 @@ Options :: struct {
 	request_timeout: time.Duration,
 	body:            i64,
 	max_window:      int,
+	large:           int,
 }
 
 Site :: struct {
@@ -47,6 +49,7 @@ Site :: struct {
 	ready, done:  sync.Sema,
 	page:         [PAGE_BYTES]u8,
 	resource:     [RESOURCE_BYTES]u8,
+	large:        []u8,
 	uploads:      i64,
 	upload_bytes: i64,
 	requests:     i64,
@@ -67,6 +70,12 @@ handle :: proc(
 		_ = async.response_bytes(w, .OK, site.resource[:])
 	case path == "/up":
 		return upload(site, r, w)
+	case path == "/stream":
+		return stream(site, r, w)
+	case path == "/large":
+		if async.response_bytes(w, .OK, site.large) == .Capacity {
+			_ = async.response_text(w, .Service_Unavailable, BODY)
+		}
 	case:
 		_ = async.response_text(w, .OK, BODY)
 	}
@@ -101,6 +110,60 @@ upload :: proc(
 	}
 }
 
+Stream :: struct {
+	body: async.Exchange_Body,
+	made: int,
+}
+
+stream :: proc(
+	site: ^Site,
+	r: ^async.Server_Request,
+	w: ^async.Server_Response,
+) -> async.Resume_Result {
+	s := cast(^Stream)r.user
+
+	if async.request_closed(r) {
+		if s != nil {
+			async.exchange_destroy(&s.body)
+		}
+
+		return .Done
+	}
+
+	if s == nil {
+		made, failed := new(Stream, async.request_allocator(r))
+		size := i64(len(site.large))
+
+		if failed != nil ||
+		   async.response_exchange_init(w, &made.body) != nil ||
+		   async.exchange_respond(&made.body, { status = .OK, content_length = size }) != nil ||
+		   async.response_send(w, &made.body) != nil {
+			return .Done
+		}
+
+		r.user, s = made, made
+	}
+
+	for s.made < len(site.large) {
+		size := min(len(site.large) - s.made, STREAM_CHUNK)
+		chunk, failed := async.owned_copy_bounded(site.large[s.made:][:size], size)
+
+		if failed != nil {
+			return .Done
+		}
+
+		if async.exchange_submit(&s.body, &chunk) != .Accepted {
+			async.owned_destroy(&chunk)
+			return .Waiting
+		}
+
+		s.made += size
+	}
+
+	_ = async.exchange_finish(&s.body)
+	return .Waiting
+}
+
 page_fill :: proc(site: ^Site) {
 	b := strings.builder_from_bytes(site.page[:])
 	strings.write_string(&b, PAGE_HEAD)
@@ -120,6 +183,12 @@ page_fill :: proc(site: ^Site) {
 
 	for &octet in site.resource {
 		octet = 'r'
+	}
+
+	site.large = make([]u8, site.options.large)
+
+	for &octet in site.large {
+		octet = 'l'
 	}
 }
 
@@ -161,6 +230,8 @@ options_parse :: proc() -> Options {
 			o.body = number
 		case "max_window":
 			o.max_window = int(number)
+		case "large":
+			o.large = int(max(number, 0))
 		case "protocols":
 			o.protocols = {}
 			if strings.contains(value, "h1") do o.protocols += { .HTTP1 }
