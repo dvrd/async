@@ -542,19 +542,22 @@ stream_unique :: proc(
 
 	for done := 0; done < len(octets); {
 		block, at, count := win_segment(c, b, .Recv, from + u64(done), len(octets) - done)
+		unique += count
 
-		if block == nil {
-			unique += count
-		} else {
+		if block != nil {
 			present := win_bitmap(c, block, PRESENT)
+			span := bit_bytes(at, count, len(present))
 
-			for i in 0 ..< count {
-				bit := at + i
+			for k, mask, width in bit_bytes_next(&span) {
+				held := bits_load(present, k, width) & mask
+				unique -= int(intrinsics.count_ones(held))
 
-				if present[bit >> 3] & (1 << uint(bit & 7)) == 0 {
-					unique += 1
-				} else if block[bit] != octets[done + i] {
-					return 0, false
+				for ; held != 0; held &= held - 1 {
+					bit := k * 8 + int(intrinsics.count_trailing_zeros(held))
+
+					if block[bit] != octets[done + bit - at] {
+						return 0, false
+					}
 				}
 			}
 		}

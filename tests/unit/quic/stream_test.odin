@@ -2877,6 +2877,72 @@ a_server_erases_its_handshake_keys_when_the_connection_is_established :: proc(t:
 }
 
 @(test)
+stream_unique_counts_what_is_new_and_compares_what_is_held :: proc(t: ^testing.T) {
+	SPAN :: 3 * POOL_BLOCK
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = 4 * POOL_BLOCK,
+		recv      = 4 * POOL_BLOCK,
+		send_pool = 4 * POOL_BLOCK,
+		recv_pool = 4 * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	b := &c.bufs[3]
+	b.used, b.slot = true, 3
+	state := rand.create(5521)
+	context.random_generator = rand.default_random_generator(&state)
+	data: [SPAN]u8
+	held: [SPAN]bool
+
+	for &octet in data {
+		octet = u8(rand.int_max(256))
+	}
+
+	for round in 0 ..< 400 {
+		at := rand.int_max(SPAN)
+		n := rand.int_max(min(SPAN - at, 1300) + 1)
+		octets := data[at:][:n]
+		new_ones := 0
+
+		for known in held[at:][:n] {
+			new_ones += 0 if known else 1
+		}
+
+		unique, same := stream_unique(c, b, u64(at), octets)
+		testing.expectf(t, same && unique == new_ones, "round %d: %d new, counted %d", round, new_ones, unique)
+
+		if n > 0 {
+			changed := rand.int_max(n)
+			octets[changed] ~= 0x40
+			_, same = stream_unique(c, b, u64(at), octets)
+			testing.expectf(t, same != held[at + changed], "round %d: octet %d", round, changed)
+			octets[changed] ~= 0x40
+		}
+
+		if round % 3 == 0 && n > 0 && new_ones > n / 2 {
+			testing.expect(t, win_fill(c, b, .Recv, u64(at), u64(at + n)))
+			win_write(c, b, .Recv, u64(at), octets)
+			win_set(c, b, .Recv, PRESENT, u64(at), n, true)
+
+			for &known in held[at:][:n] {
+				known = true
+			}
+		}
+	}
+
+	whole := 0
+
+	for known in held {
+		whole += 1 if known else 0
+	}
+
+	testing.expect(t, whole > SPAN / 2, "too little was held to compare anything")
+}
+
+@(test)
 stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
