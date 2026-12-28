@@ -5,6 +5,7 @@ import "core:log"
 import "core:math/rand"
 import "core:mem"
 import "core:testing"
+import "shared:async/budget"
 
 RB_SEED :: 0x079_0006
 
@@ -96,6 +97,21 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	}
 	assert(connection_destroy(&c) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
+h2_receive_chunks_share_a_block_of_4_kb :: proc(t: ^testing.T) {
+	ROOM :: 4096 - budget.SLOT_HEAP_EXTENSION_HEADER
+	testing.expect_value(t, RECEIVE_CHUNK_HEADERS + RECEIVE_CHUNK_MIN, ROOM / 4)
+	testing.expect_value(t, RECEIVE_CHUNK_HEADERS + RECEIVE_CHUNK_MAX, ROOM)
+
+	for octets in 1 ..= 2 * RECEIVE_CHUNK_MAX {
+		size := receive_chunk_size(octets)
+		fits := size >= min(octets, RECEIVE_CHUNK_MAX) && size - octets < RECEIVE_CHUNK_UNIT
+		whole := (RECEIVE_CHUNK_HEADERS + size) % RECEIVE_CHUNK_UNIT == 0 && size <= RECEIVE_CHUNK_MAX
+		testing.expectf(t, fits && whole, "%d octets get a chunk of %d", octets, size)
+		if testing.failed(t) do return
+	}
 }
 
 @(test)
