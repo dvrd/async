@@ -291,6 +291,7 @@ A listener without `retry` answers new Initials with a Retry when handshakes tha
 The listener now also asks the server, which says yes from half of `max_handshakes`, and from 91% of `memory_limit` (`SERVER_LOAD_H3_RETRY`). Forged addresses hold at most half of the table, and a client that answers the Retry finds a slot. This applies below a host's own `http3.retry_above` too; a negative `retry_above` still turns the automatic Retry off.
 
 - **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
+- **Behaviour.** A client that proved its address and finds the table full gets no answer, as one that did not. It was refused with `CONNECTION_REFUSED`, for good, although a place is free again within a round trip. Now its next Initial finds one, about a second later. A listener with `retry` refused such clients in every release. From 94% of `memory_limit` a client is refused as before.
 - **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
 
 ### The HTTP/3 minimum rate credits a reader for every octet it took

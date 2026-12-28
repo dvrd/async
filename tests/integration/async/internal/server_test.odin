@@ -1238,6 +1238,34 @@ server_unfinished_http3_handshakes_leave_tcp_its_memory :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_an_http3_client_waits_for_a_place_in_a_full_handshake_table :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	CAP :: 4
+	site := new(Server_Lockout_Site)
+	defer server_lockout_close(t, site)
+	if !server_lockout_credentials(t, site) {
+		return
+	}
+	config := Server_Config {
+		tls            = Accept_TLS_Config{certificates = site.certificates[:]},
+		protocols      = {.HTTP1, .HTTP2, .HTTP3},
+		max_handshakes = CAP,
+	}
+	if !server_lockout_open(t, site, config) {
+		return
+	}
+	silent: [CAP]net.TCP_Socket
+	defer for socket in silent do net.close(socket)
+	for &socket in silent {
+		error: net.Network_Error
+		socket, error = net.dial_tcp_from_endpoint({net.IP4_Loopback, site.run.port})
+		assert(error == nil)
+	}
+	testing.expect(t, server_lockout_await(&site.run.s, CAP, SERVER_LOCKOUT_GUARD), "the table never filled")
+	server_lockout_expect_served(t, site, .HTTP3)
+}
+
+@(test)
 server_unfinished_http3_handshakes_leave_half_the_table :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	CAP :: 16

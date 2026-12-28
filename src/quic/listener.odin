@@ -1755,9 +1755,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 					if verdict != .Admitted {
 						assert(!reserved)
-						refusing := admission.validated || verdict == .Refused
 
-						if refusing && s.hooks.refuse != nil {
+						if verdict == .Refused && s.hooks.refuse != nil {
 							s.hooks.refuse(
 								s.hooks.user,
 								packet[:n],
