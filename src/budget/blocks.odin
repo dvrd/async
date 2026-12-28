@@ -20,6 +20,7 @@ Block_Pool :: struct {
 	spare:       ^Block_Link,
 	spares:      int,
 	promised:    int,
+	pledged:     int,
 	idle:        int,
 	idle_due:    i64,
 	returned:    ^Block_Link,
@@ -717,6 +718,7 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 	ensure(block_pool_out(pool) == 0, "budget: a block pool destroyed with blocks out")
 	ensure(sync.atomic_load(&pool.waiting) == 0, "budget: a block pool destroyed with waiters")
 	ensure(pool.woken == nil, "budget: a block pool destroyed with woken waiters")
+	ensure(sync.atomic_load(&pool.pledged) == 0, "budget: a block pool destroyed with pledges")
 	block_pool_drain(pool)
 	for !pool.fixed && pool.spare != nil {
 		link := pool.spare

@@ -20,6 +20,12 @@ Engine_Options :: struct {
 	sections:                Buffer_Source,
 	reserve_tables:          bool,
 	stream_allocator:        mem.Allocator,
+	window:                  Window_Source,
+}
+
+Window_Source :: struct {
+	size: proc(user: rawptr, least, most: i64) -> i64,
+	user: rawptr,
 }
 
 Buffer_Source :: struct {
@@ -39,6 +45,7 @@ Resolved_Engine_Options :: struct {
 	sections:                                                  Buffer_Source,
 	reserve_tables:                                            bool,
 	stream_allocator:                                          mem.Allocator,
+	window:                                                    Window_Source,
 }
 
 Connection :: struct {
@@ -194,6 +201,7 @@ connection_options_resolve :: proc(
 		options.sections,
 		options.reserve_tables,
 		options.stream_allocator,
+		options.window,
 	}, {}
 }
 

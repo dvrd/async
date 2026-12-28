@@ -986,7 +986,20 @@ Fb :: struct {
 	piece:        int,
 	reads:        int,
 	recorder:     Event_Recorder,
+	grant:        Fb_Grant,
+	unconfirmed:  bool,
 	memory:       Ring_Budget,
+}
+
+Fb_Grant :: enum {
+	Unasked,
+	Least,
+	Most,
+}
+
+fb_window :: proc(user: rawptr, least, most: i64) -> i64 {
+	f := cast(^Fb)user
+	return least if f.grant == .Least else most
 }
 
 fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
@@ -1062,7 +1075,7 @@ fb_take :: proc(f: ^Fb) -> bool {
 						f.peer_iw = iw
 					}
 				}
-				fb_frame(f, 4, 1, 0, nil)
+				if !f.unconfirmed do fb_frame(f, 4, 1, 0, nil)
 			}
 		}
 		f.parsed += 9 + n
@@ -1161,6 +1174,7 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	limits.control_frames = 8
 	mem.tracking_allocator_init(&f.memory.track, heap, heap)
 	options := Engine_Options{ stream_allocator = ring_budget_allocator(&f.memory) }
+	if f.grant != .Unasked do options.window = {fb_window, f}
 	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, options, heap) == nil)
 	recorder_attach(&f.c, &f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
@@ -1174,9 +1188,16 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	fb_settle(f)
 }
 
-fb_open :: proc(f: ^Fb, id: u32) {
-	block := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
-	fb_frame(f, 1, FLAG_END_HEADERS, id, block[:])
+fb_open :: proc(f: ^Fb, id: u32, length := "") {
+	CONTENT_LENGTH :: "\x0f\x0d"
+	block: [32]u8
+	size := copy(block[:], "\x83\x87\x84\x41\x01a")
+	if length != "" {
+		size += copy(block[size:], CONTENT_LENGTH)
+		block[size] = u8(len(length))
+		size += 1 + copy(block[size + 1:], length)
+	}
+	fb_frame(f, 1, FLAG_END_HEADERS, id, block[:size])
 	fb_settle(f)
 }
 
@@ -1241,6 +1262,134 @@ fb_finish :: proc(f: ^Fb) {
 	recorder_destroy(&f.recorder)
 	delete(f.inbox)
 	delete(f.out)
+}
+
+FB_FRAME :: 16384
+FB_NEXT_UPLOAD :: INITIAL_WINDOW_SIZE / FB_FRAME * FB_FRAME
+
+@(test)
+h2_flow_a_connection_may_send_what_its_uploads_may :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	fb_open(f, 1, length = "65535")
+	testing.expect_value(t, f.updates[0], 0)
+	for octets, i in ([2]i64{ 40000, 25535 }) {
+		testing.expect(t, fb_transfer(f, 1, octets, end = i == 1), "a declared upload was left waiting")
+		testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	}
+
+	fb_open(f, 3, length = "65536")
+	testing.expect_value(t, window^, FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^)
+	fb_open(f, 5)
+	testing.expect_value(t, window^, 2 * FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^)
+	testing.expect(t, fb_transfer(f, 3, FB_STREAM, end = true), "a second upload was left waiting")
+	testing.expect(t, fb_transfer(f, 5, 4 << 20), "a growing upload was left waiting")
+	most := stream_receive_window_max_effective(f.c._state._config.limits)
+	testing.expect_value(t, window^, most + FB_NEXT_UPLOAD)
+	receive, _ := connection_stream_receive(&f.c, fb_handle(f, 5))
+	testing.expect_value(t, receive.connection_size, window^)
+	for id := u32(7); id < 7 + 2 * 16; id += 2 do fb_open(f, id)
+	testing.expect_value(t, window^, i64(FB_BUDGET))
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_connection_holds_its_only_upload_never_back :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	for n in 0 ..< 64 {
+		testing.expect_value(t, fb_send(f, 1, FB_FRAME), FB_FRAME)
+		fb_settle(f)
+		testing.expectf(t, f.conn_avail >= f.stream_avail[1], "after %d frames the stream may send %d and the connection %d", n + 1, f.stream_avail[1], f.conn_avail)
+	}
+	testing.expect(t, f.stream_avail[1] > 2 * FB_STREAM, "the window of the stream did not grow")
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_declared_upload_gets_no_more_than_its_rest :: proc(t: ^testing.T) {
+	LENGTH :: 200_000
+	STEP :: 20_000
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1, length = "200000")
+	most := f.conn_avail
+	for sent := i64(STEP); sent <= LENGTH; sent += STEP {
+		testing.expect(t, fb_transfer(f, 1, STEP, end = sent == LENGTH), "a declared upload was left waiting")
+		room := LENGTH - sent + FB_NEXT_UPLOAD + 2 * FB_FRAME
+		testing.expectf(t, f.conn_avail <= room, "%d octets are allowed for the last %d", f.conn_avail, LENGTH - sent)
+		most = max(most, f.conn_avail)
+	}
+	testing.expectf(t, most > 2 * FB_STREAM, "the window did not grow past %d", most)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_an_answered_upload_still_gets_its_room :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Least
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	answer := [1]hpack.Field{{":status", "200", false}}
+	testing.expect_value(t, connection_send_headers(&f.c, fb_handle(f, 1), answer[:], true), nil)
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	f.grant = .Most
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, FB_STREAM + FB_NEXT_UPLOAD)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_an_upload_that_comes_before_the_settings_ack_gets_its_room :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant, f.unconfirmed = .Most, true
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1, length = "65536")
+	testing.expect_value(t, f.conn_avail, FB_STREAM + FB_NEXT_UPLOAD)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_host_decides_how_much_a_connection_may_send :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	fb_open(f, 1)
+	testing.expect(t, fb_transfer(f, 1, 1 << 20), "a growing upload was left waiting")
+	grown := window^
+	testing.expect(t, grown > 4 * INITIAL_WINDOW_SIZE, "the window did not grow")
+
+	f.grant = .Least
+	credit := f.credit[0]
+	testing.expect(t, fb_transfer(f, 1, f.conn_avail - INITIAL_WINDOW_SIZE), "a shrinking window left the sender waiting")
+	testing.expect_value(t, f.credit[0], credit)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	testing.expect(t, fb_transfer(f, 1, FB_BUDGET), "the least window left the sender waiting")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect(t, f.conn_avail <= INITIAL_WINDOW_SIZE, "the peer may send more than the least")
+
+	f.grant = .Most
+	testing.expect(t, fb_transfer(f, 1, 1 << 20), "a window that grows again did not serve")
+	testing.expect_value(t, window^, grown)
+	fb_finish(f)
 }
 
 @(test)
@@ -1592,11 +1741,47 @@ h2_flow_an_unread_stream_takes_only_its_window :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_flow_unread_streams_leave_room_as_the_host_allows :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Least
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	fb_open(f, 1)
+	fb_open(f, 3)
+	f.unread[1] = true
+	testing.expect_value(t, fb_fill(f, 1, 1 << 20), INITIAL_WINDOW_SIZE)
+	testing.expect(t, connection_window_refused(&f.c), "the host refused nothing")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect_value(t, fb_send(f, 3, 1000), i64(0))
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect(t, connection_window_refused(&f.c) && f.updates[0] == 0, "asked again, it gave no more")
+
+	f.grant = .Most
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, i64(0))
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect(t, !connection_window_refused(&f.c), "the host gave nothing")
+	testing.expect_value(t, window^, 2 * FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^ - INITIAL_WINDOW_SIZE)
+
+	f.grant = .Least
+	testing.expect(t, fb_transfer(f, 3, 1 << 20), "a read stream waits for an unread one")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE + FB_FRAME)
+	testing.expect(t, f.updates[0] < 80, "a short window is given back in small pieces")
+	fb_finish(f)
+}
+
+@(test)
 h2_flow_unread_streams_fill_the_connection_budget_together :: proc(t: ^testing.T) {
-	for count in ([2]int{15, 16}) {
+	for n in 0 ..< 4 {
+		count := 15 + n % 2
 		f := new(Fb, rt.heap_allocator())
 		root, refused := budget.create_root({bytes = 64 << 20, streams = 64}, rt.heap_allocator())
 		assert(refused == .None)
+		f.grant = .Most if n >= 2 else .Unasked
 		fb_start(f, FB_BUDGET, 0, root)
 		reader := u32(2 * count + 1)
 		for i in 0 ..< count {
@@ -2763,6 +2948,64 @@ Rz :: struct {
 	max_iw:       i64,
 	seed:         u64,
 	recorder:     Event_Recorder,
+	backing:      mem.Allocator,
+	refuses:      bool,
+	refused:      int,
+	grown:        int,
+	shrunk:       int,
+	asked:        int,
+	stingy:       bool,
+}
+
+rz_window :: proc(user: rawptr, least, most: i64) -> i64 {
+	f := cast(^Rz)user
+	ordered := INITIAL_WINDOW_SIZE <= least && least <= most && most <= f.budget
+	testing.expectf(f.t, ordered, "seed %d: asked for %d to %d of %d", f.seed, least, most, f.budget)
+	answer := least + i64(rz_rand(f, int(most - least) + 1))
+
+	switch rz_rand(f, 6) {
+	case 0:
+		answer = least
+	case 1:
+		answer = most
+	case 2:
+		answer = most + i64(rz_rand(f, 100000))
+	case 3:
+		answer = least - i64(rz_rand(f, 100000))
+	}
+
+	if f.stingy {
+		answer = min(answer, least)
+	}
+
+	granted, window := clamp(answer, least, most), f.c._state._inbound._window
+	f.grown += int(granted > window)
+	f.shrunk += int(granted < window)
+	return answer
+}
+
+rz_allocator :: proc(f: ^Rz) -> mem.Allocator {
+	return {
+		procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			f := cast(^Rz)data
+			if f.refuses && (mode == .Alloc || mode == .Alloc_Non_Zeroed) && rz_rand(f, 40) == 0 {
+				f.refused += 1
+				return nil, .Out_Of_Memory
+			}
+			return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+		},
+		data = f,
+	}
+}
+
+rz_unstored :: proc(f: ^Rz, error: Error) -> bool {
+	if _, out := error.(mem.Allocator_Error); !out {
+		return false
+	}
+	stream, waits := connection_receive_stream(&f.c)
+	testing.expectf(f.t, waits, "seed %d: no octets wait for memory", f.seed)
+	testing.expectf(f.t, stream == f.handles[stream.stream_id], "seed %d: %v is not open", f.seed, stream)
+	return connection_refuse_data(&f.c, .Cancel)
 }
 
 rz_rand :: proc(f: ^Rz, n: int) -> int {
@@ -2862,7 +3105,9 @@ rz_round :: proc(f: ^Rz) -> bool {
 	progress := rz_take(f)
 	if f.at < len(f.inbox) {
 		result := connection_feed(&f.c, f.inbox[f.at:], 1 << 20)
-		if result.error != nil {
+		if rz_unstored(f, result.error) {
+			progress = true
+		} else if result.error != nil {
 			log.errorf("seed %d: feed error %v", f.seed, result.error)
 			f.terminal = true
 		}
@@ -2904,7 +3149,9 @@ rz_round :: proc(f: ^Rz) -> bool {
 		}
 	}
 	idle := connection_feed(&f.c, nil, 1 << 20)
-	if idle.error != nil {
+	if rz_unstored(f, idle.error) {
+		progress = true
+	} else if idle.error != nil {
 		log.errorf("seed %d: idle feed error %v", f.seed, idle.error)
 		f.terminal = true
 	}
@@ -2953,6 +3200,7 @@ rz_check :: proc(f: ^Rz) {
 	f.max_unread = max(f.max_unread, unread)
 	f.max_alloc = max(f.max_alloc, allocated)
 	testing.expectf(f.t, unread <= f.budget, "seed %d: unread %d > budget %d", f.seed, unread, f.budget)
+	testing.expectf(f.t, r._window <= f.budget, "seed %d: window %d > budget %d", f.seed, r._window, f.budget)
 	total := r._receive_window + r._receive_held + i64(r._discard_credit) + unread
 	tx := r._credit
 	if tx.source == .Padding && tx.phase == .Connection_Update {
@@ -2965,10 +3213,10 @@ rz_check :: proc(f: ^Rz) {
 		total += i64(r._header.length)
 	}
 	if !f.terminal {
-		testing.expectf(f.t, total == f.budget,
+		testing.expectf(f.t, total == r._window,
 			"seed %d: accounting %d != budget %d (window %d held %d discard %d unread %d tx %v charged %v committed %v)", f.seed,
 			total,
-			f.budget,
+			r._window,
 			r._receive_window,
 			r._receive_held,
 			r._discard_credit,
@@ -3097,7 +3345,7 @@ rz_app :: proc(f: ^Rz) {
 	_ = s
 }
 
-rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
+rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int, granted := false) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -3112,7 +3360,11 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 	defer delete(f.inbox)
 	defer delete(f.out)
 	f.budget = receive_window_effective(limits)
-	assert(connection_init(&f.c, {role = .Server, limits = limits}, {}, allocator) == nil)
+	f.backing = allocator
+	options := Engine_Options{ stream_allocator = rz_allocator(f) }
+	if granted do options.window = {rz_window, f}
+	assert(connection_init(&f.c, {role = .Server, limits = limits}, options, allocator) == nil)
+	f.refuses = granted
 	recorder_attach(&f.c, &f.recorder)
 	defer recorder_destroy(&f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
@@ -3167,6 +3419,13 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 		} else {
 			rz_app(f)
 		}
+		if step % 256 == 0 {
+			f.stingy = rz_rand(f, 2) == 0
+		}
+		if granted && connection_window_refused(&f.c) && rz_rand(f, 2) == 0 {
+			f.asked += 1
+			connection_window_ask(&f.c)
+		}
 		f.delay_parse = rz_rand(f, 10) == 0
 		for _ in 0 ..< 1 + rz_rand(f, 3) {
 			rz_round(f)
@@ -3212,6 +3471,12 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 		f.iw_changes,
 	)
 	testing.expectf(t, !f.terminal, "seed %d ended in a terminal error", seed)
+	if granted {
+		tried := f.refused > 0 && f.grown > 0 && f.shrunk > 0 && f.asked > 0
+		testing.expectf(t, tried, "seed %d: %d refused, %d grown, %d shrunk, %d asked", seed, f.refused, f.grown, f.shrunk, f.asked)
+	} else {
+		testing.expect_value(t, f.c._state._inbound._window, f.budget)
+	}
 	_ = connection_abort(&f.c)
 	_ = connection_destroy(&f.c)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -3236,6 +3501,19 @@ h2_receive_random_small_limits :: proc(t: ^testing.T) {
 		limits.stream_receive_window_bytes = 20000
 		limits.stream_receive_window_max_bytes = 90000
 		rz_run(t, seed * 104729, limits, 4000)
+	}
+}
+
+@(test)
+h2_receive_random_granted_windows :: proc(t: ^testing.T) {
+	for seed in u64(1) ..= RZ_SEEDS / 2 {
+		limits := DEFAULT_LIMITS
+		rz_run(t, seed * 15485863, limits, 4000, granted = true)
+		limits.receive_window_bytes = 200000
+		limits.retained_body_bytes = 200000
+		limits.stream_receive_window_bytes = 20000
+		limits.stream_receive_window_max_bytes = 90000
+		rz_run(t, seed * 32452843, limits, 4000, granted = true)
 	}
 }
 

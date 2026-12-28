@@ -101,6 +101,21 @@ block_excess :: proc(held, kept: int, pool: ^Block_Pool) -> int {
 	return 0 if held <= left else min((held - left + 1) / 2, held - kept)
 }
 
+block_pledge :: proc(pool: ^Block_Pool, held, least, most: int) -> int {
+	assert(held >= 0 && least >= 0 && least <= most)
+	others := sync.atomic_load_explicit(&pool.pledged, .Relaxed) - held
+	unpledged := block_tally_left(pool) / 2 - others
+	pledged := clamp(unpledged / 2, least, most)
+	sync.atomic_add_explicit(&pool.pledged, pledged - held, .Relaxed)
+
+	return pledged
+}
+
+block_unpledge :: proc(pool: ^Block_Pool, held: int) {
+	before := sync.atomic_add_explicit(&pool.pledged, -held, .Relaxed)
+	assert(held >= 0 && before >= held, "a pledge was given back twice")
+}
+
 arena_held :: proc(arena: ^Arena) -> Block_Tally {
 	large := arena.stats.large_blocks
 

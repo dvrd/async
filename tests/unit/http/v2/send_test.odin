@@ -2161,7 +2161,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	assert(submitted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
-	batch := control_credit_threshold(control_connection_window(c._state))
+	batch := control_credit_threshold(c._state._inbound._window)
 	c._state._inbound._receive_held = batch - 3
 	assert(connection_read_advance(&c, capture.data_stream, 3) == nil)
 	held: Output_View

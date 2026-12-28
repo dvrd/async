@@ -1103,6 +1103,10 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._inbound._last_processed_remote = max(s._inbound._last_processed_remote, id)
 			}
 
+			if message.phase == .Content {
+				control_connection_opened(s)
+			}
+
 			continue
 		}
 

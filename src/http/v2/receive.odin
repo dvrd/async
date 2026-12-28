@@ -71,6 +71,8 @@ Receive_State :: struct {
 	_receive_window, _send_window: i64,
 	_discard_credit:               u64,
 	_receive_held:                                                                     i64,
+	_window:                                                                           i64,
+	_window_asked, _window_refused:                                                    bool,
 	_window_raise:                                                                     bool,
 	_held_sweep:  bool,
 	_reset:       Receive_Reset,
@@ -105,9 +107,12 @@ inbound_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	r._receive_window = INITIAL_WINDOW_SIZE
-	if w := receive_window_effective(s._config.limits); w > INITIAL_WINDOW_SIZE {
-		r._discard_credit += u64(w - INITIAL_WINDOW_SIZE)
-		r._window_raise = true
+	r._window = INITIAL_WINDOW_SIZE
+
+	if s._options.window.size == nil {
+		r._window = receive_window_effective(s._config.limits)
+		r._discard_credit += u64(r._window - INITIAL_WINDOW_SIZE)
+		r._window_raise = r._window > INITIAL_WINDOW_SIZE
 	}
 
 	r._send_window = INITIAL_WINDOW_SIZE
@@ -264,7 +269,7 @@ connection_stream_receive :: proc(c: ^Connection, handle: Stream_Handle) -> (Str
 			window = runtime._receive_window,
 			size = receive_stream_window(s, runtime),
 			connection_window = s._inbound._receive_window,
-			connection_size = receive_window_effective(s._config.limits),
+			connection_size = s._inbound._window,
 		},
 		true
 }
@@ -1189,7 +1194,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		r._receive_window = next
 		r._frame_connection_charged = true
-		if control_connection_due(s) {
+		if control_connection_due(s, r._receive_held) {
 			r._held_sweep = true
 		}
 
@@ -2819,8 +2824,89 @@ control_credit_threshold :: proc(window: i64) -> i64 {
 	return max(1, window / 2)
 }
 
-control_connection_window :: proc(s: ^Connection_State) -> i64 {
-	return receive_window_effective(s._config.limits)
+control_connection_renewed :: proc(s: ^Connection_State, read: i64) -> i64 {
+	r, source := &s._inbound, s._options.window
+
+	if source.size == nil {
+		return r._window
+	}
+
+	unread := r._window - r._receive_window - read
+	assert(read >= 0 && unread >= 0)
+	frame, wanted := control_credit_frame(s), control_streams_wanted(s)
+	least := max(r._window - read, min(r._window, unread + frame), INITIAL_WINDOW_SIZE)
+	frames := (unread + wanted + frame - 1) / frame + INITIAL_WINDOW_SIZE / frame
+	most := min(frames * frame, receive_window_effective(s._config.limits))
+
+	if r._window - unread >= wanted {
+		most = min(most, r._window)
+	}
+
+	most = max(least, most)
+
+	return clamp(source.size(source.user, least, most), least, most)
+}
+
+control_streams_wanted :: proc(s: ^Connection_State) -> i64 {
+	total, window := i64(0), receive_initial_window_largest(s)
+	registry := &s._streams
+
+	for number in registry._index[:registry._occupied] {
+		slot := registry._slots[number]
+		state, runtime := slot.info.state, &slot.runtime
+
+		if state != .Open && state != .Half_Closed_Local {
+			continue
+		}
+
+		wanted := window + runtime._receive_grown - i64(runtime._receive_buffer._bytes)
+		message := &runtime._receive_message
+
+		if length, declared := message.content_length.?; declared {
+			rest := min(length - message.content_bytes, u64(MAX_WINDOW_SIZE))
+			wanted = min(wanted, i64(rest))
+		}
+
+		total += max(wanted, 0)
+	}
+
+	return total
+}
+
+control_connection_short :: proc(s: ^Connection_State) -> bool {
+	r := &s._inbound
+
+	if s._options.window.size == nil {
+		return false
+	}
+
+	if r._window >= receive_window_effective(s._config.limits) {
+		return false
+	}
+
+	return r._receive_window < control_streams_wanted(s)
+}
+
+control_connection_opened :: proc(s: ^Connection_State) {
+	r := &s._inbound
+
+	if !r._window_refused && control_connection_short(s) {
+		r._window_asked, r._held_sweep = true, true
+	}
+}
+
+connection_window_refused :: proc(c: ^Connection) -> bool {
+	return connection_valid(c) && c._state._inbound._window_refused
+}
+
+connection_window_ask :: proc(c: ^Connection) {
+	assert(connection_valid(c) && !c._busy)
+	r := &c._state._inbound
+
+	if r._window_refused && r._terminal == nil {
+		r._window_refused = false
+		r._window_asked, r._held_sweep = true, true
+	}
 }
 
 control_credit_due :: proc(pending, remaining, window, frame: i64) -> bool {
@@ -2841,15 +2927,14 @@ control_credit_frame :: proc(s: ^Connection_State) -> i64 {
 	return i64(max(1, s._config.limits.frame_payload_bytes))
 }
 
-control_connection_due :: proc(s: ^Connection_State) -> bool {
+control_connection_due :: proc(s: ^Connection_State, read: i64) -> bool {
 	r := &s._inbound
 
-	return control_credit_due(
-		r._receive_held,
-		r._receive_window,
-		control_connection_window(s),
-		control_credit_frame(s),
-	)
+	if r._window_asked {
+		return true
+	}
+
+	return control_credit_due(read, r._receive_window, r._window, control_credit_frame(s))
 }
 
 control_stream_due :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> bool {
@@ -2958,18 +3043,20 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				}
 
 			} else if s._inbound._held_sweep {
-				if control_connection_due(s) {
+				if control_connection_due(s, s._inbound._receive_held) {
 					tx^ = {
 						phase  = .Connection_Update,
 						source = .Held,
 					}
 
 				} else if runtime := control_held_stream(s); runtime != nil {
+					granted := s._options.window.size != nil
 					tx^ = {
-						phase          = .Stream_Update,
+						phase          = .Connection_Update if granted else .Stream_Update,
 						source         = .Held,
 						stream         = runtime._handle,
 						wire_stream_id = runtime._handle.stream_id,
+						raise          = granted,
 					}
 
 				} else {
@@ -2996,34 +3083,31 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			pending := s._inbound._receive_held + i64(tx.amount)
+			r := &s._inbound
+			pending := r._receive_held + i64(tx.amount)
 
-			if s._inbound._receive_window > MAX_WINDOW_SIZE - pending {
+			if r._receive_window > MAX_WINDOW_SIZE - pending {
 				result.error, result.scope = control_internal_error()
 				return result
 			}
 
-			window, frame := control_connection_window(s), control_credit_frame(s)
+			if tx.raise || control_connection_due(s, pending) {
+				renewed := control_connection_renewed(s, pending)
+				credit := renewed - (r._window - pending)
 
-			if pending > 0 &&
-			   (
-			       tx.raise ||
-			           control_credit_due(pending, s._inbound._receive_window, window, frame)
-			   ) {
-				payload: [4]u8
-				frame_put_u32(payload[:], 0, u32(pending))
-				error := control_enqueue_state(s, { kind = .Window_Update, length = 4 }, payload[:])
-
-				if error != nil {
+				if credit > 0 && control_window_update(s, 0, credit) != nil {
 					result.status = .Backpressure
 					result.reason = .Control
 					return result
 				}
 
-				s._inbound._receive_window += pending
-				s._inbound._receive_held = 0
+				r._receive_window += credit
+				r._receive_held = 0
+				r._window = renewed
+				r._window_asked = false
+				r._window_refused = control_connection_short(s)
 			} else {
-				s._inbound._receive_held = pending
+				r._receive_held = pending
 			}
 
 			tx.phase = .Stream_Update
@@ -3051,15 +3135,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					window,
 					control_credit_frame(s),
 				) {
-					payload: [4]u8
-					frame_put_u32(payload[:], 0, u32(pending))
-					error := control_enqueue_state(
-						s,
-						{ kind = .Window_Update, length = 4, stream_id = tx.wire_stream_id },
-						payload[:],
-					)
-
-					if error != nil {
+					if control_window_update(s, tx.wire_stream_id, pending) != nil {
 						result.status = .Backpressure
 						result.reason = .Control
 						return result
@@ -3086,6 +3162,18 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 	}
+}
+
+control_window_update :: proc(s: ^Connection_State, id: u32, octets: i64) -> Error {
+	assert(octets > 0 && octets <= MAX_WINDOW_SIZE)
+	payload: [4]u8
+	frame_put_u32(payload[:], 0, u32(octets))
+
+	return control_enqueue_state(
+		s,
+		{ kind = .Window_Update, length = 4, stream_id = id },
+		payload[:],
+	)
 }
 
 control_credit_runtime :: proc(s: ^Connection_State, handle: Stream_Handle) -> ^Stream_Runtime {

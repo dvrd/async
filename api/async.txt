@@ -1265,6 +1265,7 @@ internal	Budget_Block_Pool.owner	field	uintptr
 internal	Budget_Block_Pool.spare	field	^Block_Link
 internal	Budget_Block_Pool.spares	field	int
 internal	Budget_Block_Pool.promised	field	int
+internal	Budget_Block_Pool.pledged	field	int
 internal	Budget_Block_Pool.idle	field	int
 internal	Budget_Block_Pool.idle_due	field	i64
 internal	Budget_Block_Pool.returned	field	^Block_Link
@@ -1903,6 +1904,7 @@ internal	H2_Engine_Options.scratch	field	Buffer_Source
 internal	H2_Engine_Options.sections	field	Buffer_Source
 internal	H2_Engine_Options.reserve_tables	field	bool
 internal	H2_Engine_Options.stream_allocator	field	mem.Allocator
+internal	H2_Engine_Options.window	field	Window_Source
 internal	H2_Error	alias	http2_api.Error
 internal	H2_Error	target	union #shared_nil
 internal	H2_Error	variant	HTTP2_Error
@@ -4225,7 +4227,7 @@ internal	h2_driver_write_stall	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_earlier	proc	proc(a, b: Deadline) -> Deadline
 internal	h2_engine_error	proc	proc(error: http2.Error) -> Error
 internal	h2_engine_heap_bytes	proc	proc(limits: H2_Limits, slots: int) -> int
-internal	h2_excess_less	proc	proc(excess: budget.Block_Tally, st: ^H2_Server_Stream) -> budget.Block_Tally
+internal	h2_excess_less	proc	proc(s: ^H2_Server, excess: budget.Block_Tally, st: ^H2_Server_Stream) -> budget.Block_Tally
 internal	h2_exchange_begin	proc	proc(c: ^H2_Client, x: ^H2_Exchange, request: ^http.Request, content_length: i64 = -1, deadline: Deadline = {}) -> Error
 internal	h2_exchange_cancel	proc	proc(x: ^H2_Exchange)
 internal	h2_exchange_client	proc	proc(x: ^H2_Exchange) -> (^H2_Client, Error)
@@ -4411,6 +4413,7 @@ internal	h2_server_unstored	proc	proc(owner: rawptr, stream: http2.Stream_Handle
 internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_wake	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_window_size	proc	proc(user: rawptr, least, most: i64) -> i64
 internal	h2_terminal_error	proc	proc(error: http2.Error) -> Error
 internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: HTTP_Status, headers: []http.Header, out: ^H2_Tunnel) -> Error
 internal	h2_tunnel_attach	proc	proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr)

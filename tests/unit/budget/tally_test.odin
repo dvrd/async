@@ -162,6 +162,55 @@ a_tally_may_take_what_its_rule_and_the_pool_allow :: proc(t: ^testing.T) {
 }
 
 @(test)
+pledges_share_half_of_what_is_left :: proc(t: ^testing.T) {
+	MOST :: 100
+	f: Tally_Fixture
+	tally_fixture_init(&f)
+	defer tally_fixture_destroy(t, &f)
+	half := (TALLY_BLOCKS - TALLY_BLOCKS / BLOCK_TALLY_HEADROOM) / 2
+	held: [4]int
+
+	for want, i in ([4]int{ 30, 15, 7, 4 }) {
+		held[i] = block_pledge(&f.pool, 0, 0, MOST)
+		testing.expect_value(t, held[i], want)
+	}
+
+	for _ in 0 ..< 16 {
+		for &blocks in held do blocks = block_pledge(&f.pool, blocks, 0, MOST)
+	}
+
+	for blocks in held {
+		testing.expectf(t, abs(blocks - half / 5) <= 1, "a pledge of %d, not a fifth of %d", blocks, half)
+	}
+
+	held[1] = block_pledge(&f.pool, held[1], 0, 3)
+	testing.expect_value(t, held[1], 3)
+	held[0] = block_pledge(&f.pool, held[0], 40, MOST)
+	testing.expect_value(t, held[0], 40)
+	testing.expect_value(t, f.pool.pledged, held[0] + held[1] + held[2] + held[3])
+
+	others: Arena
+	assert(arena_init(&others, &f.pool) == .None)
+	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, TALLY_BLOCKS), TALLY_BLOCKS)
+	held[2] = block_pledge(&f.pool, held[2], 0, MOST)
+	testing.expect_value(t, held[2], 0)
+	arena_destroy(&others)
+
+	for blocks in held {
+		elsewhere := thread.create_and_start_with_poly_data2(&f.pool, blocks, block_unpledge)
+		thread.join(elsewhere)
+		thread.destroy(elsewhere)
+	}
+	testing.expect_value(t, f.pool.pledged, 0)
+	growing: Block_Pool
+	assert(block_pool_init(&growing, { block_bytes = 4096, keep = 1, backing = context.allocator }) == .None)
+	defer block_pool_destroy(&growing)
+	testing.expect_value(t, block_pledge(&growing, 0, 0, MOST), MOST)
+	block_unpledge(&growing, MOST)
+	testing.expect_value(t, growing.pledged, 0)
+}
+
+@(test)
 a_tally_that_holds_little_may_take_the_last_block :: proc(t: ^testing.T) {
 	f: Tally_Fixture
 	tally_fixture_init(&f)

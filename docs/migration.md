@@ -133,6 +133,20 @@ Once an exchange answers a request it copies each chunk to 4 KB blocks of the re
 - The notify of `exchange_notify_set` is also called when a chunk finds no memory.
 - Root: `exchange_body_chunk`, `exchange_take_body` and `exchange_return_body` are gone. `Exchange_Store` and the `exchange_store_*` procedures are new. `h2_server_answer` takes the store, and `h2_server_body_movable` is gone.
 
+### An upload over HTTP/2 stays in the memory of requests
+
+Every HTTP/2 connection could send 1 MiB that no handler had read, and the server kept it in ordinary memory, which `memory_limit` does not count. 400 clients that each left 20 uploads unread took a server with a `memory_limit` of 1 GiB to 1,311 MB, and every request of others failed, over HTTP/3 too. v0.16.2 has this hole.
+
+These octets now lie in the 4 KB blocks of requests and count for the rule above. The same clients take the server to 828 MB, and nothing fails. A connection may send 65,535 octets at first, as the protocol has it. When an upload opens that may send more, the server allows what all open uploads of the connection may send and room for the next one, up to 1 MiB as before. All connections together are allowed half of what is left of the blocks, so on a server short of memory an upload waits more often for the server to read.
+
+- **Hosts check:** nothing in code. An upload whose octets find no block is reset with `CANCEL`, or with `REFUSED_STREAM` when no handler saw it, and its connection goes on. So is a WebSocket over HTTP/2 whose message finds none. Before, the connection asked for the same memory again and again.
+- Uploads take as long as before: over a path with a 50 ms round trip 170 ms for 64 KiB (165 before) and 560 ms for 1 MiB (560).
+- The HTTP/2 client has the same fix: a response whose body finds no memory fails its exchange with `.Out_Of_Memory`, and the others go on.
+- Root: `H2_Driver_Hooks.unstored`, `h2_server_unstored` and `h2_client_unstored` are new, and `h2_excess_less` takes the server first. New in `shared:async/budget`: `block_pledge` and `block_unpledge`.
+- For a host that drives `shared:async/http/v2` itself: nothing changes unless it asks. `Engine_Options.window` is a procedure that decides how much the connection may send, between what it needs and what it could use; without one it may send `receive_window_bytes` from the start. `connection_window_refused` tells that it got less than its uploads could use, and `connection_window_ask` makes the engine ask again.
+- When `connection_feed` returns an allocation error, `connection_receive_stream` names the stream whose octets found no memory, if it was one, and `connection_refuse_data` resets it alone. A host that calls neither gets the same error from every feed until there is memory, as before.
+- A header block takes memory for its encoded size, not for the largest it could have; `encoder_draft` is new in `shared:async/http/hpack` for that. `RECEIVE_CHUNK_MIN` and `RECEIVE_CHUNK_MAX` are 952 and 3,976, so that a chunk fills a block.
+
 ### The server lets go of an exchange its handler is done with
 
 A handler that returns `.Done` may free its exchange. In two cases the server used it once more. Every release since v0.14.0 has both.

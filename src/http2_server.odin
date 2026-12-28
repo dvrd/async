@@ -95,6 +95,7 @@ H2_Server :: struct {
 	_blocks:      ^budget.Block_Pool,
 	_own_blocks:  ^budget.Block_Pool,
 	_tally:       budget.Block_Tally,
+	_pledged:     int,
 	_starved:     bool,
 	_dirty_head:  ^H2_Server_Stream,
 	_dirty_tail:  ^H2_Server_Stream,
@@ -224,6 +225,12 @@ h2_server_begin :: proc(
 		stream_allocator        = settings.request_allocator,
 	}
 
+	if settings.heap != nil {
+		assert(settings.blocks != nil, "a heap of blocks needs their pool")
+		options.stream_allocator = settings.allocator
+		options.window = { size = h2_server_window_size, user = s }
+	}
+
 	driver := H2_Driver_Config {
 		role             = .Server,
 		limits           = limits,
@@ -348,6 +355,10 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 		h2_driver_lost(d, error)
 	}
 
+	if d.engine_ready {
+		http2.connection_window_ask(&d.engine)
+	}
+
 	d.passing = true
 	defer d.passing, d.clock, d.clock_last = false, {}, {}
 
@@ -467,6 +478,11 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 
 	if heap != nil {
 		budget.slot_heap_leave_tally(heap)
+	}
+
+	if s._pledged > 0 {
+		budget.block_unpledge(s._blocks, s._pledged)
+		s._pledged = 0
 	}
 
 	assert(s._tally == {}, "a connection is over and its requests hold memory")
@@ -6387,7 +6403,7 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 		wake = h2_earlier(wake, h2_server_next_tick(s, H2_FIT_PERIOD))
 	}
 
-	if s._starved {
+	if s._starved || http2.connection_window_refused(&s._driver.engine) {
 		wake = h2_earlier(wake, h2_server_next_tick(s, EXCHANGE_STORE_RETRY))
 	}
 
@@ -6431,7 +6447,7 @@ h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
 
 	for st in h2_server_slots(s) {
 		if st != nil && st.request.closed {
-			excess = h2_excess_less(excess, st)
+			excess = h2_excess_less(s, excess, st)
 		}
 	}
 
@@ -6444,10 +6460,8 @@ h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
 			break
 		}
 
-		handled := st.visited != 0
-		code := http2.Error_Code.Cancel if handled else .Refused_Stream
-		excess = h2_excess_less(excess, st)
-		_ = http2.connection_reset(&s._driver.engine, st.handle, code)
+		excess = h2_excess_less(s, excess, st)
+		_ = http2.connection_reset(&s._driver.engine, st.handle, h2_server_shed_code(st))
 		st.reason = mem.Allocator_Error.Out_Of_Memory
 		h2_server_close(s, st, true)
 		shed = true
@@ -6456,11 +6470,31 @@ h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
 	return shed
 }
 
-h2_excess_less :: proc(excess: budget.Block_Tally, st: ^H2_Server_Stream) -> budget.Block_Tally {
+h2_server_window_size :: proc(user: rawptr, least, most: i64) -> i64 {
+	s := cast(^H2_Server)user
+	start, block := i64(http2.INITIAL_WINDOW_SIZE), i64(http2.RECEIVE_CHUNK_MAX)
+	assert(least >= start && least <= most)
+	kept := int((least - start + block - 1) / block)
+	wanted := int((most - start + block - 1) / block)
+	s._pledged = budget.block_pledge(h2_server_blocks(s), s._pledged, kept, wanted)
+
+	return min(start + i64(s._pledged) * block, most)
+}
+
+h2_excess_less :: proc(
+	s: ^H2_Server,
+	excess: budget.Block_Tally,
+	st: ^H2_Server_Stream,
+) -> budget.Block_Tally {
 	held := budget.arena_held(&st.arena)
 
 	if st.store != nil {
 		held.blocks += budget.arena_held(&st.store.arena).blocks
+	}
+
+	if s._config.heap != nil {
+		receive, _ := http2.connection_stream_receive(&s._driver.engine, st.handle)
+		held.blocks += receive.allocated / REQUEST_BLOCK_BYTES
 	}
 
 	return { blocks = excess.blocks - held.blocks, large = excess.large - held.large }
