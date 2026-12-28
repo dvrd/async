@@ -1357,16 +1357,19 @@ turn_clocks_read_lazily_and_anchor_the_wall :: proc(t: ^testing.T) {
 	testing.expect(t, !turn_stale, "a stale read left")
 	testing.expect(t, turn_clock_wall() == wall, "the wall clock moved within the turn")
 
-	anchor_tick, anchor_wall := turn_anchor_tick, turn_anchor_wall
+	turn_anchor_tick = {}
+	defer turn_anchor_tick = {}
 	_, _ = turn_begin()
-	since := time.tick_diff(anchor_tick, turn_tick)
-	testing.expect(t, since < TURN_WALL_ANCHOR)
-	testing.expect_value(t, turn_wall, time.time_add(anchor_wall, since))
-
-	turn_anchor_tick = time.tick_add(turn_anchor_tick, -2 * TURN_WALL_ANCHOR)
-	_, _ = turn_begin()
-	testing.expect(t, turn_anchor_tick == turn_tick, "the wall clock was not read again")
+	testing.expect(t, turn_anchor_tick == turn_tick, "a turn without an anchor took none")
 	testing.expect(t, turn_wall == turn_anchor_wall)
+
+	anchor_tick, anchor_wall := turn_anchor_tick, turn_anchor_wall
+	last := TURN_WALL_ANCHOR - 1
+	testing.expect_value(t, turn_wall_at(time.tick_add(anchor_tick, last)), time.time_add(anchor_wall, last))
+	testing.expect(t, turn_anchor_tick == anchor_tick, "the wall clock was read again too early")
+	late := time.tick_add(anchor_tick, TURN_WALL_ANCHOR)
+	testing.expect(t, turn_wall_at(late) == turn_anchor_wall)
+	testing.expect(t, turn_anchor_tick == late, "the wall clock was not read again")
 }
 
 @(test)
