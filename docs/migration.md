@@ -45,7 +45,7 @@ A packet whose octets find no block is dropped, and the client sends it again. `
 For a host that uses more of the root than `server_begin`:
 
 - The pool of ring groups is gone, and with it `SERVER_POOL_QUIC_RING`, `SERVER_QUIC_RING_SHARE_PERCENT`, `SERVER_MIN_QUIC_RINGS_PER_SHARE`, `QUIC_STREAM_FLOOR_BLOCKS`, `H3_Request_Pools.rings` and `QUIC_Stream_Store.rings`. The number of every pool after `SERVER_POOL_QUIC_STREAM` is one lower. `QUIC_STREAM_STORE_SHARE` is new.
-- `h3_request_pools_init` takes no `rings` and `ring_stride`, and the number of listeners in place of the number of workers; `h3_request_pool_of` takes a listener's index from 0. The pools were split over every worker, so off Linux, where a server has one listener, it could reach only two parts of `workers + 1`.
+- `h3_request_pools_init` takes no `rings`, `ring_stride`, `requests` and `stride`, and the number of listeners in place of the number of workers; `h3_request_pool_of` takes a listener's index from 0. The pools were split over every worker, so off Linux, where a server has one listener, it could reach only two parts of `workers + 1`.
 - `h3_server_begin` on its own has no store. It allows `max_window_bytes`, or 4 MiB for zero, and 100 request streams from the start, as before, and 4 unidirectional streams (16 before).
 
 For a host that drives `shared:async/quic` itself:
@@ -62,25 +62,39 @@ The time now runs from the opening of the stream and starts again at the first o
 
 - **Hosts check:** nothing in code. A client that opens a stream and sends nothing on it for `request_timeout` (30 s) has it reset with H3_REQUEST_CANCELLED, and the connection goes on.
 - A client whose request has arrived whole is no longer told to stop (STOP_SENDING).
-- The block a request works in (48 KB) goes back when the answer was sent or the request was reset. It waited until the client had acknowledged that, so a client that never did kept up to 100 blocks for as long as it stayed, and honest clients kept theirs a round trip too long: of 24,000 requests that 200 clients made over a path with a 50 ms round trip, 30 at a time each, a 1 GiB server with v0.16.2 refused 4,434 for want of a block. It now refuses none for that; at the peak a third of its blocks were in use.
+- The memory a request works in goes back when the answer was sent or the request was reset. It was a block of 48 KB and waited until the client had acknowledged that, so a client that never did kept up to 100 blocks for as long as it stayed, and honest clients kept theirs a round trip too long: of 24,000 requests that 200 clients made over a path with a 50 ms round trip, 30 at a time each, a 1 GiB server with v0.16.2 refused 4,434 for want of a block. It now refuses none for that.
 - For a host that drives `shared:async/quic` itself: `stop_sending_with_error` gives up what waits on the stream and lets the peer send as much on the others. `read` returns no more octets of it. The stream is gone once its size is known and what was sent on it is acknowledged; it was gone only once every octet had come.
 
 ### An HTTP/3 connection holds a record for a request only while the request is open
 
 Every HTTP/3 connection carried tables for 16 streams for as long as it lived, whatever its client had open, and gave its client's unidirectional streams buffers as large as a request's. A connection that waits for the next request has no request open at all.
 
-A request now takes a record of 960 octets when its stream opens and gives it back when the stream is gone. The connection itself holds four small records for its client's unidirectional streams, and their buffers (8,320 octets each) only while something in them waits.
+A request now takes a record of 1,024 octets when its stream opens and gives it back when the stream is gone. The connection itself holds four small records for its client's unidirectional streams, and their buffers (8,320 octets each) only while something in them waits.
 
-- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool of these records `h3.stream`; it was `h3.slot_page`. It has eight records for each block of `h3.request` (`SERVER_H3_STREAMS_PER_REQUEST`), and a request that finds it empty is reset with `H3_REQUEST_REJECTED`, as before.
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool of these records `h3.stream`; it was `h3.slot_page`. It takes 3% of what `memory_limit` leaves for the shared pools (`SERVER_H3_RECORD_SHARE_PERCENT`), and a request that finds it empty is reset with `H3_REQUEST_REJECTED`, as before.
 - A client may have 4 unidirectional streams open at once on every listener. HTTP/3 has a use for three; a listener begun on its own with `h3_server_begin` allowed 16.
 - Root: `SERVER_POOL_H3_PAGE` is `SERVER_POOL_H3_STREAM`, `H3_Request_Pools.pages` is `records` and `H3_Live_Config.page_pool` is `record_pool`.
 - For a host that drives `shared:async/http/v3` itself: a block of `Live_Config.record_pool` is `STREAM_RECORD_BYTES` octets, and without a pool the records come from the listener's allocator. `Live.uni_streams` and `Live.requests` take the place of the slot tables, `PEER_UNI_STREAMS` is 4, and `START_UNI_STREAMS`, `LIVE_STREAMS`, `LIVE_SLOT_PAGE`, `Live_Slot_Page` and `SLOT_PAGE_BYTES` are gone.
+
+### An HTTP/3 request takes its memory in blocks of 4 KB
+
+An HTTP/3 request took a block of 48,192 octets with its first octet: room for the largest header section and the largest answer it may have. A usual request fills less than 2 KB. A 1 GiB server for 1,000 connections had 1,879 of these blocks, and 20 clients with 100 open requests each held them all.
+
+A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 requests, and another 4 KB when the first is full. The header section a browser sends and the head of the answer fit in one; the server's own record of the request takes a second. The same server has 57,693 of these blocks, enough for 28,846 requests at once. A header section of more than 4,000 octets waits in a block of `request.large` until it is whole. A single value of that size stays in one as long as the request lives.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has no `h3.request` any more. Its share went to `request.block`, `request.large` and `h3.stream`, so watch `request.block` where you watched `h3.request`.
+- A request that finds no block while its headers arrive is reset with `H3_REQUEST_REJECTED`, as before, and its connection goes on. One that finds none for its answer is reset with `H3_INTERNAL_ERROR`.
+- Root: `SERVER_POOL_H3_REQUEST`, `SERVER_H3_STREAMS_PER_REQUEST`, `Server_Memory_Shape.h3_block_bytes`, `h3_request_block_bytes` and `server_h3_request_bytes` are gone, and the number of every pool after `SERVER_POOL_REQUEST_LARGE` is one lower. `SERVER_H3_SHARE_PERCENT` is `SERVER_H3_REQUEST_SHARE_PERCENT` and `SERVER_H3_RECORD_SHARE_PERCENT`, `SERVER_MIN_H3_PER_SHARE` is `SERVER_MIN_H3_RECORDS_PER_SHARE`, `H3_Held_Block` is `H3_Held_Memory` and `h3_record_pool` is `h3_block_pool`.
+- For a host that drives `shared:async/http/v3` itself: `Live_Config.request_pool` has blocks of 4,096 octets or more. Over a fixed region it also needs a `large` pool, with blocks of `request_large_bytes(config)`. Without a pool every connection has one of its own over its allocator. `request_block_bytes` and `Request_Block_Layout` are gone, `held_block_take` and `held_block_give` are `held_memory_take` and `held_memory_give`.
+- `Block_Pool_Config.serialized` is new in `shared:async/budget`: a pool whose users take turns, from whatever thread each turn runs on.
 
 ### A QUIC connection takes the records past its first sixteen streams eight at a time
 
 A connection holds the QUIC records of 16 streams. With the 17th it took a block of 46 KB with the records of 136 more. A 1 GiB server for 1,000 connections had 440 of these blocks, so no more than 440 clients could have more streams open at the same time.
 
-It now takes a page of eight records, 2,880 octets, when it needs one, and gives back the last page once nothing on it is open and its peer may not open streams that need it. The same server has 4,804 pages. A client with 31 requests open takes seven while they are open. Its connection keeps three after them, for the requests the client may open next.
+It now takes a page of eight records, 2,880 octets, when it needs one, and gives back the last page once nothing on it is open and its peer may not open streams that need it. The same server has 2,480 pages. A client with 31 requests open takes seven while they are open. Its connection keeps three after them, for the requests the client may open next.
+
+There are only as many pages as the server has memory for requests, less the first nine requests of every connection. Whatever other clients open, a connection finds a record for its first nine requests on a server with up to 1,500 HTTP/3 connections for each GiB of `memory_limit`. With more connections than that, half of the records are kept for first requests. A client that finds no page left for its connection may open nine requests at once, and more when some go back.
 
 - **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool `quic.stream_page`; it was `quic.stream_extension`.
 - Root: `SERVER_POOL_QUIC_EXTENSION` is `SERVER_POOL_QUIC_PAGE`, `SERVER_QUIC_EXTENSION_SHARE_PERCENT` is `SERVER_QUIC_PAGE_SHARE_PERCENT`, `SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE` (1) is `SERVER_MIN_QUIC_PAGES_PER_SHARE`, `server_quic_extension_bytes` is `server_quic_page_bytes`, and `H3_Request_Pools.extensions` is `stream_pages`.
