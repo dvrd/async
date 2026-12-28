@@ -1099,6 +1099,10 @@ client_close :: proc(c: ^Client) {
 		c.early_started = false
 	}
 
+	for out in ([3]^Out_Stream{ &c.control, &c.encoder_out, &c.decoder_out }) {
+		out_release(&c.qpack, out)
+	}
+
 	qpack_transport_destroy(&c.qpack)
 	quic.handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.private_key, size_of(c.private_key))
@@ -3488,7 +3492,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				return true, true
 			}
 
-			if !qpack_out_room(&c.decoder_out, 16) {
+			if !qpack_out_room(&c.qpack, &c.decoder_out, 16) {
 				s.qpack_waiting = true
 				return true, true
 			}

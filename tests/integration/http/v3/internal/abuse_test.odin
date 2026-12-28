@@ -1783,14 +1783,15 @@ h3_instructions_that_wait_for_room_are_read_when_there_is_room :: proc(t: ^testi
 
 	instructions: [100]u8
 	mem.set(&instructions, NO_CAPACITY, len(instructions))
-	sent, n := live.encoder.sent, live.encoder.n
-	live.encoder.sent, live.encoder.n = 0, 0
-	live.decoder.n = len(live.decoder.data)
+	live.encoder.opened = false
+	out_compact(&live.decoder)
+	assert(out_grow(&live.qpack, &live.decoder))
+	live.decoder.n = OUT_MOST
 	wrote, e := quic.write(&c.transport, c.encoder_out.id, instructions[:], false)
 	assert(wrote == len(instructions) && e == .None)
 
 	for room in ([2]bool{false, true}) {
-		if room do live.encoder.sent, live.encoder.n = sent, n
+		if room do live.encoder.opened = true
 		listener_mark(&server.listener, live.serial)
 		wanted := 0 if room else len(instructions)
 		waiting := -1

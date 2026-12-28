@@ -40,7 +40,8 @@ START_REQUEST_STREAMS :: 9
 #assert(START_REQUEST_STREAMS + PEER_UNI_STREAMS + SERVER_UNI_STREAMS <= quic.STREAM_RESIDENT)
 SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
-LIVE_OUT :: 1024
+OUT_SMALL :: 64
+OUT_MOST :: 1024
 PEER_TRANSPORT_PARAMETERS_MAX :: 1024
 
 Live_Level :: enum {
@@ -56,13 +57,11 @@ Ack_Window :: struct {
 }
 
 Out_Stream :: struct {
-	id:       u64,
-	data:     [LIVE_OUT]u8,
-	n:        int,
-	sent:     int,
-	fin:      bool,
-	fin_sent: bool,
-	max_off:  u64,
+	id:      u64,
+	small:   [OUT_SMALL]u8,
+	block:   []u8,
+	n, sent: int,
+	opened:  bool,
 }
 
 Uni_Stream :: struct {
@@ -912,6 +911,11 @@ live_release_application :: proc(state: ^Live) {
 	}
 
 	live_slots_free(state)
+
+	for out in ([3]^Out_Stream{ &state.control, &state.encoder, &state.decoder }) {
+		out_release(&state.qpack, out)
+	}
+
 	qpack_transport_destroy(&state.qpack)
 }
 
@@ -1104,7 +1108,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 		settings[len(settings) - 1].value = 1
 	}
 
-	cn, cerr, cerr_scope := encode_control(state.control.data[:], settings[:])
+	cn, cerr, cerr_scope := encode_control(state.control.small[:], settings[:])
 
 	if cerr != nil {
 		die_h3(state, "control", cerr, cerr_scope)
@@ -1112,7 +1116,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	}
 
 	state.control.n = cn
-	en, eerr := varint_encode(state.encoder.data[:], STREAM_ENCODER)
+	en, eerr := varint_encode(state.encoder.small[:], STREAM_ENCODER)
 
 	if eerr != nil || en <= 0 {
 		die_h3(state, "encoder stream", eerr, .None)
@@ -1120,7 +1124,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	}
 
 	state.encoder.n = en
-	dn, derr := varint_encode(state.decoder.data[:], STREAM_DECODER)
+	dn, derr := varint_encode(state.decoder.small[:], STREAM_DECODER)
 
 	if derr != nil || dn <= 0 {
 		die_h3(state, "decoder stream", derr, .None)

@@ -650,7 +650,7 @@ h3_server_shutdown_sends_two_goaway_frames :: proc(t: ^testing.T) {
 	testing.expect(t, s.draining, "requests after the second GOAWAY are refused")
 	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == 16)
 	testing.expect(t, goaway_write_pending(&s.shutdown, .Server, &s.control))
-	id, e, _ := goaway_decode(s.control.data[first + 2:s.control.n], .Server)
+	id, e, _ := goaway_decode(out_waiting(&s.control, OUT_MOST)[first + 2:], .Server)
 	testing.expect(t, e == nil && id == 16)
 	testing.expect(t, live_goaway_tick(s, at + 1000))
 	testing.expect_value(t, s.shutdown.sent_id, u64(16))
@@ -687,20 +687,50 @@ goaway_role_ids_monotonic_and_exact_payload :: proc(t: ^testing.T) {
 goaway_queue_survives_output_pressure_without_overwrite :: proc(t: ^testing.T) {
 	state: Goaway_State
 	out: Out_Stream
-	for &b in out.data {b = 77}; out.n = len(out.data)
+	mem.set(&out.small, 77, OUT_SMALL)
+	out.n = OUT_SMALL
 	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 8)), nil)
-	testing.expect(t, goaway_write_pending(&state, .Server, &out) && state.pending && out.data[0] == 77)
+	testing.expect(t, goaway_write_pending(&state, .Server, &out) && state.pending && out.small[0] == 77)
 	out.sent = out.n
 	testing.expect(
 		t,
 		goaway_write_pending(&state, .Server, &out) && !state.pending && state.sent && state.sent_id == 8,
 	)
-	f, n, e, _ := frame_decode(out.data[:out.n], 64)
+	f, n, e, _ := frame_decode(out_waiting(&out, OUT_MOST), 64)
 	testing.expect(t, e == nil && n == out.n && f.type == FRAME_GOAWAY)
 	id, de, _ := goaway_decode(f.payload, .Server)
 	testing.expect(t, de == nil && id == 8)
 	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 12)), Error_Code.H3_Id_Error)
 	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 0)), nil)
+}
+
+@(test)
+h3_every_critical_stream_is_written_after_one_gave_its_block_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	defer live_slots_free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+
+	for out, i in ([3]^Out_Stream{&s.control, &s.encoder, &s.decoder}) {
+		out.id = u64(3 + 4 * i)
+		assert(out_grow(&s.qpack, out))
+		out.n = 200
+	}
+
+	live_write_critical(s)
+	testing.expect(t, !s.dead, s.reason)
+
+	for out in ([3]^Out_Stream{&s.control, &s.encoder, &s.decoder}) {
+		b := quic.find_buf(&s.transport, out.id)
+		testing.expectf(t, b != nil && b.n == 200, "stream %d was not written", out.id)
+		testing.expect(t, out.block == nil && out.n == 0 && out.sent == 0 && out.opened)
+	}
+
+	testing.expect(t, live_streams_sent(s))
 }
 
 @(test)
@@ -913,6 +943,12 @@ qpack_cancel_probe_handler :: proc(data: rawptr, r: ^Server_Request, response: ^
 
 	return .Ready
 }
+
+out_fill :: proc(q: ^Qpack_Transport, out: ^Out_Stream) {
+	assert(out_grow(q, out))
+	out.n = OUT_MOST
+}
+
 @(test)
 qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requests :: proc(t: ^testing.T) {
 	server := new(Live)
@@ -939,7 +975,8 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 		response = {stream = {data = &probe, drop = qpack_cancel_probe_drop}},
 	})
 
-	server.decoder.n = len(server.decoder.data)
+	out_fill(&server.qpack, &server.decoder)
+	defer out_release(&server.qpack, &server.decoder)
 	live_receive_application(server)
 	testing.expect(t, !server.dead && cancelled.cancel_pending && cancelled.released)
 	testing.expect_value(t, probe.released, 1)
@@ -1357,7 +1394,8 @@ h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc
 	defer qpack_transport_destroy(&s.qpack)
 	slot := phase_test_open(s, 100)
 	slot.qpack_waiting = true
-	s.decoder.n = len(s.decoder.data)
+	out_fill(&s.qpack, &s.decoder)
+	defer out_release(&s.qpack, &s.decoder)
 	assert(request_phase_tick_at(s, 110))
 	testing.expect(t, slot.released && slot.cancel_pending && !s.dead)
 	s.decoder.sent = s.decoder.n
@@ -1574,7 +1612,8 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	healthy.phase = .Handler
 	healthy.phase_until = transport_now() + 10000
 	s.decoder.id = 3
-	s.decoder.n = len(s.decoder.data)
+	out_fill(&s.qpack, &s.decoder)
+	defer out_release(&s.qpack, &s.decoder)
 	assert(request_phase_tick_at(s, 100))
 	testing.expect(t, cancelled.released && cancelled.cancel_pending && probe.dropped == 1 && probe.released == 1)
 	live_write_out(s, &s.decoder)
@@ -3062,7 +3101,8 @@ h3_a_one_way_stream_that_cannot_be_parsed_waits_at_its_window :: proc(t: ^testin
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	s.transport.reader = {take = live_stream_take, user = s, holds = true}
-	s.decoder.n = len(s.decoder.data)
+	out_fill(&s.qpack, &s.decoder)
+	defer out_release(&s.qpack, &s.decoder)
 	octets: [quic.CONNECTION_STREAM_BYTES]u8
 	mem.set(&octets, NO_CAPACITY, len(octets))
 	octets[0] = u8(STREAM_ENCODER)

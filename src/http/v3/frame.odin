@@ -1275,7 +1275,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 		switch frame.type {
 		case FRAME_HEADERS:
-			if !qpack_out_room(&c.decoder_out, 16) {
+			if !qpack_out_room(&c.qpack, &c.decoder_out, 16) {
 				stream.qpack_waiting = true
 				return
 			}

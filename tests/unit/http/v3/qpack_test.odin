@@ -861,6 +861,8 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	)
 	defer qpack_transport_destroy(&receiver)
 	instructions, feedback: Out_Stream
+	defer out_release(&sender, &instructions)
+	defer out_release(&receiver, &feedback)
 	testing.expect_value(
 		t,
 		test_error(qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2})),
@@ -887,7 +889,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	storage: [1024]u8
 	_, _, _, _, blocked, _ := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
 	testing.expect_value(t, blocked, HTTP3_Error.Blocked)
-	for b in instructions.data[:instructions.n] {
+	for b in out_waiting(&instructions, OUT_MOST) {
 		fragment := [1]u8{b}
 		used, feed_error, _ := qpack_feed_encoder(&receiver, &dec, &feedback, fragment[:])
 		testing.expect(t, feed_error == nil && used == 1)
@@ -896,7 +898,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	count, _, _, ack, decoded_error, _ := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
 	testing.expect(t, decoded_error == nil && count == len(fields) && ack)
 	testing.expect_value(t, qpack_ack_section(&receiver, &feedback, 0), nil)
-	_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 	testing.expect_value(t, e, nil)
 
 	for ref in enc.outstanding {
@@ -909,7 +911,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	feedback.n = 0
 	feedback.sent = 0
 	testing.expect_value(t, qpack_cancel_section(&receiver, &dec, &feedback, 4), nil)
-	_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 	testing.expect_value(t, e, nil)
 
 	for ref in enc.outstanding {
@@ -929,6 +931,8 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 	)
 	defer qpack_transport_destroy(&receiver)
 	instructions, feedback: Out_Stream
+	defer out_release(&sender, &instructions)
+	defer out_release(&receiver, &feedback)
 	assert(
 		test_error(qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 1})) ==
 		nil,
@@ -938,11 +942,11 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 		value := fmt.tprintf("value-%d", i)
 		fields := []Field{{"x-repeat", value, false}}
 		assert(qpack_prepare_fields(&sender, &enc, &instructions, fields) == nil)
-		_, e, _ := qpack_feed_encoder(&receiver, &dec, &feedback, instructions.data[:instructions.n])
+		_, e, _ := qpack_feed_encoder(&receiver, &dec, &feedback, out_waiting(&instructions, OUT_MOST))
 		assert(e == nil)
 		instructions.n = 0
 		instructions.sent = 0
-		_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+		_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 		assert(e == nil)
 		feedback.n = 0
 		feedback.sent = 0
@@ -978,13 +982,87 @@ qpack_transport_feedback_backpressure_preserves_unconsumed_bytes :: proc(t: ^tes
 	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
 	defer qpack_transport_destroy(&q)
 	feedback: Out_Stream
-	feedback.n = len(feedback.data)
+	defer out_release(&q, &feedback)
+	out_fill(&q, &feedback)
 	instruction := [1]u8{0x20}
 	used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
 	testing.expect(t, e == nil && used == 0 && len(q.encoder_input) == 0)
 	feedback.sent = feedback.n
 	used, e, _ = qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
 	testing.expect(t, e == nil && used == 1 && len(q.encoder_input) == 0)
+}
+
+@(test)
+h3_a_control_buffer_takes_a_block_only_while_more_waits :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	q := Qpack_Transport { allocator = mem.tracking_allocator(&track) }
+	out: Out_Stream
+
+	for i in 0 ..< OUT_SMALL {
+		out.small[i] = u8(i)
+	}
+
+	out.n = OUT_SMALL - 16
+	testing.expect(t, qpack_out_room(&q, &out, 16) && out.block == nil, "16 octets fit beside what waits")
+	testing.expect(t, qpack_out_room(&q, &out, 17) && len(out.block) == OUT_MOST)
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_MOST - out.n + 1), "a block has an end")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_MOST - out.n))
+	waiting := out_waiting(&out, OUT_MOST)
+	testing.expect_value(t, len(waiting), OUT_SMALL - 16)
+
+	for octet, i in waiting {
+		testing.expect_value(t, octet, u8(i))
+	}
+
+	out_advance(&q, &out, 10)
+	testing.expect(t, out.block != nil && out_waiting(&out, 1)[0] == 10, "the rest still waits")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_MOST - len(waiting) + 10) && out_waiting(&out, 1)[0] == 10)
+	out_advance(&q, &out, out.n)
+	testing.expect(t, out.block == nil && out.n == 0 && out.sent == 0 && out.opened)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_MOST + 1) && out.block == nil)
+	q.allocator = {procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}}
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_SMALL + 1), "there is no memory for a block")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_SMALL), "the small part is always there")
+}
+
+@(test)
+h3_a_burst_of_section_acknowledgements_waits_for_no_round_trip :: proc(t: ^testing.T) {
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
+	defer qpack_transport_destroy(&q)
+	out: Out_Stream
+	defer out_release(&q, &out)
+
+	for i in 0 ..< u64(MAX_REQUEST_STREAMS) {
+		if !testing.expect_value(t, qpack_ack_section(&q, &out, 4 * i), nil) {
+			break
+		}
+	}
+
+	testing.expect_value(t, q.stats.section_acks, MAX_REQUEST_STREAMS)
+}
+
+@(test)
+h3_the_longest_settings_fit_a_control_buffer :: proc(t: ^testing.T) {
+	settings := [?]Setting {
+		{SETTING_QPACK_MAX_TABLE_CAPACITY, MAX_VARINT},
+		{SETTING_QPACK_BLOCKED_STREAMS, MAX_VARINT},
+		{SETTING_MAX_FIELD_SECTION_SIZE, MAX_VARINT},
+		{SETTING_ENABLE_CONNECT_PROTOCOL, 1},
+	}
+	out: Out_Stream
+	n, e, _ := encode_control(out.small[:], settings[:])
+	testing.expect_value(t, e, nil)
+	out.n = n
+	state := Goaway_State { pending = true, pending_id = GOAWAY_SERVER_MAX }
+	testing.expect(t, goaway_write_pending(&state, .Server, &out) && !state.pending, "a GOAWAY fits behind them")
 }
 
 @(test)
@@ -1055,6 +1133,7 @@ h3_qpack_encoder_takes_the_configured_field_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, encoded, Error(.Limit_Exceeded))
 	instructions := new(Out_Stream)
 	defer free(instructions)
+	defer out_release(&q, instructions)
 	testing.expect_value(t, test_error(qpack_peer_settings(&q, &enc, instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2})), nil)
 	_, encoded = block_encode(&enc, 4, wire, fields[:FIELDS])
 	testing.expect_value(t, encoded, nil)
@@ -1070,6 +1149,7 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	assert(qpack_transport_init(&sender, &enc, &unused, {table_capacity = 256, blocked_streams = 2}) == nil)
 	defer qpack_transport_destroy(&sender)
 	instructions: Out_Stream
+	defer out_release(&sender, &instructions)
 	peer := Peer_Settings {
 		qpack_max_table       = u64(MAX_TABLE_CAPACITY) * 4,
 		qpack_blocked_streams = u32(MAX_BLOCKED_STREAMS),
@@ -1095,6 +1175,7 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	assert(qpack_transport_init(&wide_sender, &wide_enc, &wide_unused, {table_capacity = 256, blocked_streams = 2}) == nil)
 	defer qpack_transport_destroy(&wide_sender)
 	wide_instructions: Out_Stream
+	defer out_release(&wide_sender, &wide_instructions)
 	peer.qpack_max_table = u64(1) << 40
 	testing.expect_value(t, test_error(qpack_peer_settings(&wide_sender, &wide_enc, &wide_instructions, peer)), nil)
 	testing.expect_value(t, wide_enc.peer_max_capacity, u64(1) << 40)
@@ -1162,6 +1243,7 @@ h3_qpack_encoder_stream_takes_inserts_up_to_the_configured_field_bytes :: proc(t
 	at += FIELD
 	feedback := new(Out_Stream)
 	defer free(feedback)
+	defer out_release(&q, feedback)
 	taken := 0
 
 	for taken < at {

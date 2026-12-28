@@ -29,7 +29,8 @@ Goaway_Server :: struct {
 
 goaway_server_append :: proc(live: ^Live, frames: ..[]u8) {
 	for f in frames {
-		live.control.n += copy(live.control.data[live.control.n:], f)
+		assert(qpack_out_room(&live.qpack, &live.control, len(f)))
+		live.control.n += copy(out_free(&live.control), f)
 	}
 }
 

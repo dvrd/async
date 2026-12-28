@@ -1557,7 +1557,7 @@ h3_client_advertises_its_head_bound :: proc(t: ^testing.T) {
 		c := new(Client)
 		c.request.max_head_bytes = bound[0]
 		testing.expect(t, client_early_setup(c))
-		frame, _, decoded, _ := frame_decode(c.control.data[1:c.control.n], 1024)
+		frame, _, decoded, _ := frame_decode(out_waiting(&c.control, OUT_MOST)[1:], 1024)
 		testing.expect_value(t, decoded, nil)
 		settings: [8]Setting
 		n, settings_error, _ := settings_decode(frame.payload, settings[:])

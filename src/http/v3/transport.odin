@@ -2454,16 +2454,16 @@ client_early_setup :: proc(c: ^Client) -> bool {
 		{ SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes) },
 	}
 
-	n, e, _ := encode_control(c.control.data[:], settings[:])
+	n, e, _ := encode_control(c.control.small[:], settings[:])
 
 	if e != nil {
 		return client_fail(c, .Protocol, "early control")
 	}
 
 	c.control.n = n
-	c.encoder_out.data[0] = 2
+	c.encoder_out.small[0] = u8(STREAM_ENCODER)
 	c.encoder_out.n = 1
-	c.decoder_out.data[0] = 3
+	c.decoder_out.small[0] = u8(STREAM_DECODER)
 	c.decoder_out.n = 1
 
 	return true

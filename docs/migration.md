@@ -103,6 +103,12 @@ A connection carried the whole record of its handshake for as long as it lived: 
 - For a host that drives `shared:async/quic` itself: `handshake_init` takes a `^Handshake_Levels` after the `Handshake`. The keys of both levels, the secret and the CRYPTO buffers are in it; `h.initial`, `h.handshake_read` and the other names still reach them. A client's connection goes on using it after `adopt_established`, so it has to live as long as the connection; a server's connection does not (`c.hs.levels` is nil). `handshake_save` and `handshake_copy` copy a handshake with its levels. `Handshake.zero_rtt` takes the place of `zero_rtt_write` and `zero_rtt_read`: a client only writes with it, a server only reads. `connection_release_crypto` is gone.
 - The CONNECTION_CLOSE a closed connection repeats was kept in 1,200 octets of every connection. Only an Initial packet is that long, and a connection that sends one still has its handshake: the packet is kept there, and `Connection.closing_packet` holds the 79 octets any other close can take (`CLOSING_PACKET_MAX`, in place of `CLOSING_DATAGRAM_MAX`).
 
+### An HTTP/3 connection holds its control messages only while they wait
+
+Three streams of every HTTP/3 connection carry settings, GOAWAY and the instructions of header compression. Each had a buffer of 1 KB for what its QUIC stream cannot take yet, and a quiet connection has nothing there. A connection now has 64 octets for each, room for its settings and a GOAWAY. Where more has to wait, which takes a dynamic header table (`H3_Server_Config.qpack`), a block of 1 KB comes from the heap and goes back when it is sent.
+
+- **Hosts check:** nothing in code. `Out_Stream` has `small` and `block` in place of `data` (`out_waiting` gives the octets that wait), and `LIVE_OUT` is `OUT_MOST`. `qpack_out_room` takes the `Qpack_Transport` first.
+
 ### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
 
 HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.

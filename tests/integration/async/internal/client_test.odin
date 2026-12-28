@@ -759,7 +759,7 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 		goaway: [16]u8
 		n, e, _ := http3.goaway_encode(goaway[:], .Client, 0)
 		assert(e == nil)
-		live.control.n += copy(live.control.data[live.control.n:], goaway[:n])
+		live.control.n += copy(http3.out_free(&live.control), goaway[:n])
 	}
 	if live == s.first {
 		return .Pending

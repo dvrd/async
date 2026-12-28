@@ -58,8 +58,8 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 		}
 	}
 
-	n := copy(p.control.data[:], []u8{u8(STREAM_CONTROL), u8(FRAME_SETTINGS), u8(pn)})
-	n += copy(p.control.data[n:], payload[:pn])
+	n := copy(p.control.small[:], []u8{u8(STREAM_CONTROL), u8(FRAME_SETTINGS), u8(pn)})
+	n += copy(p.control.small[n:], payload[:pn])
 	p.control.n = n
 	s.rewritten += 1
 }

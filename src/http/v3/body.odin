@@ -369,7 +369,7 @@ live_body_trailers :: proc(
 		return true
 	}
 
-	if !qpack_out_room(&s.decoder, 16) {
+	if !qpack_out_room(&s.qpack, &s.decoder, 16) {
 		slot.qpack_waiting = true
 		return false
 	}

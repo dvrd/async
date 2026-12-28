@@ -859,7 +859,7 @@ live_request_section :: proc(
 	payload: []u8,
 	consumed: int,
 ) -> bool {
-	if !qpack_out_room(&s.decoder, 16) {
+	if !qpack_out_room(&s.qpack, &s.decoder, 16) {
 		slot.qpack_waiting = true
 		return true
 	}
@@ -1341,7 +1341,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	n, e := bounded_stream_write(
 		&s.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
+		out_waiting(out, quic.CONNECTION_STREAM_BYTES),
 		false,
 	)
 
@@ -1355,14 +1355,14 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 		return
 	}
 
-	out.sent += n
+	out_advance(&s.qpack, out, n)
 }
 
 live_write_critical :: proc(s: ^Live) {
 	for out in ([3]^Out_Stream{ &s.control, &s.encoder, &s.decoder }) {
 		live_write_out(s, out)
 
-		if s.dead || out.sent == 0 {
+		if s.dead || !out.opened {
 			return
 		}
 	}
@@ -2383,14 +2383,14 @@ client_adopt :: proc(c: ^Client) -> bool {
 		{ SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes) },
 	}
 
-	n, e2, _ := encode_control(c.control.data[:], settings[:])
+	n, e2, _ := encode_control(c.control.small[:], settings[:])
 
 	if e2 != nil {
 		return client_fail(c, .Protocol, "control")
 	}; c.control.n = n
-	c.encoder_out.data[0] = 2
+	c.encoder_out.small[0] = u8(STREAM_ENCODER)
 	c.encoder_out.n = 1
-	c.decoder_out.data[0] = 3
+	c.decoder_out.small[0] = u8(STREAM_DECODER)
 	c.decoder_out.n = 1
 
 	return true
@@ -2630,7 +2630,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 	n, e := bounded_stream_write(
 		&c.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
+		out_waiting(out, quic.CONNECTION_STREAM_BYTES),
 		false,
 	)
 
@@ -2647,7 +2647,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 		return client_fail(c, .Protocol, "control write")
 	}
 
-	out.sent += n
+	out_advance(&c.qpack, out, n)
 
 	return true
 }
@@ -3630,12 +3630,7 @@ goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Strea
 		return true
 	}
 
-	if out.sent > 0 {
-		copy(out.data[:], out.data[out.sent:out.n])
-		out.n -= out.sent
-		out.sent = 0
-	}
-
+	out_compact(out)
 	frame: [16]u8
 	n, e, _ := goaway_encode(frame[:], sender, state.pending_id)
 
@@ -3643,11 +3638,11 @@ goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Strea
 		return false
 	}
 
-	if n > len(out.data) - out.n {
+	if n > len(out_free(out)) {
 		return true
 	}
 
-	out.n += copy(out.data[out.n:], frame[:n])
+	out.n += copy(out_free(out), frame[:n])
 	state.sent = true
 	state.sent_id = state.pending_id
 	state.pending = false

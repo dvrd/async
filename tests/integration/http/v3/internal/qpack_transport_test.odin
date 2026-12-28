@@ -53,6 +53,7 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	_, _, _, _, waiting, _ := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
 	testing.expect_value(t, waiting, HTTP3_Error.Blocked)
 	feedback: Out_Stream
+	defer out_release(&q, &feedback)
 
 	for b in instructions {
 		fragment := [1]u8{b}
@@ -68,6 +69,7 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	}
 
 	outbound: Out_Stream
+	defer out_release(&q, &outbound)
 	settled, _ := qpack_peer_settings(&q, &enc, &outbound, {qpack_max_table = 4096, qpack_blocked_streams = 4})
 	assert(settled == nil)
 	response := []Field{{":status", "200", false}, {"x-independent", "odin-value", false}}
@@ -84,7 +86,7 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 		"4096",
 		"4",
 		"4",
-		hex_text(instruction_hex[:], outbound.data[:outbound.n]),
+		hex_text(instruction_hex[:], out_waiting(&outbound, OUT_MOST)),
 		hex_text(block_hex[:], wire[:n]),
 	)
 
