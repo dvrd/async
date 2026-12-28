@@ -3319,6 +3319,7 @@ conn_a_lost_close_is_resent_unchanged_at_every_level :: proc(t: ^testing.T) {
 		quic.cancel(p.client)
 		testing.expect(t, p.client.closing_packet == {}, "a cancelled connection kept its close")
 		testing.expect(t, p.client.spaces.closing_packet == {}, "a cancelled connection kept its Initial close")
+		testing.expect(t, p.client.spaces.material.shared == {}, "a cancelled connection kept its secret")
 	}
 }
 
