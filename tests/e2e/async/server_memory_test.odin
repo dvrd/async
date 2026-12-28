@@ -7,6 +7,7 @@ import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -175,19 +176,38 @@ server_memory_follows_the_connections_that_are_open :: proc(t: ^testing.T) {
 			)
 			for socket in open do net.close(socket)
 			testing.expect(t, sm_connections_reach(app, 0), "every connection ended")
-			left := async.server_memory(&app.server).used_bytes - start.used_bytes
+			kept := async.SERVER_CONNECTIONS_KEPT * sm_slot_pages_bytes(stride)
+			left := sm_bytes_fall_to(app, start.used_bytes + kept) - start.used_bytes
 			testing.expectf(
 				t,
-				left <= SM_FOLLOWED / 10 * stride,
-				"round %d: %d octets still held once the connections left, %d while they were open",
+				left <= kept,
+				"round %d: %d octets still held once the connections left, %d at most in %d slots, %d while they were open",
 				round,
 				left,
+				kept,
+				async.SERVER_CONNECTIONS_KEPT,
 				grown,
 			)
 		}
 	}
 	us_stop(t, app)
 	us_end(t, app)
+}
+
+sm_slot_pages_bytes :: proc(stride: i64) -> i64 {
+	page := i64(posix.sysconf(._PAGESIZE))
+	touched_wherever_it_begins := stride / page + 2
+	return touched_wherever_it_begins * page
+}
+
+sm_bytes_fall_to :: proc(app: ^US_App, most: i64) -> (used: i64) {
+	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
+		used = async.server_memory(&app.server).used_bytes
+		if used <= most do return used
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return used
 }
 
 sm_connections_reach :: proc(app: ^US_App, want: int) -> bool {
