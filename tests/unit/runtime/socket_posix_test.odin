@@ -4,6 +4,7 @@ package async_runtime
 import "core:net"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 @(test)
 invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) {
@@ -18,6 +19,9 @@ invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) 
 	testing.expect(t, queue_error == Platform_Error.EBADF || queue_error == .Unsupported_Operation)
 	limit_error := socket_limit_unsent(net.TCP_Socket(-1), 4096)
 	testing.expect(t, limit_error == Platform_Error.EBADF || limit_error == .Unsupported_Operation)
+	farewell, give_up_error := socket_give_up(net.TCP_Socket(-1), time.Second)
+	testing.expect(t, !farewell)
+	testing.expect(t, give_up_error == Platform_Error.EBADF || give_up_error == .Unsupported_Operation)
 }
 
 test_pipe :: proc() -> [2]posix.FD {

@@ -683,9 +683,11 @@ tls_direct_close_ends_at_its_deadline_when_the_peer_reads_nothing :: proc(t: ^te
 		received, last := td_filler_drain(t, conn)
 		testing.expectf(t, received < f.written, "%d of %d octets arrived after the cut", received, f.written)
 		testing.expectf(t, last != tls_api.Error(tls_api.Protocol_Error.Close_Notify), "a cut answer ended cleanly")
-		transport := cast(^net.TCP_Connection)conn.transport.data
-		sent, error := net.send_tcp(transport.socket, {0})
-		testing.expectf(t, error != nil, "the connection still takes octets: %d", sent)
+		when ODIN_OS == .Linux {
+			transport := cast(^net.TCP_Connection)conn.transport.data
+			sent, error := net.send_tcp(transport.socket, {0})
+			testing.expectf(t, error != nil, "the connection still takes octets: %d", sent)
+		}
 	})
 }
 

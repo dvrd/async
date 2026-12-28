@@ -3129,6 +3129,7 @@ internal	SERVER_TLS_SHARE_PERCENT	const	untyped integer
 internal	SERVER_UNSENT_BYTES	const	untyped integer
 internal	SERVER_WORKER_FIXED_BYTES	const	untyped integer
 internal	SERVER_WS_SESSION_SHARE_PERCENT	const	untyped integer
+internal	STREAM_ABORT_FAREWELL	const	type_of(time.Second)
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
 internal	STREAM_TEARDOWN_TIMEOUT	alias	time.Second

@@ -271,6 +271,29 @@ long one connection serves, use `max_connection_duration`: past it no new
 request is served on the connection, and it closes once the response in
 progress was written (that response is not cut).
 
+### What a client hears when it is cut (decided 2026-12)
+
+`stream_abort` ends a connection whose peer has not taken what it was sent: the
+client went over a time limit, or a client that waits needs what it holds. The
+system would keep those octets and go on offering them, so on Linux the runtime
+asks it first (`give_up`, src/runtime/socket.odin):
+
+- The peer's machine confirms what reaches it, and only its program does not
+  read: the connection is reset. The octets are freed at once, and the peer
+  hears of it at once.
+- Packets went unanswered, so the line is probably dead: a reset is sent once
+  and would be lost, and the peer would wait for an end that never comes. The
+  system goes on repeating the last octets for `STREAM_ABORT_FAREWELL` (100 s),
+  and a peer whose line comes back gets them and the end. Each connection slot
+  of the runtime does this for one peer at a time, and the next one it gives up
+  meanwhile is reset. So clients that never confirm anything hold at most as
+  many closed connections in the system as the server has had open at once: 800
+  such clients, replaced for 100 s, held 41 MB.
+
+nginx and h2o close plainly in both cases and leave the rest to the system's
+own limits; nginx resets with `reset_timedout_connection on`. On other systems
+the connection is closed plainly too.
+
 ### Minimum-rate rules and the server's own stalls (decided 2026-12)
 
 The minimum-rate rules (HTTP/1.1 `min_transfer_rate` and its stall windows

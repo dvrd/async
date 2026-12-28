@@ -44,6 +44,9 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	testing.expect_value(t, queue_error, Error(General_Error.Unsupported_Operation))
 	limit_error := socket_limit_unsent(net.TCP_Socket(0), 4096)
 	testing.expect_value(t, limit_error, Error(General_Error.Unsupported_Operation))
+	farewell, give_up_error := socket_give_up(net.TCP_Socket(0), time.Second)
+	testing.expect(t, !farewell)
+	testing.expect_value(t, give_up_error, Error(General_Error.Unsupported_Operation))
 }
 
 @(test)

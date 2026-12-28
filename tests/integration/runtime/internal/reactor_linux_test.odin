@@ -1,11 +1,15 @@
 #+build linux
 package async_runtime
 
+import "core:fmt"
 import "core:net"
+import "core:os"
 import "core:slice"
+import "core:strings"
 import linux "core:sys/linux"
 import "core:testing"
 import "core:time"
+import "../../tests/support/dead_line"
 
 epoll_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions) -> Directions {
 	seen: Directions
@@ -212,4 +216,178 @@ limit_unsent_leaves_little_in_a_socket_whose_peer_stopped_reading :: proc(t: ^te
 	free, limited := stalled(t, 0), stalled(t, LIMIT)
 	testing.expectf(t, limited <= 4 * LIMIT, "%d octets left under a limit of %d", limited, LIMIT)
 	testing.expectf(t, free > 4 * LIMIT, "%d octets left with no limit", free)
+}
+
+given_up :: proc(t: ^testing.T, socket: net.TCP_Socket, farewell: time.Duration, expected: bool) {
+	says, error := socket_give_up(socket, farewell)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, says, expected)
+}
+
+given_up_read :: proc(peer: net.TCP_Socket) -> (got: int, error: net.TCP_Recv_Error) {
+	assert(net.set_option(peer, .Receive_Timeout, 30 * time.Second) == nil)
+	buffer := make([]u8, 64 << 10)
+	defer delete(buffer)
+
+	for {
+		n, failed := net.recv_tcp(peer, buffer)
+
+		if n <= 0 || failed != nil {
+			return got, failed
+		}
+
+		got += n
+	}
+}
+
+unanswered_send :: proc(t: ^testing.T, socket: net.TCP_Socket, octets: []u8) {
+	sent, error := socket_send_once(socket, octets)
+	testing.expect_value(t, sent, len(octets))
+	testing.expect_value(t, error, nil)
+
+	for _ in 0 ..< 2000 {
+		info: TCP_Info_Start
+		_, failed := linux.getsockopt(linux.Fd(socket), linux.SOL_TCP, .INFO, &info)
+		assert(failed == nil)
+
+		if info.retransmits > 0 {
+			return
+		}
+
+		time.sleep(5 * time.Millisecond)
+	}
+
+	testing.expect(t, false, "the system never sent the octets again")
+}
+
+@(test)
+give_up_resets_a_peer_that_answers_but_does_not_read :: proc(t: ^testing.T) {
+	socket, peer, valid := posix_pair(t)
+
+	if !valid {
+		return
+	}
+
+	defer net.close(peer)
+	chunk := make([]u8, 64 << 10)
+	defer delete(chunk)
+
+	for full := 0; full < 40; {
+		_, failed := socket_send_once(socket, chunk)
+		full = 0 if failed == nil else full + 1
+
+		if full > 0 {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+
+	given_up(t, socket, time.Minute, false)
+	net.close(socket)
+	got, ended := given_up_read(peer)
+	testing.expect_value(t, ended, net.TCP_Recv_Error.Connection_Closed)
+	testing.expect(t, got > 0, "what the peer already had is still there")
+}
+
+@(test)
+give_up_lets_a_peer_hear_the_end_when_its_line_comes_back :: proc(t: ^testing.T) {
+	socket, peer, valid := posix_pair(t)
+
+	if !valid {
+		return
+	}
+
+	defer net.close(peer)
+	octets: [1000]u8
+	dead_line.begin(peer)
+	unanswered_send(t, socket, octets[:])
+	before: TCP_Info_Start
+	_, asked := linux.getsockopt(linux.Fd(socket), linux.SOL_TCP, .INFO, &before)
+	assert(asked == nil && before.last_ack_recv > 0)
+	given_up(t, socket, time.Minute, true)
+	allowed: u32
+	_, asked = linux.getsockopt(linux.Fd(socket), linux.SOL_TCP, .USER_TIMEOUT, &allowed)
+	assert(asked == nil)
+	testing.expectf(
+		t,
+		allowed >= before.last_ack_recv + 60_000,
+		"%d ms allowed after %d ms of silence",
+		allowed,
+		before.last_ack_recv,
+	)
+	net.close(socket)
+	dead_line.end(peer)
+	got, ended := given_up_read(peer)
+	testing.expect_value(t, got, len(octets))
+	testing.expect_value(t, ended, nil)
+}
+
+@(test)
+give_up_forgets_a_peer_whose_line_stays_dead :: proc(t: ^testing.T) {
+	socket, peer, valid := posix_pair(t)
+
+	if !valid {
+		return
+	}
+
+	defer net.close(peer)
+	near, near_error := net.bound_endpoint(socket)
+	far, far_error := net.bound_endpoint(peer)
+	assert(near_error == nil && far_error == nil)
+	octets: [1000]u8
+	dead_line.begin(peer)
+	unanswered_send(t, socket, octets[:])
+	given_up(t, socket, 300 * time.Millisecond, true)
+	net.close(socket)
+	entry := fmt.tprintf("0100007F:%04X 0100007F:%04X", near.port, far.port)
+	held := true
+
+	for start := time.tick_now(); held && time.tick_since(start) < 20 * time.Second; {
+		time.sleep(20 * time.Millisecond)
+		table, error := os.read_entire_file("/proc/net/tcp", context.temp_allocator)
+		assert(error == nil)
+		held = strings.contains(string(table), entry)
+	}
+
+	testing.expect(t, !held, "the system still tries to reach the peer")
+	free_all(context.temp_allocator)
+}
+
+@(test)
+give_up_says_one_farewell_per_slot_at_a_time :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(start(&r) == nil)
+	task := Task{resume = proc(_: rawptr) -> Resume_Result { return .Done }}
+	assert(register(&r, &task) == nil)
+	octets: [1000]u8
+	says: [3]bool
+
+	for &farewell, i in says {
+		socket, peer, valid := posix_pair(t)
+		assert(valid)
+		defer net.close(peer)
+		adopted, error := adopt(&r, &task, socket)
+		assert(error == nil)
+		dead_line.begin(peer)
+		unanswered_send(t, socket, octets[:])
+		first_ones_time_is_over := i == 2
+
+		if first_ones_time_is_over {
+			r.started._nsec -= i64(time.Minute) + i64(time.Second)
+		}
+
+		testing.expect_value(t, give_up(adopted, time.Minute), nil)
+		linger: linux.Linger
+		_, asked := linux.getsockopt(linux.Fd(socket), linux.SOL_SOCKET, .LINGER, &linger)
+		assert(asked == nil)
+		farewell = linger.l_onoff == 0
+		assert(close(adopted) == nil)
+	}
+
+	testing.expect_value(t, says, [3]bool{true, false, true})
+	assert(wake(&r, &task))
+	assert(wait_idle(&r) == nil)
+	shutdown(&r)
+	assert(join(&r) == nil)
+	assert(destroy(&r) == nil)
 }

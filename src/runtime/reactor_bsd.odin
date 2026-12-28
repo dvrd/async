@@ -65,6 +65,10 @@ socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
 	return .Unsupported_Operation
 }
 
+socket_give_up :: proc(_: net.TCP_Socket, _: time.Duration) -> (bool, Error) {
+	return false, .Unsupported_Operation
+}
+
 reactor_kevent :: proc(
 	r: ^Reactor,
 	changes: []kq.KEvent,

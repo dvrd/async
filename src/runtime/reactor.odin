@@ -32,6 +32,7 @@ Waiter :: struct {
 	deadline_previous, deadline_next: u32,
 	probing, drained:                 Directions,
 	closed:                           bool,
+	farewell_until:                   u32,
 }
 
 Reactor :: struct #align(128) {

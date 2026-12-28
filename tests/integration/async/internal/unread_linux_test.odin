@@ -1,9 +1,11 @@
 #+build linux
 package async
 
+import "core:fmt"
 import "core:net"
 import "core:testing"
 import "core:time"
+import "../tests/support/dead_line"
 import "http"
 import rt "runtime"
 
@@ -86,4 +88,54 @@ no_write_limit_cuts_a_client_whose_machine_confirms_octets :: proc(t: ^testing.T
 	for name, i in ([3]string{"HTTP/1.1", "HTTP/2", "a WebSocket"}) {
 		testing.expectf(t, last[i] >= 1 && last[i] <= 3, "%s went on for %d s", name, last[i])
 	}
+}
+
+cut_client_hears_of_it :: proc(t: ^testing.T, protocol: Unread_Protocol) {
+	u := new(Unread_Whole)
+	defer free(u)
+	config := Server_Config {
+		http1 = {write_timeout = 4 * UNREAD_LIMIT, idle_timeout = time.Hour},
+		http2 = {response_timeout = 4 * UNREAD_LIMIT, idle_timeout = time.Hour},
+	}
+	if !unread_whole_start(t, u, protocol, config) do return
+	defer unread_whole_stop(t, u)
+	c: Pool_Client
+	unread_whole_open(t, u, &c)
+	defer unread_whole_close(u, &c)
+	dead_line.begin(c.transport.socket)
+	unread_whole_ask(u, &c, 1, fmt.tprintf("/size/%d", len(u.run.body)))
+	for _ in 0 ..< 6000 {
+		if unread_whole_connections(u) == 0 do break
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect_value(t, unread_whole_connections(u), 0)
+
+	dead_line.end(c.transport.socket)
+	assert(net.set_option(c.transport.socket, .Receive_Timeout, 30 * time.Second) == nil)
+	piece: [4096]u8
+	got := 0
+	ended: net.TCP_Recv_Error
+	for {
+		n, failed := net.recv_tcp(c.transport.socket, piece[:])
+		got, ended = got + n, failed
+		if n <= 0 || failed != nil do break
+	}
+	testing.expectf(t, ended == nil || ended == .Connection_Closed, "%v after %d octets", ended, got)
+	testing.expect(t, got < len(u.run.body), "the whole answer came through a dead line")
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_client_on_a_dead_line_hears_that_it_was_cut_over_http1 :: proc(t: ^testing.T) {
+	cut_client_hears_of_it(t, .Plain)
+}
+
+@(test)
+a_client_on_a_dead_line_hears_that_it_was_cut_over_http1_with_tls :: proc(t: ^testing.T) {
+	cut_client_hears_of_it(t, .TLS)
+}
+
+@(test)
+a_client_on_a_dead_line_hears_that_it_was_cut_over_http2 :: proc(t: ^testing.T) {
+	cut_client_hears_of_it(t, .H2)
 }

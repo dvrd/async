@@ -928,7 +928,7 @@ stream_abort :: proc(s: ^Stream) {
 	}
 
 	if stream_blocked(s) {
-		_ = rt.set_option(s._socket, .Linger, time.Duration(0))
+		_ = rt.give_up(s._socket, STREAM_ABORT_FAREWELL)
 	}
 
 	if s._bridge == nil {
@@ -1872,6 +1872,7 @@ stream_discard_input :: proc(s: ^Stream) -> (Resume_Result, Runtime_Error) {
 }
 
 STREAM_CLOSE_LINGER :: time.Second
+STREAM_ABORT_FAREWELL :: 100 * time.Second
 
 Linger_End :: enum u8 {
 	None,

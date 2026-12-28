@@ -4,6 +4,7 @@ package async_runtime
 import "base:intrinsics"
 import "core:net"
 import "core:sync"
+import "core:time"
 
 Socket :: struct {
 	_runtime: ^Runtime,
@@ -100,12 +101,13 @@ adopt_socket :: proc(
 
 	rx.free_count -= 1
 	slot^ = {
-		task        = owner,
-		socket      = socket,
-		generation  = generation,
-		next        = u32(owner.io_head + 1),
-		kind        = kind,
-		deadline_ns = connect_deadline_ns,
+		task           = owner,
+		socket         = socket,
+		generation     = generation,
+		next           = u32(owner.io_head + 1),
+		kind           = kind,
+		deadline_ns    = connect_deadline_ns,
+		farewell_until = slot.farewell_until,
 	}
 
 	if owner.io_head >= 0 {
@@ -650,6 +652,38 @@ unconfirmed :: proc(socket: Socket) -> (int, Error) {
 	}
 
 	return socket_unconfirmed(slot.socket)
+}
+
+GIVE_UP_FAREWELL_MAX :: 10 * time.Minute
+
+give_up :: proc(socket: Socket, farewell: time.Duration) -> Error {
+	if farewell < time.Second || farewell > GIVE_UP_FAREWELL_MAX {
+		return .Invalid_Config
+	}
+
+	rx := socket_reactor(socket)
+
+	if rx == nil {
+		return .Handle_Closed
+	}
+
+	now := operation_now(socket._runtime)
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	slot, _, err := lookup_socket_locked(socket)
+
+	if err != nil {
+		return err
+	}
+
+	earlier_one_ended := i64(slot.farewell_until) * i64(time.Second) <= now
+	says, error := socket_give_up(slot.socket, farewell if earlier_one_ended else 0)
+
+	if says {
+		slot.farewell_until = u32((now + i64(farewell)) / i64(time.Second)) + 1
+	}
+
+	return error
 }
 
 set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Error {

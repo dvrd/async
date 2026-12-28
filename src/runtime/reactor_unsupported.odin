@@ -51,6 +51,10 @@ socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
 	return .Unsupported_Operation
 }
 
+socket_give_up :: proc(_: net.TCP_Socket, _: time.Duration) -> (bool, Error) {
+	return false, .Unsupported_Operation
+}
+
 set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 	return {}
 }

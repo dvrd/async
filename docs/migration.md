@@ -132,7 +132,7 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 `write_timeout` (5 s) ends a connection whose client takes nothing of its answer. Over TLS it did not. The server saw the timeout pass and closed the connection politely, which waits until the socket takes what is left, and that wait had no limit. A client that asked for more than its socket holds and never read it kept its connection and all it held for as long as it wanted. Every server begun with `server_begin` since v0.14.0 has this hole. In a measurement 20 of 20 such connections were still open after 60 s. Now none is after 10 s.
 
 - `stream_close` keeps the deadline it was given, whatever the task waits for afterwards. New: `stream_sending` and `stream_blocked` say whether octets still wait for the client, `stream_sent` and `stream_moved` count those the socket moved.
-- A connection that is cut while octets of its answer wait is reset. The system kept those octets for a client whose machine still answered: 339 KB for each closed connection, for all of the 120 s that a measurement lasted.
+- On Linux a client that is cut while octets of its answer wait, and whose machine still answers, is reset. The system kept those octets for such a client: 339 KB for each closed connection, for all of the 120 s that a measurement lasted. A client on a dead line would never hear of a reset, which is sent once, so for it the system goes on trying for up to 100 s, as before, but for no more clients at a time than the server has had connections. Elsewhere every cut connection is closed as before.
 - **Hosts check:** nothing in code. A client that is cut can see a reset where it saw the end of the connection.
 
 ### A client on a slow line gets its whole answer

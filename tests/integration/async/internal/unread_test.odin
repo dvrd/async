@@ -144,8 +144,10 @@ a_client_that_stopped_reading_gives_its_record_to_one_that_waits :: proc(t: ^tes
 	testing.expect(t, memory.record_waits > 0, "nobody waited")
 	testing.expect_value(t, memory.record_evictions, 1)
 	testing.expect_value(t, memory.record_wait_cuts, 0)
-	_, error := net.send_tcp(unread.transport.socket, {0})
-	testing.expect(t, error != nil, "the system still holds the connection that was closed")
+	when ODIN_OS == .Linux {
+		_, error := net.send_tcp(unread.transport.socket, {0})
+		testing.expect(t, error != nil, "the system still holds the connection that was closed")
+	}
 }
 
 @(test)
@@ -436,8 +438,10 @@ unread_client_is_cut :: proc(t: ^testing.T, protocol: Unread_Protocol) {
 			time.sleep(5 * time.Millisecond)
 		}
 		testing.expectf(t, unread_whole_connections(u) == 0, "/%s: a client that reads nothing keeps its connection", kind)
-		_, error := net.send_tcp(c.transport.socket, {0})
-		testing.expectf(t, error != nil, "/%s: the system still holds the connection", kind)
+		when ODIN_OS == .Linux {
+			_, error := net.send_tcp(c.transport.socket, {0})
+			testing.expectf(t, error != nil, "/%s: the system still holds the connection", kind)
+		}
 	}
 	free_all(context.temp_allocator)
 }

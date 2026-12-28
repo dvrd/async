@@ -1262,6 +1262,50 @@ a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T)
 	testing.expect_value(t, string(n.got[:n.count]), "hello")
 }
 
+Overdue_Give_Up_Node :: struct {
+	task:      Task,
+	runtime:   Runtime,
+	socket:    Socket,
+	error:     Error,
+	completed: sync.Sema,
+}
+
+@(test)
+a_give_up_overdue_for_a_poll_does_not_block_its_worker :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	heap := rt.heap_allocator()
+	n := new(Overdue_Give_Up_Node, heap)
+	assert(init(&n.runtime, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	n.task = {
+		data = n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Overdue_Give_Up_Node)data
+			time.sleep(2 * SCHEDULER_POLL_BUDGET)
+			n.error = give_up(n.socket, time.Second)
+
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Overdue_Give_Up_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&n.runtime, &n.task) == nil)
+	socket, error := adopt(&n.runtime, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&n.runtime, &n.task) && start(&n.runtime) == nil)
+
+	if !testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the worker waits for itself") {
+		return
+	}
+
+	testing.expect_value(t, n.error, Error(nil) when ODIN_OS == .Linux else Error(.Unsupported_Operation))
+	testing.expect_value(t, destroy(&n.runtime), nil)
+	free(n, heap)
+}
+
 Dry_Node :: struct {
 	task:                     Task,
 	socket:                   Socket,
