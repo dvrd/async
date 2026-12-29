@@ -327,79 +327,145 @@ h3_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_request_refused_when_the_pool_is_empty :: proc(t: ^testing.T) {
+h3_requests_wait_for_memory_and_are_refused_when_none_comes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	ASKED :: 4
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(3)
+	blocks := pool_test_blocks(64)
 	defer pool_test_blocks_free(blocks)
 	server := new(Abuse_Server)
 	defer free(server)
 	port := pool_test_listen(t, server, store, blocks)
 	defer listener_close(&server.listener)
-	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
-	defer {
-		sync.atomic_store(&server.stop, true)
-		thread.join(worker)
-		thread.destroy(worker)
-	}
 	roots := abuse_roots()
 	defer abuse_roots_free(roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
-	setup := abuse_request(pool, port, roots)
-	testing.expectf(t, setup.error == .None && setup.status == .OK, "setup request: %v %d", setup.error, setup.status)
-	c := abuse_client(pool)
-	assert(c != nil)
-	assert(net.set_blocking(c.socket, false) == nil)
-	sync.atomic_store(&server.calls, 0)
+	c := abuse_connect(t, server, pool, port, roots)
+	pool_test_handover(blocks)
+	pool_test_ask(t, c, 0, 1, "/hold")
 
-	held := [3]u64{4, 8, 12}
-	refused := [2]u64{16, 20}
-	for id in held do testing.expect(t, abuse_get(c, id, "/hold"))
-	pool_test_until(c, proc(s: ^Abuse_Server) -> bool {
-		return sync.atomic_load(&s.calls) == 3
-	}, server)
-	for id in refused do testing.expect(t, abuse_get(c, id, "/hold"))
-
-	rejected := 0
-	until := time.tick_add(time.tick_now(), ABUSE_WAIT)
-	for rejected < len(refused) && time.tick_diff(time.tick_now(), until) > 0 {
-		abuse_drive(c, false)
-		rejected = 0
-		for id in refused {
-			code, reset := quic.receive_reset_error(&c.transport, id)
-			if reset && code == u64(Error_Code.H3_Request_Rejected) do rejected += 1
-		}
+	for began := time.tick_now(); server.calls < 2 && time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, { c })
 		thread.yield()
 	}
 
-	testing.expect_value(t, rejected, len(refused))
-	testing.expect_value(t, sync.atomic_load(&server.calls), 3)
-	for id in held {
-		_, reset := quic.receive_reset_error(&c.transport, id)
-		testing.expectf(t, !reset, "the held request %d was reset", id)
+	calls := server.calls
+	held := pool_test_empty(&blocks.pool)
+	asked := time.tick_now()
+	pool_test_ask(t, c, 1, ASKED)
+
+	for time.tick_since(asked) < REQUEST_WAIT / 2 {
+		credit_test_step(server, { c })
+		thread.yield()
 	}
 
-	stopped := quic.stop_sending_with_error(&c.transport, held[0], u64(Error_Code.H3_Request_Cancelled))
+	peer := credit_test_peer(server)
+	assert(peer != nil)
+	testing.expect_value(t, server.calls, calls)
+	testing.expect_value(t, pool_test_answers(c, 1, ASKED), Pool_Test_Answers{})
+	testing.expect(t, peer.wait_until != 0 && peer.open_requests == 1, "nobody waits for memory")
+	pool_test_refill(&blocks.pool, &held)
+	served := pool_test_answers_wait(server, c, 1, ASKED)
+	testing.expect_value(t, served, Pool_Test_Answers{ answered = ASKED })
+	testing.expect_value(t, server.calls - calls, ASKED)
+
+	held = pool_test_empty(&blocks.pool)
+	asked = time.tick_now()
+	pool_test_ask(t, c, 1 + ASKED, ASKED)
+	refused := pool_test_answers_wait(server, c, 1 + ASKED, ASKED)
+	testing.expect_value(t, refused, Pool_Test_Answers{ refused = ASKED })
+	waited := time.tick_since(asked)
+	testing.expectf(t, waited >= REQUEST_WAIT - time.Millisecond, "refused after %v", waited)
+	testing.expect_value(t, server.calls - calls, ASKED)
+
+	pool_test_refill(&blocks.pool, &held)
+	pool_test_ask(t, c, 1 + 2 * ASKED, 1)
+	testing.expect_value(t, pool_test_answers_wait(server, c, 1 + 2 * ASKED, 1), Pool_Test_Answers{ answered = 1 })
+	testing.expect_value(t, pool_test_answers(c, 0, 1), Pool_Test_Answers{})
+	testing.expect_value(t, budget.block_pool_out(&blocks.pool), 1)
+
+	stopped := quic.stop_sending_with_error(&c.transport, 4, u64(Error_Code.H3_Request_Cancelled))
 	testing.expect_value(t, stopped, quic.Connection_Error.None)
-	until = time.tick_add(time.tick_now(), ABUSE_WAIT)
-	for budget.block_pool_out(&blocks.pool) > 2 && time.tick_diff(time.tick_now(), until) > 0 {
-		abuse_drive(c, false)
+
+	for began := time.tick_now(); budget.block_pool_out(&blocks.pool) > 0 && time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, { c })
 		thread.yield()
 	}
-	testing.expect_value(t, budget.block_pool_out(&blocks.pool), 2)
-	next := u64(24)
-	served := pool_test_window(c, &next, 1, 1, ABUSE_WAIT)
-	testing.expect_value(t, served, 1)
+
+	testing.expect_value(t, budget.block_pool_out(&blocks.pool), 0)
 	testing.expect_value(t, c.transport.phase, quic.Connection_Phase.Established)
+	testing.expect_value(t, server.listener.waiting, 0)
+
+	held = pool_test_empty(&blocks.pool)
+	pool_test_ask(t, c, 2 + 2 * ASKED, 1)
+
+	for began := time.tick_now(); server.listener.waiting == 0 && time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, { c })
+		thread.yield()
+	}
+
+	testing.expect_value(t, server.listener.waiting, 1)
+	left := quic.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error))
+	testing.expect_value(t, left, quic.Connection_Error.None)
+
+	for _ in 0 ..< CREDIT_TEST_STEPS {
+		credit_test_step(server, { c })
+		thread.yield()
+	}
+
+	testing.expect_value(t, server.listener.waiting, 0)
+	pool_test_refill(&blocks.pool, &held)
+}
+
+Pool_Test_Answers :: struct {
+	answered, refused: int,
+}
+
+pool_test_ask :: proc(t: ^testing.T, c: ^Client, first, count: int, target := "/") {
+	for request in first ..< first + count {
+		testing.expect(t, abuse_get(c, 4 + 4 * u64(request), target))
+	}
+}
+
+pool_test_answers :: proc(c: ^Client, first, count: int) -> (answers: Pool_Test_Answers) {
+	for request in first ..< first + count {
+		id := 4 + 4 * u64(request)
+		stream := quic.find_buf(&c.transport, id)
+		code, reset := quic.receive_reset_error(&c.transport, id)
+		answers.refused += int(reset && code == u64(Error_Code.H3_Request_Rejected))
+		answers.answered += int(!reset && stream != nil && quic.stream_whole(stream))
+	}
+
+	return answers
+}
+
+pool_test_answers_wait :: proc(
+	server: ^Abuse_Server,
+	c: ^Client,
+	first, count: int,
+) -> (answers: Pool_Test_Answers) {
+	for began := time.tick_now(); time.tick_since(began) < ABUSE_WAIT; {
+		credit_test_step(server, { c })
+		answers = pool_test_answers(c, first, count)
+
+		if answers.answered + answers.refused == count {
+			break
+		}
+
+		thread.yield()
+	}
+
+	return answers
 }
 
 @(test)
 h3_a_connection_is_served_from_its_floor_when_no_flight_is_to_be_had :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(3)
+	blocks := pool_test_blocks(16)
 	defer pool_test_blocks_free(blocks)
 	held: [POOL_TEST_FLIGHTS][^]u8
 	for &block in held {
@@ -468,14 +534,6 @@ pool_test_refill :: proc(pool: ^budget.Block_Pool, held: ^[dynamic][^]u8) {
 
 	delete(held^)
 	held^ = {}
-}
-
-pool_test_until :: proc(c: ^Client, done: proc(s: ^Abuse_Server) -> bool, server: ^Abuse_Server) {
-	until := time.tick_add(time.tick_now(), ABUSE_WAIT)
-	for !done(server) && time.tick_diff(time.tick_now(), until) > 0 {
-		abuse_drive(c, false)
-		thread.yield()
-	}
 }
 
 Credit_Test_Hold :: enum {
@@ -726,79 +784,35 @@ h3_responses_nobody_reads_hold_a_share_of_the_store_each :: proc(t: ^testing.T) 
 }
 
 @(test)
-h3_requests_that_arrive_together_are_handled_or_refused_with_the_store_empty :: proc(t: ^testing.T) {
+h3_requests_that_arrive_together_are_all_served_with_the_store_empty :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
-	HANDLED :: 4
 	ASKED :: 8
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(HANDLED)
+	blocks := pool_test_blocks(16)
 	defer pool_test_blocks_free(blocks)
 	server := new(Abuse_Server)
 	defer free(server)
 	port := pool_test_listen(t, server, store, blocks)
 	defer listener_close(&server.listener)
-	worker := thread.create_and_start_with_poly_data(server, abuse_worker, context)
 	roots := abuse_roots()
 	defer abuse_roots_free(roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
-	setup := abuse_request(pool, port, roots)
-	testing.expectf(t, setup.error == .None && setup.status == .OK, "setup: %v %d", setup.error, setup.status)
-	clients := [1]^Client{abuse_client(pool)}
-	victim := clients[0]
-	assert(victim != nil)
-	assert(net.set_blocking(victim.socket, false) == nil)
-	sync.atomic_store(&server.stop, true)
-	thread.join(worker)
-	thread.destroy(worker)
+	victim := abuse_connect(t, server, pool, port, roots)
 	pool_test_handover(blocks)
 
 	for _ in 0 ..< CREDIT_TEST_STEPS {
-		credit_test_step(server, clients[:])
+		credit_test_step(server, { victim })
 	}
 
 	held := pool_test_empty(&blocks.streams)
 	calls := server.calls
-	rejected, answered := 0, 0
-
-	for request in 0 ..< ASKED {
-		testing.expect(t, abuse_get(victim, 4 + 4 * u64(request), "/"))
-	}
-
-	for began := time.tick_now(); time.tick_since(began) < ABUSE_WAIT; {
-		credit_test_step(server, clients[:])
-		rejected = 0
-
-		for request in 0 ..< ASKED {
-			code, reset := quic.receive_reset_error(&victim.transport, 4 + 4 * u64(request))
-			rejected += int(reset && code == u64(Error_Code.H3_Request_Rejected))
-		}
-
-		if rejected == ASKED - HANDLED && server.calls - calls == HANDLED {
-			break
-		}
-
-		thread.yield()
-	}
-
-	testing.expect_value(t, server.calls - calls, HANDLED)
-	testing.expect_value(t, rejected, ASKED - HANDLED)
-
-	for began := time.tick_now(); answered < HANDLED && time.tick_since(began) < ABUSE_WAIT; {
-		credit_test_step(server, clients[:])
-
-		for request in 0 ..< ASKED {
-			octets: [512]u8
-			_, fin, error := quic.read(&victim.transport, 4 + 4 * u64(request), octets[:])
-			answered += int(fin && error == .None)
-		}
-
-		thread.yield()
-	}
-
-	testing.expect_value(t, answered, HANDLED)
+	pool_test_ask(t, victim, 0, ASKED)
+	answers := pool_test_answers_wait(server, victim, 0, ASKED)
+	testing.expect_value(t, answers, Pool_Test_Answers{ answered = ASKED })
+	testing.expect_value(t, server.calls - calls, ASKED)
 	testing.expect_value(t, len(held), POOL_TEST_STREAM_BLOCKS)
 	testing.expect_value(t, budget.block_pool_out(&blocks.streams), len(held))
 	pool_test_refill(&blocks.streams, &held)
@@ -1022,7 +1036,7 @@ h3_a_connection_without_a_block_to_send_from_waits_for_one :: proc(t: ^testing.T
 	testing.set_fail_timeout(t, 180 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(8)
+	blocks := pool_test_blocks(16)
 	defer pool_test_blocks_free(blocks)
 	server := new(Abuse_Server)
 	defer free(server)
@@ -1115,7 +1129,7 @@ h3_a_connection_is_served_from_its_own_block_while_the_store_is_empty :: proc(t:
 
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	blocks := pool_test_blocks(8)
+	blocks := pool_test_blocks(16)
 	defer pool_test_blocks_free(blocks)
 	server := new(Abuse_Server)
 	defer free(server)
@@ -1266,7 +1280,7 @@ h3_a_ticket_that_remembers_more_credit_carries_no_early_data :: proc(t: ^testing
 	}
 
 	for stage, index in stages {
-		blocks := pool_test_blocks(8)
+		blocks := pool_test_blocks(16)
 		defer pool_test_blocks_free(blocks)
 		seen := new(Ticket_Test_Seen)
 		defer free(seen)

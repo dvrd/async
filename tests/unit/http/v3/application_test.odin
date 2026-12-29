@@ -1089,7 +1089,7 @@ probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
 	_, _ = pair_post(p, p.client)
 	assert(pair_deliver(p) == .None)
 
-	live_receive_application(s)
+	live_receive_scarce(s)
 	testing.expect(t, !s.dead, "a request without a record ended the connection")
 	refused := quic.find_buf(&s.transport, 0)
 	testing.expect(t, refused != nil && refused.reset && refused.want_stop, "stream 0 was not refused")
@@ -2947,7 +2947,7 @@ h3_a_request_has_its_time_from_the_moment_its_stream_is_opened :: proc(t: ^testi
 			return
 		}
 
-		testing.expectf(t, !slot.opened && slot.buf == nil, "stream %d took memory for its octets", id)
+		testing.expectf(t, !slot.opened && slot.buf != nil, "stream %d has no memory for its octets", id)
 		testing.expectf(t, live_slot_due(s, slot) == opened + TIMEOUT, "stream %d is due at %d", id, live_slot_due(s, slot) - opened)
 	}
 
@@ -2979,7 +2979,9 @@ h3_a_request_has_its_time_from_the_moment_its_stream_is_opened :: proc(t: ^testi
 }
 
 @(test)
-h3_a_request_stream_with_no_slot_to_be_had_is_refused_at_its_opening :: proc(t: ^testing.T) {
+h3_a_request_with_no_record_to_be_had_waits_and_is_refused_after_two_seconds :: proc(t: ^testing.T) {
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
 	RECORDS :: 8
 	LAST :: 4 * RECORDS
 	records := record_test_pool(RECORDS)
@@ -2991,11 +2993,20 @@ h3_a_request_stream_with_no_slot_to_be_had_is_refused_at_its_opening :: proc(t: 
 	s.config.record_pool = &records.pool
 	_, _, failed := quic.peer_record(&s.transport, LAST)
 	assert(failed == .None)
-	live_receive_application(s)
-	testing.expect(t, !s.dead, s.reason)
-	testing.expect_value(t, s.open_requests, RECORDS)
-	testing.expect(t, live_slot_find(s, LAST) == nil)
 	buffer := quic.find_buf(&s.transport, LAST)
+
+	for pause in ([]time.Duration{ 0, REQUEST_WAIT - time.Millisecond }) {
+		quic.turn_tick = time.tick_add(quic.turn_tick, pause)
+		live_receive_application(s)
+		testing.expect(t, !s.dead, s.reason)
+		testing.expect_value(t, s.open_requests, RECORDS)
+		testing.expect_value(t, s.requests_seen, LAST / 4)
+		testing.expect(t, live_slot_find(s, LAST) == nil && !buffer.reset && s.wait_until != 0, "it waits")
+	}
+
+	quic.turn_tick = time.tick_add(quic.turn_tick, time.Millisecond)
+	live_receive_application(s)
+	testing.expect(t, !s.dead && live_slot_find(s, LAST) == nil && s.wait_until == 0, s.reason)
 	testing.expect(t, buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Rejected))
 	testing.expect(t, buffer.want_stop && buffer.stop_error == u64(Error_Code.H3_Request_Rejected))
 	live_receive_application(s)
@@ -3030,13 +3041,13 @@ h3_a_rejected_request_frees_the_table_entries_it_named :: proc(t: ^testing.T) {
 		}
 
 		body_pair_head(t, &p, 0, 100)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		served := live_slot_find(s, 0)
 		testing.expectf(t, served != nil && served.dispatched, "%v: the first request was not served", kind)
 		testing.expect_value(t, s.decoder.n, 0)
 		s.draining = kind == .Draining
 		body_pair_head(t, &p, ID, 0)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		testing.expectf(t, !s.dead && !served.released, "%v: %s", kind, s.reason)
 		buffer := quic.find_buf(&s.transport, ID)
 		testing.expectf(
@@ -3074,7 +3085,7 @@ h3_a_client_that_reads_no_cancellations_loses_its_connection :: proc(t: ^testing
 	}
 
 	body_pair_head(t, &p, 4, 0)
-	live_receive_application(s)
+	live_receive_scarce(s)
 	testing.expect(t, s.dead, "a cancellation was lost")
 	testing.expectf(t, strings.contains(s.reason, "H3_Excessive_Load"), "closed for %q", s.reason)
 }
@@ -3144,44 +3155,341 @@ h3_a_frame_that_fills_the_stream_buffer_whole_is_parsed :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_a_request_with_no_memory_is_refused_and_its_octets_are_not_kept :: proc(t: ^testing.T) {
+h3_a_request_with_no_memory_waits_with_its_octets_until_there_is_some :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	s := live_alone()
-	defer free(s)
-	defer live_slots_free(s)
-	p := open_live_pair(t, s)
-	defer close_live_pair(p)
-	s.transport.reader = {take = live_stream_take, user = s}
-	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
-	defer qpack_transport_destroy(&s.qpack)
-	pool: Request_Test_Pool
-	request_test_pool(&pool, 1)
-	defer request_test_pool_destroy(&pool)
-	s.config^ = listener_config_default()
-	s.config.request_pool = &pool.pool
-	taken, failed := budget.block_take(&pool.pool)
-	assert(failed == nil)
-	octets := [?]u8{0x01, 0x40, 0x64, 0x00}
-	n, we := quic.write(p.client, 0, octets[:], false)
-	assert(we == .None && n == len(octets))
-	_, _ = pair_post(p, p.client)
-	assert(pair_deliver(p) == .None)
-	slot := live_slot_find(s, 0)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
 
-	if !testing.expect(t, slot != nil && slot.starved && !slot.released, "the refusal waits for the packet") {
-		return
+	for has_octets in ([]bool{ true, false }) {
+		pool: Request_Test_Pool
+		request_test_pool(&pool, 64)
+		defer request_test_pool_destroy(&pool)
+		others: budget.Arena
+		request_test_hold(&others, &pool, REQUEST_BLOCKS - 1)
+		p: Body_Pair
+		body_pair_open(t, &p)
+		defer body_pair_close(&p)
+		s := p.live
+		s.config.request_pool = &pool.pool
+		s.transport.reader = { take = live_stream_take, user = s }
+
+		if has_octets {
+			body_pair_head(t, &p, 0, 100)
+		} else {
+			_, _, failed := quic.peer_record(&s.transport, 0)
+			assert(failed == .None)
+		}
+
+		buffer := quic.find_buf(&s.transport, 0)
+		octets := buffer.recv_n
+		testing.expect(t, (octets > 0) == has_octets && live_slot_find(s, 0) == nil, "its octets stay in the transport")
+
+		for _ in 0 ..< 2 {
+			live_receive_application(s)
+			testing.expect(t, !s.dead && live_slot_find(s, 0) == nil && !buffer.reset, s.reason)
+			testing.expect_value(t, buffer.recv_n, octets)
+			testing.expect_value(t, s.wait_until, transport_now() + i64(REQUEST_WAIT / time.Millisecond))
+			testing.expect(t, live_requests_in_flight(s), "a request that waits is in flight")
+		}
+
+		budget.arena_destroy(&others)
+		live_receive_application(s)
+		slot := live_slot_find(s, 0)
+		testing.expect(t, slot != nil && slot.dispatched == has_octets && !slot.released, "there was memory")
+		testing.expect(t, buffer.recv_n == 0 && s.wait_until == 0, "nothing waits any more")
+	}
+}
+
+@(test)
+h3_requests_that_wait_keep_their_order_and_have_two_seconds_each :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 64)
+	defer request_test_pool_destroy(&pool)
+	others, spare: budget.Arena
+	request_test_hold(&others, &pool, 2 * REQUEST_BLOCKS - 1)
+	defer budget.arena_destroy(&others)
+	request_test_hold(&spare, &pool, REQUEST_BLOCKS - 1)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.config.request_pool = &pool.pool
+	s.transport.reader = { take = live_stream_take, user = s }
+	wait := i64(REQUEST_WAIT / time.Millisecond)
+
+	for id in ([]u64{ 0, 4, 8 }) {
+		body_pair_head(t, &p, id, 100)
 	}
 
-	testing.expect_value(t, quic.find_buf(&s.transport, 0).recv_n, 0)
-	budget.block_give(&pool.pool, taken)
 	live_receive_application(s)
-	testing.expect(t, !s.dead, s.reason)
-	testing.expect(t, slot.released && slot.memory.first == nil, "a request that lost octets was started")
-	testing.expect_value(t, slot.request.release_reason, Release_Reason.Rejected)
-	buffer := quic.find_buf(&s.transport, 0)
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_WAIT - time.Millisecond)
+	live_receive_application(s)
+	testing.expect(t, s.requests == {} && s.wait_until == transport_now() + 1, "all three wait")
+
+	budget.arena_destroy(&spare)
+	body_pair_head(t, &p, 12, 100)
+	testing.expect(t, s.requests == {}, "a newcomer passed those who wait")
+	live_receive_application(s)
+	first := live_slot_find(s, 0)
+	testing.expect(t, first != nil && first.dispatched && live_slot_find(s, 4) == nil, "room for the first one")
+	testing.expect(t, live_slot_find(s, 8) == nil && s.requests_seen == 1, "nobody passes the second one")
+	testing.expect_value(t, s.wait_until, transport_now() + wait)
+
+	request_test_seen(s, first)
+	live_receive_application(s)
+	second := live_slot_find(s, 4)
+	testing.expect(t, second != nil && second.dispatched && live_slot_find(s, 8) == nil, "room for the second one")
+
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_WAIT)
+	live_receive_application(s)
+
+	for id in ([]u64{ 8, 12 }) {
+		late := live_slot_find(s, id)
+		testing.expect(t, late != nil && late.dispatched, "after its wait a request takes what there is")
+	}
+
+	testing.expect(t, s.wait_until == 0 && !s.dead, s.reason)
+
+	request_test_hold(&others, &pool, 0)
+	body_pair_head(t, &p, 16, 100)
+	live_receive_application(s)
+	buffer := quic.find_buf(&s.transport, 16)
+	testing.expect(t, !buffer.reset && s.wait_until == transport_now() + wait, "the last one waits too")
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_WAIT)
+	live_receive_application(s)
+	testing.expect(t, live_slot_find(s, 16) == nil && !s.dead, s.reason)
 	testing.expect(t, buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Rejected))
-	testing.expect(t, buffer.want_stop)
-	testing.expect_value(t, live_stream_take(s, 0, octets[:]), len(octets))
+	testing.expect(t, buffer.recv_n == 0 && s.wait_until == 0, "its octets are gone")
+}
+
+@(test)
+h3_a_request_whose_memory_the_allocator_refuses_keeps_no_record :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	records := record_test_pool(2)
+	defer record_test_pool_destroy(&records)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.config.record_pool = &records.pool
+	allocator := s.allocator
+	s.allocator = {
+		procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			return nil, .Out_Of_Memory
+		},
+	}
+	body_pair_head(t, &p, 0, 100)
+	live_receive_application(s)
+	testing.expect(t, s.wait_until != 0 && s.requests == {} && !s.dead, s.reason)
+	testing.expect(t, s.open_requests == 0 && s.fresh_requests == 0)
+	testing.expect_value(t, budget.block_pool_out(&records.pool), 0)
+	s.allocator = allocator
+	live_receive_application(s)
+	slot := live_slot_find(s, 0)
+	testing.expect(t, slot != nil && slot.dispatched && !slot.released, "there was memory")
+}
+
+@(test)
+h3_the_end_of_an_empty_request_is_not_lost_while_it_waits :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	for waits in ([]bool{ false, true }) {
+		pool: Request_Test_Pool
+		request_test_pool(&pool, 64)
+		defer request_test_pool_destroy(&pool)
+		others: budget.Arena
+		request_test_hold(&others, &pool, REQUEST_BLOCKS - int(waits))
+		defer budget.arena_destroy(&others)
+		p: Body_Pair
+		body_pair_open(t, &p)
+		defer body_pair_close(&p)
+		s := p.live
+		s.config.request_pool = &pool.pool
+		s.transport.reader = { take = live_stream_take, user = s }
+		body_pair_send(t, &p, 0, nil, true)
+
+		if waits {
+			live_receive_application(s)
+			testing.expect(t, s.wait_until != 0 && s.requests == {}, "it does not wait")
+			budget.arena_destroy(&others)
+		}
+
+		live_receive_application(s)
+		slot := live_slot_find(s, 0)
+
+		if testing.expectf(t, slot != nil && slot.released && !s.dead, "waited %v: left open", waits) {
+			buffer := quic.find_buf(&s.transport, 0)
+			testing.expect_value(t, buffer.reset_error, u64(Error_Code.H3_Request_Incomplete))
+		}
+	}
+}
+
+@(test)
+h3_a_connection_with_a_waiting_request_looks_again_every_tenth_of_a_second :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 64)
+	defer request_test_pool_destroy(&pool)
+	others: budget.Arena
+	request_test_hold(&others, &pool, REQUEST_BLOCKS)
+	defer budget.arena_destroy(&others)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.adopted = true
+	s.config.request_pool = &pool.pool
+	s.transport.reader = { take = live_stream_take, user = s }
+
+	for id in ([]u64{ 0, 4 }) {
+		body_pair_head(t, &p, id, 100)
+	}
+
+	due :: proc(t: ^testing.T, s: ^Live, want: i64, loc := #caller_location) {
+		now := transport_now_us()
+		testing.expect_value(t, live_wait_due(s), want, loc = loc)
+		testing.expect(t, live_due(s, now) <= want && live_held_due(s, now) <= want, "it sleeps too long", loc = loc)
+	}
+
+	retry := i64(REQUEST_RETRY / time.Millisecond)
+	testing.expect_value(t, live_wait_due(s), max(i64))
+	live_receive_application(s)
+	first := live_slot_find(s, 0)
+	testing.expect(t, first != nil && live_slot_find(s, 4) == nil, "room for one")
+	due(t, s, transport_us(transport_now()))
+
+	for _ in 0 ..< 3 {
+		live_receive_application(s)
+		due(t, s, transport_us(transport_now() + retry))
+		quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_RETRY)
+	}
+
+	live_receive_application(s)
+	live_release(s, first, .Completed)
+	live_slot_free(s, first)
+	testing.expect(t, live_wait_due(s) <= transport_now_us(), "it gave memory back itself")
+	live_receive_application(s)
+	testing.expect(t, live_slot_find(s, 4) != nil && live_wait_due(s) == max(i64), "the second one began")
+
+	s.wait_until, s.wait_next = transport_now() + 1, transport_now()
+	s.timeout_closing = true
+	testing.expect_value(t, live_wait_due(s), max(i64))
+	s.timeout_closing, s.adopted = false, false
+	testing.expect_value(t, live_wait_due(s), max(i64))
+	s.wait_until = 0
+}
+
+@(test)
+h3_a_crowd_of_waiting_connections_is_looked_at_less_often :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	pool: Request_Test_Pool
+	request_test_pool(&pool, 64)
+	defer request_test_pool_destroy(&pool)
+	others: budget.Arena
+	request_test_hold(&others, &pool, REQUEST_BLOCKS - 1)
+	defer budget.arena_destroy(&others)
+	server: Server
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.server = &server
+	s.config.request_pool = &pool.pool
+	s.transport.reader = { take = live_stream_take, user = s }
+	body_pair_head(t, &p, 0, 100)
+	testing.expect_value(t, server.waiting, 0)
+
+	for _ in 0 ..< 2 {
+		live_receive_application(s)
+		testing.expect_value(t, server.waiting, 1)
+	}
+
+	Case :: struct {
+		waiting, looks: int,
+	}
+
+	for sample in ([]Case{ { REQUEST_RETRY_CROWD - 1, 1 }, { REQUEST_RETRY_CROWD, 2 }, { 2 * REQUEST_RETRY_CROWD + 1, 3 } }) {
+		server.waiting = sample.waiting
+		live_receive_application(s)
+		pause := i64(REQUEST_RETRY / time.Millisecond) * i64(sample.looks)
+		testing.expectf(t, s.wait_next == transport_now() + pause, "%v: in %d ms", sample, s.wait_next - transport_now())
+	}
+
+	server.waiting = 100 * REQUEST_RETRY_CROWD
+	live_receive_application(s)
+	testing.expect_value(t, s.wait_next, s.wait_until)
+
+	server.waiting = 1
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_WAIT)
+	live_receive_application(s)
+	testing.expect(t, live_slot_find(s, 0) != nil, "after its wait a request takes what there is")
+	testing.expect_value(t, server.waiting, 0)
+
+	body_pair_head(t, &p, 4, 100)
+	live_receive_application(s)
+	testing.expect_value(t, server.waiting, 1)
+
+	for _ in 0 ..< 2 {
+		live_release_application(s)
+		testing.expect(t, server.waiting == 0 && s.wait_until == 0, "a connection that ended still waits")
+	}
+}
+
+@(test)
+h3_a_waiting_request_is_refused_when_its_client_gives_it_up_or_the_connection_drains :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	End :: enum {
+		Reset,
+		Stopped,
+		Draining,
+	}
+
+	for end in End {
+		pool: Request_Test_Pool
+		request_test_pool(&pool, 64)
+		defer request_test_pool_destroy(&pool)
+		others: budget.Arena
+		request_test_hold(&others, &pool, REQUEST_BLOCKS - 1)
+		p: Body_Pair
+		body_pair_open(t, &p)
+		defer body_pair_close(&p)
+		s := p.live
+		s.config.request_pool = &pool.pool
+		s.transport.reader = { take = live_stream_take, user = s }
+		body_pair_head(t, &p, 0, 100)
+		live_receive_application(s)
+		buffer := quic.find_buf(&s.transport, 0)
+		testing.expect(t, s.wait_until != 0 && !buffer.reset && !s.unproductive_ready)
+		code := u64(Error_Code.H3_Request_Cancelled)
+
+		switch end {
+		case .Reset:
+			assert(quic.reset_stream_with_error(p.pair.client, 0, code) == .None)
+			budget.arena_destroy(&others)
+		case .Stopped:
+			assert(quic.stop_sending_with_error(p.pair.client, 0, code) == .None)
+			budget.arena_destroy(&others)
+		case .Draining:
+			s.draining = true
+		}
+
+		pair_settle(t, p.pair)
+		live_receive_application(s)
+		testing.expectf(t, !s.dead && s.requests == {} && s.wait_until == 0, "%v: %s", end, s.reason)
+		testing.expectf(t, buffer.reset && buffer.recv_n == 0, "%v: the stream is still open", end)
+		testing.expectf(t, s.unproductive_ready == (end != .Draining), "%v: charged %v", end, s.unproductive_ready)
+
+		if end == .Draining {
+			budget.arena_destroy(&others)
+		}
+	}
 }
 
 @(test)
@@ -3460,7 +3768,7 @@ wipe_block_serve :: proc(t: ^testing.T, answer: Wipe_Block_Answer) {
 		_, _ = pair_post(p, p.client)
 		_, _ = pair_post(p, p.server)
 		assert(pair_deliver(p) == .None)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		if slot := live_slot_find(s, 0); slot != nil && !slot.released {
 			if !slot.ready do _ = live_prepare_response(s, slot)
 			live_write_response(s, slot)
@@ -4053,7 +4361,7 @@ h3_a_head_with_no_room_to_grow_is_refused_alone :: proc(t: ^testing.T) {
 
 	for slot == nil || !slot.released {
 		body_pair_send(t, &p, 0, octets[:], false)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		octets[0], octets[1], octets[2] = 0, 0, 0
 		slot = live_slot_find(s, 0)
 		sent += len(octets)
@@ -4069,7 +4377,7 @@ h3_a_head_with_no_room_to_grow_is_refused_alone :: proc(t: ^testing.T) {
 	testing.expect(t, buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Rejected))
 	testing.expect(t, buffer.want_stop && buffer.stop_error == u64(Error_Code.H3_Request_Rejected))
 	body_pair_head(t, &p, 4, 100)
-	live_receive_application(s)
+	live_receive_scarce(s)
 	next := live_slot_find(s, 4)
 	testing.expect(t, next != nil && next.dispatched && !next.released, "the next request was not served")
 }
@@ -4103,7 +4411,7 @@ h3_a_head_with_no_room_to_be_decoded_is_refused_alone :: proc(t: ^testing.T) {
 
 	for at := 0; at < len(octets); at += quic.CONNECTION_STREAM_BYTES {
 		body_pair_send(t, &p, 0, octets[at:min(len(octets), at + quic.CONNECTION_STREAM_BYTES)], false)
-		live_receive_application(s)
+		live_receive_scarce(s)
 	}
 
 	slot := live_slot_find(s, 0)
@@ -4118,7 +4426,7 @@ h3_a_head_with_no_room_to_be_decoded_is_refused_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 	testing.expect_value(t, budget.block_pool_out(&pool.large), 0)
 	body_pair_head(t, &p, 4, 100)
-	live_receive_application(s)
+	live_receive_scarce(s)
 	next := live_slot_find(s, 4)
 	testing.expect(t, next != nil && next.dispatched && !next.released, "the next request was not served")
 }

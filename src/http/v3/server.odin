@@ -89,7 +89,6 @@ In_Stream :: struct {
 	connect:                                        ^Connect_Stream,
 	connect_backpressure:                           bool,
 	qpack_waiting:                                  bool,
-	starved:                                        bool,
 	cancel_pending:                                 bool,
 	id:                                             u64,
 	request:                                        Server_Request,
@@ -248,6 +247,10 @@ request_pool_valid :: proc(config: Live_Config) -> bool {
 		if pool.block_bytes < REQUEST_BLOCK || pool.fixed && large < request_large_bytes(config) {
 			return false
 		}
+
+		if pool.fixed && budget.block_pool_capacity(pool) < REQUEST_BLOCKS {
+			return false
+		}
 	}
 
 	if config.connection_pool != nil && config.connection_pool.block_bytes < live_slot_bytes() {
@@ -341,10 +344,15 @@ live_allocator :: proc(state: ^Live) -> mem.Allocator {
 
 REQUEST_BLOCK :: 4096
 REQUEST_BUFFER :: 1024
+REQUEST_BLOCKS :: 12
+REQUEST_WAIT :: 2 * time.Second
+REQUEST_RETRY :: 100 * time.Millisecond
+REQUEST_RETRY_CROWD :: 1000
 SECTION_ROOM :: 256
 RESPONSE_PIECE :: 1024
 RESPONSE_PIECE_HEADER :: 3
 #assert(REQUEST_BUFFER >= 2 * size_of(u64))
+#assert(REQUEST_BLOCKS <= budget.BLOCK_TALLY_KEPT.blocks)
 #assert(RESPONSE_PIECE < 1 << 14)
 
 request_large_bytes :: proc(config: Live_Config) -> int {
@@ -403,7 +411,7 @@ live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 	assert(slot.contig == slot.parsed && slot.grown == nil)
 
-	if !live_request_admitted(state, slot) || !live_request_memory(state, slot) {
+	if !live_request_memory(state, slot) {
 		return false
 	}
 
@@ -418,22 +426,37 @@ live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
-live_request_admitted :: proc(state: ^Live, slot: ^In_Stream) -> bool {
-	held, kept := state.request_tally.blocks, budget.BLOCK_TALLY_KEPT.blocks
+live_request_fits :: proc(state: ^Live, blocks: int) -> bool {
+	pool := state.config.request_pool
 
-	if slot.memory.pool != nil || held + state.open_requests < kept {
+	if pool == nil {
 		return true
 	}
 
-	for other := state.requests.first; other != nil; other = other.next {
-		if !other.released && other.memory.pool != nil && !live_request_handled(other) {
-			held += 1
-		}
+	held := budget.block_tally_read(&state.request_tally)
+
+	return budget.block_tally_may_take(held, pool, blocks * (state.fresh_requests + 1))
+}
+
+live_request_open :: proc(state: ^Live, id: u64, blocks: int) -> ^In_Stream {
+	if state.draining || !live_request_fits(state, blocks) {
+		return nil
 	}
 
-	pool := live_request_pool(state)
+	slot := live_slot_claim(state, id)
 
-	return pool != nil && budget.block_tally_admits(held + 1, kept, pool)
+	if slot != nil && !live_request_buffer(state, slot) {
+		live_slot_clear(state, slot)
+
+		return nil
+	}
+
+	return slot
+}
+
+live_request_unfresh :: proc(state: ^Live) {
+	state.fresh_requests -= 1
+	assert(state.fresh_requests >= 0)
 }
 
 live_request_handled :: proc(slot: ^In_Stream) -> bool {
@@ -540,8 +563,9 @@ live_request_memory_give :: proc(state: ^Live, slot: ^In_Stream) {
 
 	if hold := slot.request.hold; hold != nil {
 		held_memory_keep(hold, state, slot)
-	} else {
+	} else if slot.memory.pool != nil {
 		budget.arena_destroy(&slot.memory)
+		state.wait_next = 0
 	}
 
 	slot.memory = {}
@@ -934,10 +958,11 @@ Live :: struct {
 	blocks:                                                    ^budget.Block_Pool,
 	request_tally:                                             budget.Block_Tally,
 	held:                                                      ^Held_Memory,
-	open_requests:                                             int,
+	open_requests, fresh_requests:                             int,
 	requests_seen:                                             u64,
+	wait_until, wait_next:                                     i64,
 	reason:                                                    string,
-	reason_buf:                                                [180]u8,
+	reason_buf:                                                [128]u8,
 	draining:                                                  bool,
 	cid_shard:                                                 Maybe(u8),
 	reply:                                                     string,
@@ -1103,6 +1128,7 @@ live_close :: proc(state: ^Live) {
 live_release_application :: proc(state: ^Live) {
 	live_handshake_release(state)
 	live_handshake_free(state)
+	live_request_wait_end(state)
 
 	for slot := state.requests.first; slot != nil; slot = slot.next {
 		live_release(state, slot, state.release_reason)
@@ -2866,6 +2892,7 @@ live_slot_claim :: proc(state: ^Live, id: u64) -> ^In_Stream {
 	slot.deadline_us = transport_now_us() + duration_us(live_request_timeout(state.config^))
 	live_slot_link(state, slot)
 	state.open_requests += 1
+	state.fresh_requests += 1
 
 	return slot
 }
@@ -2927,6 +2954,10 @@ live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
 	if !slot.released {
 		state.open_requests -= 1
 		assert(state.open_requests >= 0)
+
+		if !live_request_handled(slot) {
+			live_request_unfresh(state)
+		}
 	}
 
 	live_rate_counted(state, slot.rate.waiting, false)
@@ -3362,6 +3393,7 @@ Server :: struct {
 	passes:      u64,
 	visits:      u64,
 	reset_leases: int,
+	waiting:     int,
 	refused_packets: u64,
 	pressed:     proc(user: rawptr) -> bool,
 }
@@ -3404,7 +3436,7 @@ listener_pressed :: proc(s: ^Server) -> bool {
 }
 
 live_requests_in_flight :: proc(s: ^Live) -> bool {
-	if s.open_requests > 0 {
+	if s.open_requests > 0 || s.wait_until != 0 {
 		return true
 	}
 
@@ -4208,6 +4240,8 @@ live_due :: proc(p: ^Live, now: i64) -> i64 {
 		note(&earliest, p.shutdown.close_at)
 	}
 
+	note(&earliest, live_wait_due(p))
+
 	if p.adopted &&
 	   !p.duration_closing &&
 	   p.config.max_connection_duration > 0 &&
@@ -4590,6 +4624,8 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
 
+	due = min(due, live_wait_due(p))
+
 	for slot := p.requests.first; slot != nil; slot = slot.next {
 		if slot.released { continue }
 
@@ -4597,6 +4633,12 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	}
 
 	return due
+}
+
+live_wait_due :: proc(p: ^Live) -> i64 {
+	waits := p.wait_until != 0 && p.adopted && !p.timeout_closing
+
+	return transport_us(p.wait_next) if waits else max(i64)
 }
 
 live_slot_due :: #force_inline proc(p: ^Live, slot: ^In_Stream) -> i64 {

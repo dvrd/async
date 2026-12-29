@@ -71,7 +71,7 @@ Every HTTP/3 connection carried tables for 16 streams for as long as it lived, w
 
 A request now takes a record of 1,024 octets when its stream opens and gives it back when the stream is gone. The connection itself holds four small records for its client's unidirectional streams, and their buffers (8,320 octets each) only while something in them waits.
 
-- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool of these records `h3.stream`; it was `h3.slot_page`. It takes 3% of what `memory_limit` leaves for the shared pools (`SERVER_H3_RECORD_SHARE_PERCENT`), and a request that finds it empty is reset with `H3_REQUEST_REJECTED`, as before.
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool of these records `h3.stream`; it was `h3.slot_page`. It takes 3% of what `memory_limit` leaves for the shared pools (`SERVER_H3_RECORD_SHARE_PERCENT`), and a request that finds it empty [waits](#an-http3-request-that-finds-no-memory-waits-for-it).
 - A client may have 4 unidirectional streams open at once on every listener. HTTP/3 has a use for three; a listener begun on its own with `h3_server_begin` allowed 16.
 - Root: `SERVER_POOL_H3_PAGE` is `SERVER_POOL_H3_STREAM`, `H3_Request_Pools.pages` is `records` and `H3_Live_Config.page_pool` is `record_pool`.
 - For a host that drives `shared:async/http/v3` itself: a block of `Live_Config.record_pool` is `STREAM_RECORD_BYTES` octets, and without a pool the records come from the listener's allocator. `Live.uni_streams` and `Live.requests` take the place of the slot tables, `PEER_UNI_STREAMS` is 4, and `START_UNI_STREAMS`, `LIVE_STREAMS`, `LIVE_SLOT_PAGE`, `Live_Slot_Page` and `SLOT_PAGE_BYTES` are gone.
@@ -83,7 +83,7 @@ An HTTP/3 request took a block of 48,192 octets with its first octet: room for t
 A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 requests, and another 4 KB when the first is full. The header section a browser sends and the head of the answer fit in one; the server's own record of the request takes a second. The same server has 57,693 of these blocks, enough for 28,846 requests at once. A header section of more than 4,000 octets waits in a block of `request.large` until it is whole. A single value of that size stays in one as long as the request lives.
 
 - **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has no `h3.request` any more. Its share went to `request.block`, `request.large` and `h3.stream`, so watch `request.block` where you watched `h3.request`.
-- A request that finds no block while its headers arrive is reset with `H3_REQUEST_REJECTED`, as before, and its connection goes on. One that finds none for its answer is reset with `H3_INTERNAL_ERROR`.
+- A request that finds no block to begin with [waits](#an-http3-request-that-finds-no-memory-waits-for-it). One that finds none for a longer header section is reset with `H3_REQUEST_REJECTED`, as before, and its connection goes on. One that finds none for its answer is reset with `H3_INTERNAL_ERROR`.
 - Root: `SERVER_POOL_H3_REQUEST`, `SERVER_H3_STREAMS_PER_REQUEST`, `Server_Memory_Shape.h3_block_bytes`, `h3_request_block_bytes` and `server_h3_request_bytes` are gone, and the number of every pool after `SERVER_POOL_REQUEST_LARGE` is one lower. `SERVER_H3_SHARE_PERCENT` is `SERVER_H3_REQUEST_SHARE_PERCENT` and `SERVER_H3_RECORD_SHARE_PERCENT`, `SERVER_MIN_H3_PER_SHARE` is `SERVER_MIN_H3_RECORDS_PER_SHARE`, `H3_Held_Block` is `H3_Held_Memory` and `h3_record_pool` is `h3_block_pool`.
 - For a host that drives `shared:async/http/v3` itself: `Live_Config.request_pool` has blocks of 4,096 octets or more. Over a fixed region it also needs a `large` pool, with blocks of `request_large_bytes(config)`. Without a pool every connection has one of its own over its allocator. `request_block_bytes` and `Request_Block_Layout` are gone, `held_block_take` and `held_block_give` are `held_memory_take` and `held_memory_give`.
 - `Block_Pool_Config.serialized` is new in `shared:async/budget`: a pool whose users take turns, from whatever thread each turn runs on.
@@ -423,6 +423,24 @@ Each figure is the worst of three runs. The last client to connect to v0.16.2 wa
 - A client that proved its address and finds no place now waits in a line of its worker, first come, first served, for at most 5 s (`quic.LISTENER_LINE_WAIT`). The line holds at most 1,024 packets (`quic.LISTENER_LINE`) and at most two for each connection the worker has free. They count against `memory_limit`. A client that finds the line full gets no answer, as before.
 - The proof of an address is good for 30 s (`LISTENER_RETRY_MAX_AGE`).
 - A client that connects only after a second or more lost a packet: the socket's receive buffer was full. **Hosts check** on Linux: the kernel gives a socket no more than `net.core.rmem_max`, by default room for about 180 such packets. `server_h3_stats` tells the size that the listener asked for and the size that it got.
+
+### An HTTP/3 request that finds no memory waits for it
+
+A request that found no memory was reset with `H3_REQUEST_REJECTED` the moment it arrived. In a crowd that memory comes back within a few round trips. 1,000 clients, 50 ms away from a 256 MB server with four workers, that ask for one thing first and 4 s later for a page and its files, all in the same moment:
+
+| Requests | Answered by v0.16.2 | Answered now | The slowest answer now |
+| --- | --- | --- | --- |
+| 32,000 | 1,245 | all | 1.5 s |
+| 101,000 | 1,287 | all | 1.5 s |
+| 101,000, each answer 50 ms late | 1,249 | all | 2.2 s |
+
+Each figure is the worst of three runs. Most of the clients never got a connection to v0.16.2.
+
+- A request begins when there is a record for it and 48 KB (`http3.REQUEST_BLOCKS`) are left for it and for every other request of its connection that no handler has seen yet: room for the request and for an answer of 30 KB. Until then it stays in the receive buffer of its connection, for at most 2 s (`http3.REQUEST_WAIT`). After that it begins with what is left, or is reset with `H3_REQUEST_REJECTED` as before: nothing of it was done, and its client may send it again.
+- The requests of a connection begin in the order in which their streams were opened. The time a request may take starts when it begins.
+- A connection looks for memory every 100 ms while a request of it waits, and at once when it gave some back itself. When more than 1,000 connections of a worker wait, each looks less often, so that a crowd of hostile clients keeps no worker busy.
+- A connection that is shutting down refuses new requests at once, as before.
+- **Hosts check:** nothing in code through `server_begin`. For a host that drives `shared:async/http/v3` itself: a fixed `Live_Config.request_pool` needs at least 12 blocks, and a listener refuses a smaller one as an invalid configuration.
 
 ### The HTTP/3 minimum rate credits a reader for every octet it took
 

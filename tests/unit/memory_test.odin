@@ -543,7 +543,7 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
-MEMORY_PIN_LIVE :: 17_656
+MEMORY_PIN_LIVE :: 17_632
 MEMORY_PIN_CONNECTION :: 14_792
 MEMORY_PIN_KEY_SLOT :: 6_656 when ODIN_ARCH == .amd64 else 7_168
 MEMORY_PIN_LEAST_REST :: 11_520_000

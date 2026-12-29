@@ -914,7 +914,7 @@ h3_trailers_larger_than_the_buffer_are_read_or_fail_their_request :: proc(t: ^te
 		s := p.live
 		s.config.request_pool = &pool.pool
 		body_pair_head(t, &p, 0, 1)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		slot := live_slot_find(s, 0)
 		assert(slot != nil && slot.dispatched)
 		block, wire: [5000]u8
@@ -1057,7 +1057,7 @@ scarce_serve :: proc(t: ^testing.T, shape: Scarce_Shape, blocks, large: int) -> 
 		}
 
 		scarce_exchange(t, p.pair)
-		live_receive_application(s)
+		live_receive_scarce(s)
 		slot := live_slot_find(s, 0)
 
 		if !s.dead && slot != nil && !slot.released && live_prepare_response(s, slot) {
@@ -1071,6 +1071,11 @@ scarce_serve :: proc(t: ^testing.T, shape: Scarce_Shape, blocks, large: int) -> 
 
 		if slot != nil && slot.released {
 			return slot.request.release_reason
+		}
+
+		if stream := quic.find_buf(&s.transport, 0); slot == nil && stream != nil && stream.reset {
+			testing.expect_value(t, stream.reset_error, u64(Error_Code.H3_Request_Rejected))
+			return .Rejected
 		}
 
 		scarce_exchange(t, p.pair)

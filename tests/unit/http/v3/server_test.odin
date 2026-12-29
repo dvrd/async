@@ -3,6 +3,7 @@ package http3
 import "base:runtime"
 import "base:sanitizer"
 import "core:bytes"
+import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -1401,21 +1402,30 @@ h3_a_request_pool_serves_the_largest_head_or_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, request_pool_valid(config), "the heap gives blocks of any size")
 
 	Case :: struct {
-		block, large: int,
-		valid:        bool,
+		block, count, large: int,
+		valid:               bool,
 	}
 
-	for sample in ([]Case{ { REQUEST_BLOCK, 0, false }, { REQUEST_BLOCK, need - REQUEST_BLOCK, false }, { REQUEST_BLOCK, need, true }, { REQUEST_BLOCK / 2, need, false } }) {
-		region, failed := mem.alloc_bytes(sample.block + sample.large, budget.BLOCK_ALIGNMENT)
+	samples := []Case {
+		{ REQUEST_BLOCK, REQUEST_BLOCKS, need, true },
+		{ REQUEST_BLOCK, REQUEST_BLOCKS, 0, false },
+		{ REQUEST_BLOCK, REQUEST_BLOCKS, need - REQUEST_BLOCK, false },
+		{ REQUEST_BLOCK / 2, REQUEST_BLOCKS, need, false },
+		{ REQUEST_BLOCK, REQUEST_BLOCKS - 1, need, false },
+	}
+
+	for sample in samples {
+		small := sample.block * sample.count
+		region, failed := mem.alloc_bytes(small + sample.large, budget.BLOCK_ALIGNMENT)
 		assert(failed == nil)
 		defer _ = mem.free_bytes(region)
 		defer sanitizer.address_unpoison(region)
 		pool, large: budget.Block_Pool
-		assert(budget.block_pool_init_fixed(&pool, region[:sample.block], sample.block, 1, nil) == .None)
+		assert(budget.block_pool_init_fixed(&pool, region[:small], sample.block, sample.count, nil) == .None)
 		defer budget.block_pool_destroy(&pool)
 
 		if sample.large > 0 {
-			assert(budget.block_pool_init_fixed(&large, region[sample.block:], sample.large, 1, nil) == .None)
+			assert(budget.block_pool_init_fixed(&large, region[small:], sample.large, 1, nil) == .None)
 			pool.large = &large
 		}
 
@@ -2062,6 +2072,32 @@ h3_held_request_memory_outlives_its_slot :: proc(t: ^testing.T) {
 	request_test_pool_expect_wiped(t, &pool)
 }
 
+live_receive_scarce :: proc(s: ^Live) {
+	live_receive_application(s)
+
+	if s.wait_until != 0 {
+		s.wait_until = transport_now()
+		live_receive_application(s)
+	}
+}
+
+request_test_hold :: proc(others: ^budget.Arena, pool: ^Request_Test_Pool, left: int) {
+	if others.pool == nil {
+		assert(budget.arena_init(others, &pool.pool) == .None)
+	}
+
+	for budget.block_pool_reach(&pool.pool) > left {
+		_, failed := budget.arena_alloc(others, REQUEST_BLOCK - 64)
+		assert(failed == nil)
+	}
+}
+
+request_test_seen :: proc(s: ^Live, slot: ^In_Stream) {
+	assert(slot.dispatched && slot.unhandled)
+	slot.unhandled = false
+	live_request_unfresh(s)
+}
+
 request_test_fill :: proc(s: ^Live, most: int, handled: bool) -> int {
 	for i in 0 ..< most {
 		slot := live_in_stream(s, u64(4 * i))
@@ -2090,9 +2126,9 @@ h3_a_connection_takes_no_more_than_half_of_the_request_memory_that_is_left :: pr
 		peer.config.request_pool = &pool.pool
 	}
 
-	kept := budget.BLOCK_TALLY_KEPT.blocks - 1
+	kept := budget.BLOCK_TALLY_KEPT.blocks
 
-	for want, i in ([4]int{ 39, 26, kept, kept }) {
+	for want, i in ([4]int{ 40, 27, kept, kept }) {
 		testing.expect_value(t, request_test_fill(peers[i], 200, true), want)
 		testing.expect_value(t, peers[i].request_tally, budget.Block_Tally{ blocks = want })
 	}
@@ -2106,33 +2142,87 @@ h3_a_connection_takes_no_more_than_half_of_the_request_memory_that_is_left :: pr
 }
 
 @(test)
-h3_a_request_begins_only_when_its_handler_will_find_memory_too :: proc(t: ^testing.T) {
+h3_a_request_begins_only_when_it_and_those_before_it_will_find_memory :: proc(t: ^testing.T) {
 	pool: Request_Test_Pool
-	request_test_pool(&pool, 32)
+	request_test_pool(&pool, 128)
 	defer request_test_pool_destroy(&pool)
 	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.config.request_pool = &pool.pool
-	most := budget.BLOCK_TALLY_KEPT.blocks / 2
-	testing.expect(t, most >= START_REQUEST_STREAMS, "a connection's first requests have no memory of their own")
-	testing.expect_value(t, request_test_fill(s, 32, false), most)
+	left := budget.block_tally_left(&pool.pool)
+	begun := 0
 
-	handler: budget.Arena
-	assert(live_request_arena(s, &handler))
-	defer budget.arena_destroy(&handler)
-	record, failed := budget.arena_alloc(&handler, 1000)
-	assert(failed == nil && len(record) == 1000)
+	for ; live_request_fits(s, REQUEST_BLOCKS); begun += 1 {
+		slot := live_in_stream(s, u64(4 * begun))
+		assert(slot != nil && live_request_buffer(s, slot))
+	}
+
+	testing.expect_value(t, s.fresh_requests, begun)
+	testing.expect(t, begun >= 2, "a request leaves room for a second one")
+	testing.expect(t, begun + REQUEST_BLOCKS * (begun + 1) > (left - begun) / 2, "there was room for one more")
+	testing.expect(t, live_request_fits(s, 1), "a request that waited long enough needs one block")
+
 	first := live_in_stream(s, 0)
-	first.dispatched, first.unhandled = true, true
-	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "a dispatched request waits for its record")
-	first.unhandled = false
-	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "its requests hold what a connection may keep")
-	live_slot_clear(s, first)
-	testing.expect_value(t, s.request_tally, budget.Block_Tally{ blocks = most })
-	testing.expect(t, !live_request_admitted(s, live_in_stream(s, 100)), "the handler still holds its record")
-	budget.arena_clear(&handler)
-	testing.expect(t, live_request_admitted(s, live_in_stream(s, 100)), "there is room for one more request again")
+	first.dispatched, first.unhandled = true, false
+	live_request_unfresh(s)
+	testing.expect(t, live_request_fits(s, REQUEST_BLOCKS), "a handler has seen the first one")
+}
+
+@(test)
+h3_the_longest_close_reason_a_client_may_give_is_kept_whole :: proc(t: ^testing.T) {
+	s := live_alone()
+	defer free(s)
+	TEXT :: 80
+	frame: [128]u8
+	at := 0
+
+	for value in ([]u64{ quic.MAX_VARINT, 0, TEXT }) {
+		written, encoded := varint_encode(frame[at:], value)
+		assert(encoded == nil)
+		at += written
+	}
+
+	mem.set(&frame[at], 'r', TEXT)
+	live_close_reason(s, frame[:at + TEXT], false)
+	want := fmt.tprintf("peer close %d %s", quic.MAX_VARINT, string(frame[at:at + TEXT]))
+	testing.expect_value(t, s.reason, want)
+	testing.expect(t, s.dead && !s.graceful)
+}
+
+@(test)
+h3_a_request_counts_as_fresh_until_its_handler_sees_it :: proc(t: ^testing.T) {
+	s := live_alone()
+	defer free(s)
+	defer live_slots_free(s)
+	slots: [4]^In_Stream
+
+	for &slot, i in slots {
+		slot = live_in_stream(s, u64(4 * i))
+		slot.fin = true
+	}
+
+	testing.expect_value(t, s.fresh_requests, 4)
+	s.on_request = proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+		return .Pending
+	}
+	slots[0].dispatched, slots[0].unhandled = true, true
+
+	for _ in 0 ..< 2 {
+		testing.expect(t, live_prepare_response(s, slots[0]))
+		testing.expect_value(t, s.fresh_requests, 3)
+	}
+
+	live_release(s, slots[0], .Completed)
+	testing.expect_value(t, s.fresh_requests, 3)
+	live_release(s, slots[1], .Peer_Reset)
+	live_release(s, slots[1], .Peer_Reset)
+	testing.expect_value(t, s.fresh_requests, 2)
+	live_slot_clear(s, slots[1])
+	testing.expect_value(t, s.fresh_requests, 2)
+	live_slot_clear(s, slots[2])
+	testing.expect_value(t, s.fresh_requests, 1)
+	testing.expect_value(t, s.open_requests, 1)
 }
 
 @(test)
@@ -2197,15 +2287,14 @@ h3_a_connection_that_holds_more_than_is_left_loses_its_newest_requests :: proc(t
 	for i in 0 ..< OPEN {
 		body_pair_head(t, &p, u64(4 * i), 100)
 		live_receive_application(s)
+
+		if i < OPEN - 1 {
+			request_test_seen(s, live_slot_find(s, u64(4 * i)))
+		}
 	}
 
 	testing.expect_value(t, s.open_requests, OPEN)
 	testing.expect_value(t, s.request_tally, budget.Block_Tally{ blocks = OPEN })
-
-	for slot := s.requests.first; slot != nil; slot = slot.next {
-		assert(slot.dispatched)
-		slot.unhandled = slot.id == 4 * (OPEN - 1)
-	}
 
 	others: budget.Arena
 	assert(budget.arena_init(&others, &pool.pool) == .None)
