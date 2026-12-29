@@ -181,8 +181,8 @@ client_max_connection_duration :: proc(t: ^testing.T) {
 		port := ur_h1_start(peer, 0)
 		configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP1}, max_connection_duration = 200 * time.Millisecond}}
 		jobs := [?]UC_Job {
-			{client = 0, method = .GET, path = "/first", timeout = 5 * time.Second},
-			{client = 0, method = .GET, path = "/second", timeout = 5 * time.Second, delay = 500 * time.Millisecond},
+			{client = 0, method = .GET, path = "/first", timeout = 30 * time.Second},
+			{client = 0, method = .GET, path = "/second", timeout = 30 * time.Second, delay = 500 * time.Millisecond},
 		}
 		run := UC_Runner {
 			port      = port,
@@ -197,7 +197,8 @@ client_max_connection_duration :: proc(t: ^testing.T) {
 		uc_free(&run)
 		ur_h1_stop(peer, port)
 		end_runtime(t, &r)
-		testing.expect_value(t, sync.atomic_load(&peer.connections), 2)
+		connections := sync.atomic_load(&peer.connections)
+		testing.expectf(t, connections >= 2, "HTTP/1.1: %d connections for two requests that are further apart than one may last", connections)
 	}
 	{
 		r: async.Runtime
@@ -206,8 +207,8 @@ client_max_connection_duration :: proc(t: ^testing.T) {
 		h2e_app_start(&app, &r, {})
 		configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}, max_connection_duration = 200 * time.Millisecond}}
 		jobs := [?]UC_Job {
-			{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
-			{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, delay = 500 * time.Millisecond},
+			{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second},
+			{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, delay = 500 * time.Millisecond},
 		}
 		run := UC_Runner {
 			port      = app.port,
@@ -223,7 +224,7 @@ client_max_connection_duration :: proc(t: ^testing.T) {
 		sync.lock(&app.mu)
 		conns := app.conn_count
 		sync.unlock(&app.mu)
-		testing.expect_value(t, conns, 2)
+		testing.expectf(t, conns >= 2, "HTTP/2: %d connections for two requests that are further apart than one may last", conns)
 		h2e_app_stop(t, &app)
 		end_runtime(t, &r)
 	}

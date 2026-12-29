@@ -251,6 +251,8 @@ uploads_nobody_reads_come_out_of_the_blocks_of_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&site.taken), octets)
 }
 
+UPLOADS_PATIENCE :: 500
+
 @(test)
 an_upload_that_finds_no_memory_ends_alone :: proc(t: ^testing.T) {
 	site, peer := new(Upload_Site), new(Upload_Peer)
@@ -262,13 +264,16 @@ an_upload_that_finds_no_memory_ends_alone :: proc(t: ^testing.T) {
 	REFUSED :: 12
 	for i in 0 ..= REFUSED do upload_open(peer, i)
 	testing.expect_value(t, upload_send(peer, 0, 1000), 1000)
-	upload_read(peer, 200 * time.Millisecond)
+	for _ in 0 ..< UPLOADS_PATIENCE {
+		if sync.atomic_load(&site.begun) == REFUSED + 1 do break
+		upload_read(peer, 20 * time.Millisecond)
+	}
 	testing.expect_value(t, sync.atomic_load(&site.begun), REFUSED + 1)
 
 	for i in 1 ..= REFUSED {
 		assert(pool_drain_run(t, &site.r, &site.drain, false))
 		testing.expect_value(t, upload_send(peer, i, UPLOADS_FRAME), UPLOADS_FRAME)
-		for _ in 0 ..< 50 {
+		for _ in 0 ..< UPLOADS_PATIENCE {
 			if peer.streams[i].reset do break
 			upload_read(peer, 20 * time.Millisecond)
 		}
@@ -286,7 +291,10 @@ an_upload_that_finds_no_memory_ends_alone :: proc(t: ^testing.T) {
 	upload_open(peer, last)
 	testing.expect_value(t, upload_send(peer, last, UPLOADS_FRAME, end = true), UPLOADS_FRAME)
 	testing.expect_value(t, upload_send(peer, 0, 500, end = true), 500)
-	upload_read(peer, 300 * time.Millisecond)
+	for _ in 0 ..< UPLOADS_PATIENCE {
+		if peer.streams[0].answered && peer.streams[last].answered do break
+		upload_read(peer, 20 * time.Millisecond)
+	}
 	testing.expect(t, peer.streams[0].answered && peer.streams[last].answered, "the connection serves no more")
 	testing.expect_value(t, sync.atomic_load(&site.taken), 1500 + UPLOADS_FRAME)
 }

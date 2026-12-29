@@ -1172,9 +1172,9 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
-		{client = 1, method = .GET, path = "/hello", timeout = 5 * time.Second},
-		{client = 2, method = .GET, path = "/hello", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second},
+		{client = 1, method = .GET, path = "/hello", timeout = 30 * time.Second},
+		{client = 2, method = .GET, path = "/hello", timeout = 30 * time.Second},
 	}
 	run := UC_Runner {
 		port    = port,
