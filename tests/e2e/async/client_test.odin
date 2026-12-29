@@ -1465,7 +1465,7 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	}
 	for i in 0 ..< 2 {
 		j := &jobs[i]
-		testing.expectf(t, j.error == nil && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v, %d octets", i, j.error, len(j.received))
+		testing.expectf(t, j.error == nil && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v (%v), %d octets", i, j.error, j.failure, len(j.received))
 		testing.expectf(t, time.tick_diff(j.began, j.ended) > UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 500 * time.Millisecond, "download %d outlasted the head bound (%v)", i, time.tick_diff(j.began, j.ended))
 	}
 	hold := &jobs[2]
