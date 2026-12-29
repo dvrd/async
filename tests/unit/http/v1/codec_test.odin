@@ -82,7 +82,7 @@ heads_reject_a_bare_lf_at_once :: proc(t: ^testing.T) {
 			{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n\n\n", len("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n"), true},
 			{"GET / HTTP/1.1\r\nHost: a\r\n", -1, false},
 		}) {
-		length, _, _ := request_head_scan(sample.wire)
+		length := request_head_length(sample.wire)
 		testing.expectf(t, length == sample.length, "%q: %d, want %d", sample.wire, length, sample.length)
 		if length < 0 {
 			continue
@@ -164,7 +164,7 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 			wire:   string,
 			length: int,
 		}{{wire, len(wire) - len("rest")}, {"\r\n\r\nGET / HTTP/1.1\r\n", -1}, {"\r\n\r\n", -1}, {"", -1}}) {
-		length, _, _ := request_head_scan(sample.wire)
+		length := request_head_length(sample.wire)
 		testing.expectf(t, length == sample.length, "%q: %d, want %d", sample.wire, length, sample.length)
 	}
 

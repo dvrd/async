@@ -647,6 +647,12 @@ bare_lf_index :: proc(s: string) -> int {
 	}
 }
 
+request_head_length :: proc(raw: string) -> int {
+	length, _, _ := request_head_scan(raw)
+
+	return length
+}
+
 request_head_scan :: proc(raw: string) -> (length, lines: int, bare: bool) {
 	line := 0
 	leading := true
