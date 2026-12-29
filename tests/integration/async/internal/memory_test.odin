@@ -1011,6 +1011,136 @@ pool_tls_partial_record_holders_cannot_keep_others_out :: proc(t: ^testing.T) {
 	}
 }
 
+pool_client_hello :: proc(t: ^testing.T, roots: ^Cert_Pool) -> [dynamic]u8 {
+	wire := make([dynamic]u8)
+	conn := new(tls_api.Conn)
+	defer free(conn)
+	config := tls_api.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+		next_protos = []string{ALPN_HTTP1},
+	}
+	silent := net.Connection {
+		data = &wire,
+		read = proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+			return 0, net.TCP_Recv_Error.Timeout
+		},
+		write = proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+			append(cast(^[dynamic]u8)data, ..src)
+			return len(src), nil
+		},
+		close = proc(data: rawptr) -> net.Network_Error {return nil},
+	}
+	testing.expect(t, tls_api.client(conn, silent, config) == nil, "the TLS client began")
+	testing.expect(t, tls_api.handshake(conn) != nil, "no server answered the client")
+	_ = tls_api.conn_close(conn)
+	assert(len(wire) > 5 && wire[0] == 0x16)
+	resize(&wire, 5 + (int(wire[3]) << 8 | int(wire[4])))
+	return wire
+}
+
+pool_silent_handshake :: proc(t: ^testing.T, port: int, hello: []u8) -> (net.TCP_Socket, bool) {
+	socket, dialed := net.dial_tcp_from_endpoint({net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return 0, false
+	}
+	_, sent := net.send_tcp(socket, hello)
+	return socket, testing.expectf(t, sent == nil, "the hello: %v", sent)
+}
+
+pool_handshake_answered :: proc(socket: net.TCP_Socket, guard: time.Duration) -> bool {
+	_ = net.set_option(socket, .Receive_Timeout, guard)
+	first: [1]u8
+	n, error := net.recv_tcp(socket, first[:])
+	return error == nil && n == 1 && first[0] == 0x16
+}
+
+@(test)
+pool_tls_silent_handshakes_leave_the_records_to_others :: proc(t: ^testing.T) {
+	GUARD :: 60 * time.Second
+	SILENT :: 48
+	testing.set_fail_timeout(t, 3 * GUARD)
+	credentials: Pool_Credentials
+	if !pool_credentials_load(t, &credentials) {
+		return
+	}
+	defer pool_credentials_destroy(t, &credentials)
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil) {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	shape := Server_Memory_Shape {
+		workers        = 2,
+		request_bytes  = SERVER_DEFAULT_REQUEST_BYTES,
+		protocols      = {.HTTP1},
+		tls            = true,
+		ws_session     = ws_session_slot_bytes({}) or_else 0,
+		connections    = 64,
+	}
+	run := new(Pool_Server)
+	defer free(run)
+	run.body = transmute([]u8)string("hello")
+	run.config = {
+		tls                   = Accept_TLS_Config {
+			certificates      = {credentials.store},
+			handshake_timeout = POOL_ATTACK_HOLD,
+		},
+		min_handshake_timeout = POOL_ATTACK_HOLD,
+		protocols             = {.HTTP1},
+		memory_limit          = server_memory_required(shape),
+		max_connections       = 64,
+		record_wait_timeout   = POOL_ATTACK_HOLD,
+		record_wait_shed      = 64,
+		http1                 = {head_timeout = POOL_ATTACK_HOLD, idle_timeout = POOL_ATTACK_HOLD},
+	}
+	if !pool_server_start(t, &r, run) {
+		return
+	}
+	defer pool_server_stop(t, &r, run)
+	units := server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].count / TLS_UNIT_RECORDS
+	testing.expectf(t, units < SILENT, "%d units for %d silent clients", units, SILENT)
+
+	connected, newcomer: Pool_Client
+	if !pool_client_open(t, &connected, run.port, &credentials.roots) {
+		return
+	}
+	defer pool_client_close(&connected)
+	testing.expect(t, pool_client_get(&connected, 1, len(run.body)), "served before")
+
+	hello := pool_client_hello(t, &credentials.roots)
+	defer delete(hello)
+	silent := make([dynamic]net.TCP_Socket)
+	defer {
+		for socket in silent do net.close(socket)
+		delete(silent)
+	}
+	for _ in 0 ..< SILENT {
+		socket, opened := pool_silent_handshake(t, run.port, hello[:])
+		append(&silent, socket)
+		if !opened do return
+	}
+	for socket, i in silent {
+		if !testing.expectf(t, pool_handshake_answered(socket, GUARD), "silent client %d of %d got no answer", i, SILENT) {
+			return
+		}
+	}
+
+	testing.expect(t, server_lockout_await(&run.s, SILENT, GUARD), "the silent handshakes stay open")
+	used := -1
+	for began := time.tick_now(); used != 0 && time.tick_since(began) < GUARD; {
+		time.sleep(time.Millisecond)
+		used = server_memory(&run.s).pools[SERVER_POOL_TLS_RECORD].used
+	}
+	testing.expectf(t, used == 0, "%d records held by clients that say nothing", used)
+	testing.expect(t, pool_client_get(&connected, 1, len(run.body)), "a connected client was served")
+	if pool_client_open(t, &newcomer, run.port, &credentials.roots) {
+		testing.expect(t, pool_client_get(&newcomer, 1, len(run.body)), "a new client was served")
+	}
+	pool_client_close(&newcomer)
+	testing.expect_value(t, server_memory(&run.s).record_evictions, 0)
+}
+
 @(test)
 pool_tls_record_wait_is_cut_at_record_wait_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

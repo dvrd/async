@@ -1660,6 +1660,10 @@ server_async_receive_record :: proc(
 		}
 	}
 
+	if s._phase == .Handshaking {
+		server_async_handshake_buffers_give(s)
+	}
+
 	s._rx_into_header = s._rx_header_used < 5
 	dst := s._rx_header[s._rx_header_used:]
 

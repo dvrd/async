@@ -283,6 +283,14 @@ Measured on that server with attackers that come back as soon as they are cut, w
 - Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one` and `waits`. `server_connection_moved` is `stream_moved`.
 - `Server_Async_Stats.moved_bytes` and `server_async_moved` in `shared:async/tls` are gone.
 
+### A TLS handshake that waits for its client holds no record
+
+A TLS connection took a unit of six records, 100 KB, with the first octets of its client, and kept it until the handshake was over, so also while it waited for the client to answer. A 256 MiB server for 4,000 connections has 103 units and lets 128 handshakes run at once. 200 clients that sent their first message and nothing more held all units, and clients that were already connected got 9 answers in eight seconds instead of 600. v0.16.2 has this too.
+
+A handshake now gives its records back whenever it waits for its client, and takes a unit again when the next message has begun. The same 200 clients, or 1,000, change nothing for connected clients. A crowd gains as well: of 500 clients that connect at the same moment and fetch 200 KB five times over HTTP/2, all get all answers. Before, 6 to 40% of the answers were lost with connections that the server closed because too many waited for records.
+
+- **Hosts check:** nothing in code. A handshake waits in line for records once for each message of its client, not only for the first.
+
 ### An unread answer leaves 22 KB in the kernel, not 417 (Linux)
 
 The system keeps what a server wrote until the client takes it. An accepted socket asked for a buffer of 512 KB, and every client that stopped reading made Linux keep 417 KB with the usual settings. No limit of the server counts that memory. Linux gives all TCP connections together about 9% of the memory of the machine and slows them all down from two thirds of that on. 3,000 clients that read nothing took 1.2 GB of a machine with 16 GB, and an upload of 1 MiB by somebody else took 9.9 s instead of 0.6.

@@ -481,6 +481,7 @@ tcp_test_establish :: proc(
 	if result.calls != 0 {
 		return
 	}
+	testing.expect_value(t, len(s._rx_wire) + len(s._rx_plain) + len(s._tx_wire), 0)
 	assert(len(stream.output) > 5)
 	size := 5 + (int(stream.output[3]) << 8 | int(stream.output[4]))
 	sh := stream.output[5:size]
@@ -1359,7 +1360,7 @@ server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 
 @(test)
 server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
-	PEAK :: 166_410 + size_of(Server_Handshake)
+	PEAK :: 149_765 + size_of(Server_Handshake)
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
 	first, second: [65536]u8
@@ -2232,6 +2233,30 @@ records_test_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	r.given += 1
 }
 
+Records_Line_Test :: struct {
+	using records: Records_Test,
+	s:             ^Server_Async_Conn,
+	stream:        ^TCP_Test_Stream,
+	waits:         int,
+}
+
+records_line_test_take :: proc(user: rawptr, size: int) -> [^]u8 {
+	line := cast(^Records_Line_Test)user
+	buffer := records_test_take(&line.records, size)
+	line.refuse = buffer != nil
+	return buffer
+}
+
+records_line_test_wait :: proc(user: rawptr, size, count: int) -> Server_Async_Record_Wait {
+	line := cast(^Records_Line_Test)user
+	line.waits += 1
+	line.refuse = false
+	tcp_test_schedule(line.stream, proc(data: rawptr) {
+		server_async_records_ready(cast(^Server_Async_Conn)data)
+	}, line.s)
+	return .Waiting
+}
+
 @(test)
 server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
 	records := new(Records_Test)
@@ -2291,6 +2316,89 @@ server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.detail, Error(.Limit_Exceeded))
 	testing.expect_value(t, records.taken, records.given)
 	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+@(test)
+server_async_handshake_waits_for_its_client_without_a_record_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := new(Records_Test)
+	defer free(records)
+	config: Server_Async_Config
+	config.records = { take = records_test_take, give = records_test_give, user = records }
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store, config)
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, records.taken, 0)
+
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	half := len(hello) / 2
+	header := record_header_encode({
+		content_type   = .Handshake,
+		legacy_version = LEGACY_TLS_1_2,
+		length         = u16(len(hello)),
+	})
+	append(&stream.input, ..header[:])
+	append(&stream.input, ..hello[:half])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, records.taken - records.given == 1, "a message that has begun has its buffer")
+	testing.expect_value(t, len(stream.output), 0)
+
+	append(&stream.input, ..hello[half:])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, len(stream.output) > 0 && s._rx.pending, "the server answered and waits")
+	testing.expect(t, records.taken > 1, "the answer went through a buffer")
+	testing.expect_value(t, records.given, records.taken)
+
+	append(&stream.input, u8(TLS_Content_Type.Application_Data), 3, 3, 0, 53)
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, records.taken - records.given == 1, "the client's answer has begun")
+	testing.expect_value(t, r.calls, 0)
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, records.given, records.taken)
+}
+
+@(test)
+server_async_handshake_waits_in_line_for_each_record_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	line := new(Records_Line_Test)
+	defer free(line)
+	line.s, line.stream, line.refuse = &s, &stream, true
+	config: Server_Async_Config
+	config.records = {
+		take = records_line_test_take,
+		give = records_test_give,
+		wait = records_line_test_wait,
+		user = line,
+	}
+	tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	testing.expect(t, line.taken > 2, "a buffer for the hello, the answer and the client's end")
+	testing.expect_value(t, line.waits, line.taken)
+	testing.expect_value(t, line.given, line.taken)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
