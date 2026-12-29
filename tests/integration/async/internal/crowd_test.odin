@@ -36,7 +36,7 @@ crowd_begin :: proc(t: ^testing.T, c: ^Crowd, clients, streams: int) -> bool {
 	c.run.config = {
 		tls       = Accept_TLS_Config{certificates = c.stores[:]},
 		protocols = {.HTTP1, .HTTP2},
-		http2     = {limits = limits},
+		http2     = {limits = limits, idle_timeout = time.Hour},
 	}
 	if !pool_server_start(t, &c.r, c.run) {
 		return false
