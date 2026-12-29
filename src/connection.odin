@@ -47,6 +47,7 @@ Connection_Transport :: struct {
 	_lingering, _aborted:  bool,
 	linger_ended:          Linger_End,
 	_read_parked:          bool,
+	_wants_room:           bool,
 	_readable:             Connection_Readable_Wait,
 	received, sent:        int,
 }
@@ -867,7 +868,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 		deadline = s._write.deadline
 	}
 
-	error := rt.wait_stream(s._socket, read, write)
+	error := rt.wait_stream(s._socket, read, write || s._wants_room)
 
 	if error == nil {
 		s._read_parked = false

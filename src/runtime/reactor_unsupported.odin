@@ -85,6 +85,10 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 	return total, {}
 }
 
+socket_has_room :: proc(_: net.TCP_Socket) -> bool {
+	return true
+}
+
 socket_probe_once :: proc(_: net.TCP_Socket) -> (Stream_Probe, Error) {
 	return .Invalid, .Unsupported_Operation
 }

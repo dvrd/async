@@ -2236,13 +2236,17 @@ server_async_record_kind :: proc(
 	return true
 }
 
-server_async_direct_ready :: proc(s: ^Server_Async_Conn, write: bool) -> bool {
+server_async_direct_ready :: proc(
+	s: ^Server_Async_Conn,
+	write: bool,
+	withdrawn := false,
+) -> bool {
 	return(
 		server_async_valid(s) &&
 		!s._abandoned &&
 		!s._direct &&
 		s._phase == .Established &&
-		s._read_op == nil &&
+		(withdrawn || s._read_op == nil && !s._rx_waiting) &&
 		s._write_op == nil &&
 		s._handshake_op == nil &&
 		s._close_op == nil &&
@@ -2255,9 +2259,20 @@ server_async_direct_ready :: proc(s: ^Server_Async_Conn, write: bool) -> bool {
 		!s._queued &&
 		!s._key_update_pending &&
 		!s._rx.pending &&
-		!s._rx_waiting &&
 		s._config.try_read.read != nil
 	)
+}
+
+server_async_read_withdraw :: proc(s: ^Server_Async_Conn) -> bool {
+	if !server_async_valid(s) || s._read_op == nil || !server_async_cancel_wait(s) {
+		return false
+	}
+
+	op := s._read_op
+	s._read_op, s._read_buffer = nil, nil
+	op.pending, op._owner = false, nil
+
+	return true
 }
 
 server_async_direct_pending :: proc(s: ^Server_Async_Conn) -> bool {

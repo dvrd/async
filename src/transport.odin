@@ -18,6 +18,8 @@ STREAM_DEFAULT_STAGING :: 16 * mem.Kilobyte
 
 STREAM_TLS_WRITE_BYTES :: TLS_BATCH_RECORDS * TLS_MAX_PLAINTEXT
 
+STREAM_TLS_ROOM_BYTES :: 2 * TLS_MAX_PLAINTEXT
+
 Stream_Kind :: enum {
 	TCP,
 	TLS_Client,
@@ -102,6 +104,9 @@ Stream_TLS :: struct {
 	staging_lazy:     bool,
 	staging_standing: bool,
 	direct_dry:       bool,
+	room_waits:       bool,
+	room_used:        int,
+	room_heard:       int,
 	outgoing:         []u8,
 	outgoing_class:   int,
 	outgoing_waits:   bool,
@@ -180,7 +185,7 @@ stream_sending :: proc(s: ^Stream) -> bool {
 }
 
 stream_blocked :: proc(s: ^Stream) -> bool {
-	return s._refused if s.kind == .TCP else stream_sending(s)
+	return s._refused || s.kind != .TCP && stream_sending(s)
 }
 
 stream_sent :: proc(s: ^Stream) -> int {
@@ -241,7 +246,7 @@ stream_tls_try_write :: proc(
 	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, true)
 }
 
-stream_tls_direct_idle :: proc(s: ^Stream) -> bool {
+stream_tls_direct_idle :: proc(s: ^Stream, withdrawn := false) -> bool {
 	t, b := s._tls, s._bridge
 
 	if t == nil || t.server == nil || s._handed || s._phase != .Open || b == nil {
@@ -265,7 +270,7 @@ stream_tls_direct_idle :: proc(s: ^Stream) -> bool {
 		tr._read.op == nil &&
 		tr._write.op == nil &&
 		tr._close.op == nil &&
-		!tr._readable.active &&
+		(withdrawn || !tr._readable.active) &&
 		!tr._closing &&
 		!tr._closed
 	)
@@ -304,6 +309,8 @@ stream_tls_write_direct :: proc(
 
 	#partial switch outcome {
 	case .Done:
+		t.room_used += written
+
 		if !tls_api.server_async_direct_ready(t.server, true) {
 			stream_tls_flush(s)
 		}
@@ -318,7 +325,7 @@ stream_tls_write_direct :: proc(
 	return 0, {}, false
 }
 
-stream_tls_direct_wait :: proc(s: ^Stream, deadline: Deadline) -> (Error, bool) {
+stream_tls_direct_wait :: proc(s: ^Stream, room: bool, deadline: Deadline) -> (Error, bool) {
 	t, b := s._tls, s._bridge
 	assert(t.direct_dry)
 
@@ -326,7 +333,7 @@ stream_tls_direct_wait :: proc(s: ^Stream, deadline: Deadline) -> (Error, bool) 
 		return {}, true
 	}
 
-	t.direct_dry = false
+	t.direct_dry, t.room_waits = false, false
 
 	wake := deadline
 
@@ -336,7 +343,7 @@ stream_tls_direct_wait :: proc(s: ^Stream, deadline: Deadline) -> (Error, bool) 
 	}
 
 	b.transport._read_parked = false
-	error := wait_stream(s._socket, true, false, wake)
+	error := wait_stream(s._socket, true, room, wake)
 
 	switch error {
 	case nil:
@@ -560,7 +567,7 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 		return {}
 	}
 
-	if t.write_started || stream_tls_sending(s) {
+	if t.write_started || stream_tls_sending(s) || !stream_tls_has_room(s) {
 		if deadline_expired(s._runtime, deadline) {
 			return .Deadline_Exceeded
 		}
@@ -569,6 +576,35 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 	}
 
 	return {}
+}
+
+stream_tls_has_room :: proc(s: ^Stream) -> bool {
+	t := s._tls
+	heard := s._bridge.transport.received
+	t.room_waits = false
+
+	if t.server == nil {
+		return true
+	}
+
+	if !s._refused && t.room_heard != heard {
+		t.room_used = 0
+	}
+
+	t.room_heard = heard
+
+	if t.room_used < STREAM_TLS_ROOM_BYTES {
+		return true
+	}
+
+	s._refused = rt.is_error(rt.write_room(s._socket), .Pending)
+	t.room_waits = s._refused
+
+	if !s._refused {
+		t.room_used = 0
+	}
+
+	return !s._refused
 }
 
 stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
@@ -709,6 +745,7 @@ stream_tls_submit_write :: proc(s: ^Stream, n: int) -> (int, Error) {
 	}
 
 	t.write_started = true
+	t.room_used += n
 	stream_tls_flush(s)
 
 	return n, {}
@@ -785,8 +822,11 @@ stream_wait_progress :: proc(
 	}
 
 	t := s._tls
+	room := write && t != nil && t.room_waits
 
 	if open && t != nil {
+		stream_tls_withdraw_read(s, read)
+
 		if read {
 			if t.staged_at < t.staged_end || t.read_done || t.read_error != nil {
 				t.partial_limit = {}
@@ -805,11 +845,11 @@ stream_wait_progress :: proc(
 			   t.direct_dry &&
 			   stream_tls_direct_idle(s) &&
 			   tls_api.server_async_direct_ready(t.server, false) {
-				if write && (!t.write_started || t.write_done) {
+				if write && !room && (!t.write_started || t.write_done) {
 					return {}, true
 				}
 
-				return stream_tls_direct_wait(s, h2_earlier(deadline, record))
+				return stream_tls_direct_wait(s, room, h2_earlier(deadline, record))
 			}
 
 			if error := stream_tls_submit_read(s); error != nil {
@@ -817,17 +857,21 @@ stream_wait_progress :: proc(
 			}
 		}
 
-		if write && !stream_sending(s) && !t.outgoing_waits {
+		if write && !room && !stream_sending(s) && !t.outgoing_waits {
 			return {}, true
 		}
 
 		if !read {
 			t.partial_limit = {}
 		}
+
+		t.room_waits = false
 	}
 
 	before := stream_progress(s)
+	s._bridge.transport._wants_room = room
 	result, error := stream_pump(s)
+	s._bridge.transport._wants_room = false
 
 	if error != nil {
 		return error, false
@@ -1813,6 +1857,27 @@ stream_sleep :: proc(s: ^Stream, wake: Deadline) -> Error {
 	}
 
 	return error_from_runtime(error)
+}
+
+stream_tls_withdraw_read :: proc(s: ^Stream, wanted: bool) {
+	t := s._tls
+
+	if t.server == nil || !t.read_started || t.read_done {
+		return
+	}
+
+	ready := s._bridge.transport._readable.taken
+	direct :=
+		stream_tls_direct_idle(s, withdrawn = true) &&
+		tls_api.server_async_direct_ready(t.server, false, withdrawn = true)
+
+	if wanted && !direct {
+		return
+	}
+
+	if tls_api.server_async_read_withdraw(t.server) {
+		t.read_started, t.direct_dry = false, !ready
+	}
 }
 
 stream_tls_submit_read :: proc(s: ^Stream) -> Error {

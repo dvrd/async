@@ -32,6 +32,31 @@ test_pipe :: proc() -> [2]posix.FD {
 }
 
 @(test)
+socket_has_room_until_its_buffer_is_full :: proc(t: ^testing.T) {
+	fds := test_pipe()
+	defer posix.close(fds[0])
+	defer posix.close(fds[1])
+	assert(posix.fcntl(fds[1], .SETFL, posix.O_Flags{.NONBLOCK}) != -1)
+	testing.expect(t, socket_has_room(net.TCP_Socket(fds[1])), "an empty buffer has room")
+
+	chunk: [4096]u8
+	held := 0
+	for {
+		count := posix.write(fds[1], raw_data(chunk[:]), len(chunk))
+		if count <= 0 do break
+		held += int(count)
+	}
+	testing.expectf(t, held > 0 && !socket_has_room(net.TCP_Socket(fds[1])), "a buffer with %d octets has room", held)
+
+	for held > 0 {
+		count := posix.read(fds[0], raw_data(chunk[:]), uint(min(held, len(chunk))))
+		if !testing.expect(t, count > 0) do return
+		held -= int(count)
+	}
+	testing.expect(t, socket_has_room(net.TCP_Socket(fds[1])), "a buffer that was read has room again")
+}
+
+@(test)
 set_close_on_exec_marks_any_descriptor_and_keeps_a_set_flag :: proc(t: ^testing.T) {
 	fds := test_pipe()
 	defer posix.close(fds[0])

@@ -89,6 +89,7 @@ handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	parts := [1][]u8{buffer[:]}
 	n, error = write_parts(zero, parts[:])
 	testing.expect(t, n == 0 && error == .Handle_Closed)
+	testing.expect_value(t, write_room(zero), .Handle_Closed)
 	_, error = accept(zero)
 	testing.expect_value(t, error, .Handle_Closed)
 	_, error = bound_endpoint(zero)

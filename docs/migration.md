@@ -291,6 +291,25 @@ A handshake now gives its records back whenever it waits for its client, and tak
 
 - **Hosts check:** nothing in code. A handshake waits in line for records once for each message of its client, not only for the first.
 
+### A TLS connection holds a record only while it works
+
+A connection encrypted the next part of an answer before it knew whether the system would take it, and held that part, one record of 17 KB, while its client was slow. The system now keeps little of an unread answer (see the next section), so nearly every client on a slow line would hold one, and a small server has fewer records than such clients.
+
+- A connection asks the system for room after every 32 KB, and encrypts only when there is some. A client that has sent something since the last question is not asked about, so small answers cost nothing.
+- A connection reads what its client sends only when it wants it. An HTTP/1.1 connection that was sending an answer took in the next request as soon as it came. When there was no memory for that request, it waited with six records.
+- A handshake does all it can in one turn, and a connection that lets others go first keeps only the record it is sending.
+
+A server with a `memory_limit` of 256 MB, room for 4,000 connections and four workers. 3,000 clients, each with a line of 1 Mbit/s and 50 ms away, download 200 KB twice:
+
+| Protocol | Records at most in use | Downloads that arrive |
+| --- | --- | --- |
+| HTTP/1.1 | 65 of 930 | all 6,000 |
+| HTTP/2 | 578 of 618 | 5,977 of 6,000 |
+
+Each figure is the worst of two runs.
+
+- **Hosts check:** nothing in code. `stream_write` over TLS can return `.Pending` for want of room before it encrypted anything. `stream_blocked` is true then, as it is over plain TCP, and `stream_sending` is false.
+
 ### An unread answer leaves 22 KB in the kernel, not 417 (Linux)
 
 The system keeps what a server wrote until the client takes it. An accepted socket asked for a buffer of 512 KB, and every client that stopped reading made Linux keep 417 KB with the usual settings. No limit of the server counts that memory. Linux gives all TCP connections together about 9% of the memory of the machine and slows them all down from two thirds of that on. 3,000 clients that read nothing took 1.2 GB of a machine with 16 GB, and an upload of 1 MiB by somebody else took 9.9 s instead of 0.6.

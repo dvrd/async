@@ -946,6 +946,82 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.sent, total)
 }
 
+Room_Node :: struct {
+	task:      Task,
+	socket:    Socket,
+	piece:     [16 << 10]u8,
+	calls:     int,
+	sent:      int,
+	refused:   int,
+	ending:    bool,
+	last:      Error,
+	completed: sync.Sema,
+}
+
+room_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Room_Node)data
+	intrinsics.atomic_add(&n.calls, 1)
+
+	for {
+		n.last = write_room(n.socket)
+		if n.last == .Pending do return .Waiting
+		if n.last != nil || intrinsics.atomic_load(&n.ending) do return .Done
+
+		count, error := write(n.socket, n.piece[:])
+		if error != nil do n.refused += 1
+		intrinsics.atomic_add(&n.sent, count)
+	}
+}
+
+@(test)
+write_room_is_pending_on_a_full_socket_and_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := new(Room_Node)
+	defer free(n)
+	n.task = {
+		data = n,
+		resume = room_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Room_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_ = net.set_option(peer, .Send_Buffer_Size, 16 << 10)
+	assert(register(&r, &n.task) == nil)
+	error: Error
+	n.socket, error = adopt(&r, &n.task, peer)
+	assert(error == nil)
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	sent := 0
+	for same := 0; same < 10; {
+		time.sleep(10 * time.Millisecond)
+		now := intrinsics.atomic_load(&n.sent)
+		same = same + 1 if now == sent && now > 0 else 0
+		sent = now
+	}
+	calls := intrinsics.atomic_load(&n.calls)
+	time.sleep(100 * time.Millisecond)
+	again := intrinsics.atomic_load(&n.calls) - calls
+	testing.expectf(t, again < 20, "a full socket woke its task %d times", again)
+
+	intrinsics.atomic_store(&n.ending, true)
+	sent = intrinsics.atomic_load(&n.sent)
+	buffer: [16 << 10]u8
+	for got := 0; got < sent; {
+		count, cause := net.recv_tcp(client, buffer[:])
+		if !testing.expectf(t, cause == nil && count > 0, "the peer read %d octets: %v", count, cause) do break
+		got += count
+	}
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 30 * time.Second), "the peer read and nobody woke the task")
+	testing.expect_value(t, n.last, nil)
+	testing.expect_value(t, n.refused, 0)
+}
+
 Write_Arm_Node :: struct {
 	task:      Task,
 	socket:    Socket,

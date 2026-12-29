@@ -20,7 +20,13 @@ Unread_Server :: struct {
 	out:         int,
 }
 
-unread_server_start :: proc(t: ^testing.T, u: ^Unread_Server, units: int, wait: time.Duration) -> bool {
+unread_server_start :: proc(
+	t: ^testing.T,
+	u: ^Unread_Server,
+	units: int,
+	wait: time.Duration,
+	protocol := Protocol.HTTP1,
+) -> bool {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	if !pool_credentials_load(t, &u.credentials) {
 		return false
@@ -31,10 +37,11 @@ unread_server_start :: proc(t: ^testing.T, u: ^Unread_Server, units: int, wait: 
 	u.store = { u.credentials.store }
 	u.run.config = {
 		tls                 = Accept_TLS_Config{certificates = u.store[:]},
-		protocols           = {.HTTP1},
+		protocols           = {protocol},
 		max_connections     = 32,
 		record_wait_timeout = wait,
 		http1               = {idle_timeout = time.Hour, write_timeout = time.Hour},
+		http2               = {idle_timeout = time.Hour, response_timeout = time.Hour},
 	}
 	if !pool_server_start(t, &u.r, &u.run) {
 		return false
@@ -100,9 +107,23 @@ unread_client_open :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, re
 	for _ in 0 ..< 1000 {
 		blocked = unread_answers_blocked(u) == records && unread_records(u) == records
 		if blocked do break
+		unread_write_without_asking(&u.r, &u.run.s)
 		time.sleep(5 * time.Millisecond)
 	}
 	testing.expectf(t, blocked, "%d answers wait for their client and hold %d records", unread_answers_blocked(u), unread_records(u))
+}
+
+unread_write_without_asking :: proc(r: ^Runtime, s: ^Server) {
+	_ = unread_visit(r, s, proc(s: ^Server, _: ^Server_Connection) -> int {
+		for conn in s._connections {
+			serves := conn.phase == .Serve_H1 || conn.phase == .Serve_H2
+			if !serves || !stream_blocked(&conn.stream) || stream_sending(&conn.stream) do continue
+			conn.stream._tls.room_used = min(int) / 2
+			_ = wake(s._runtime, &conn.task)
+		}
+
+		return 0
+	})
 }
 
 unread_expect_little_in_the_kernel :: proc(t: ^testing.T, u: ^Unread_Server) {
@@ -232,6 +253,208 @@ a_client_that_pauses_after_progress_gets_its_whole_answer :: proc(t: ^testing.T)
 	testing.expectf(t, h.error == nil, "handshake: %v", h.error)
 	pool_client_close(&h.client)
 	testing.expect_value(t, server_memory(&u.run.s).record_evictions, 0)
+}
+
+Unread_Look :: proc(s: ^Server, conn: ^Server_Connection) -> int
+
+Unread_Visit :: struct {
+	task:  Task,
+	s:     ^Server,
+	visit: Unread_Look,
+	seen:  int,
+	done:  sync.Sema,
+}
+
+unread_visit :: proc(r: ^Runtime, s: ^Server, visit: Unread_Look) -> int {
+	v := new(Unread_Visit)
+	defer free(v)
+	v.s, v.visit = s, visit
+	v.task = {
+		data    = v,
+		resume  = proc(data: rawptr) -> Resume_Result {
+			v := cast(^Unread_Visit)data
+			conn := v.s._connections[0] if len(v.s._connections) > 0 else nil
+			v.seen = v.visit(v.s, conn)
+			return .Done
+		},
+		on_done = proc(data: rawptr) { sync.post(&(cast(^Unread_Visit)data).done) },
+	}
+	assert(spawn(r, &v.task) == nil)
+	sync.wait(&v.done)
+	return v.seen
+}
+
+unread_parked_holds :: proc(conn: ^Server_Connection, result: Resume_Result) -> int {
+	records := &conn._records
+	extra := tls_record_take(records, TLS_RECORD_BYTES)
+	assert(extra != nil)
+	uses_two := records.unit_home < TLS_UNIT_RECORDS - 1
+	if uses_two do tls_record_give(records, extra, TLS_RECORD_BYTES)
+	defer if !uses_two do tls_record_give(records, extra, TLS_RECORD_BYTES)
+	assert(records.unit_size == TLS_UNIT_RECORDS && records.unit_home == TLS_UNIT_RECORDS - 1)
+	server_connection_parked(conn, result)
+	return records.unit_size
+}
+
+@(test)
+a_connection_that_yields_keeps_the_record_it_sends :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 2, time.Minute) do return
+	defer unread_server_stop(t, u)
+	unread: Pool_Client
+	defer pool_client_close(&unread)
+	unread_client_open(t, u, &unread, 1)
+	kept := unread_visit(&u.r, &u.run.s, proc(_: ^Server, conn: ^Server_Connection) -> int {
+		assert(tls_api.server_async_sends_record(conn.stream._tls.server))
+		return unread_parked_holds(conn, .Yield)
+	})
+	testing.expect_value(t, kept, 1)
+}
+
+@(test)
+a_connection_whose_request_waits_for_memory_keeps_no_spare_record :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 2, time.Minute) do return
+	defer unread_server_stop(t, u)
+	client: Pool_Client
+	defer pool_client_close(&client)
+	assert(pool_client_open(t, &client, u.run.port, &u.credentials.roots))
+	testing.expect(t, pool_client_get(&client, 1, len(u.run.body)), "served before")
+
+	kept := unread_visit(&u.r, &u.run.s, proc(_: ^Server, conn: ^Server_Connection) -> int {
+		return unread_parked_holds(conn, .Waiting)
+	})
+	testing.expect_value(t, kept, TLS_UNIT_RECORDS)
+	kept = unread_visit(&u.r, &u.run.s, proc(_: ^Server, conn: ^Server_Connection) -> int {
+		conn.h1._starving = true
+		defer conn.h1._starving = false
+		return unread_parked_holds(conn, .Waiting)
+	})
+	testing.expect_value(t, kept, 1)
+}
+
+@(test)
+clients_that_arrive_together_share_the_records_of_two :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 2, time.Minute) do return
+	defer unread_server_stop(t, u)
+	hello := pool_client_hello(t, &u.credentials.roots)
+	defer delete(hello)
+	sockets: [16]net.TCP_Socket
+	gate: Crowd_Gate
+	crowd_gate_close(&u.r, &gate)
+	for &socket in sockets {
+		opened: bool
+		socket, opened = pool_silent_handshake(t, u.run.port, hello[:])
+		assert(opened)
+	}
+	crowd_gate_open(&gate)
+
+	for socket, i in sockets {
+		testing.expectf(t, pool_handshake_answered(socket, time.Minute), "client %d got no answer", i)
+		net.close(socket)
+	}
+	testing.expect_value(t, server_memory(&u.run.s).record_waits, 0)
+}
+
+@(test)
+a_request_that_waits_for_memory_leaves_its_octets_with_the_system :: proc(t: ^testing.T) {
+	u := new(Unread_Server)
+	defer free(u)
+	if !unread_server_start(t, u, 2, time.Minute) do return
+	defer unread_server_stop(t, u)
+	client: Pool_Client
+	defer pool_client_close(&client)
+	assert(pool_client_open(t, &client, u.run.port, &u.credentials.roots))
+	ask := fmt.tprintf("GET /stream/%d HTTP/1.1\r\nHost: a\r\n\r\n", UNREAD_ANSWER_BYTES)
+	_, asked := tls_api.write(&client.conn, transmute([]u8)ask)
+	assert(asked == nil)
+	bodies: [dynamic]u8
+	defer delete(bodies)
+	testing.expect(t, td_read_responses(t, &client.conn, 1, &bodies), "the first answer")
+
+	blocks: Pool_Drain
+	defer pool_drain_destroy(&blocks)
+	pools := [1]^budget.Sharded_Pool{ &u.run.s._blocks.blocks }
+	blocks.pools = pools[:]
+	assert(pool_drain_run(t, &u.r, &blocks, false))
+	_, asked = tls_api.write(&client.conn, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+	assert(asked == nil)
+	waits := false
+	for _ in 0 ..< 2000 {
+		waits = unread_visit(&u.r, &u.run.s, proc(_: ^Server, conn: ^Server_Connection) -> int {
+			return int(conn.h1._starving)
+		}) == 1
+		if waits do break
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, waits, "the request does not wait for memory")
+	time.sleep(50 * time.Millisecond)
+	testing.expect_value(t, unread_records(u), 0)
+
+	assert(pool_drain_run(t, &u.r, &blocks, true))
+	clear(&bodies)
+	testing.expect(t, td_read_responses(t, &client.conn, 1, &bodies), "the second answer")
+	testing.expect_value(t, len(bodies), len(u.run.body))
+}
+
+unread_client_ask :: proc(t: ^testing.T, u: ^Unread_Server, c: ^Pool_Client, protocol: Protocol) {
+	path := fmt.tprintf("/stream/%d", UNREAD_ANSWER_BYTES)
+	head, wire: [dynamic]u8
+	defer delete(head)
+	defer delete(wire)
+
+	if protocol == .HTTP1 {
+		assert(pool_client_open(t, c, u.run.port, &u.credentials.roots))
+		append(&wire, ..transmute([]u8)fmt.tprintf("GET %s HTTP/1.1\r\nHost: a\r\n\r\n", path))
+	} else {
+		assert(pool_h2_open(t, c, &u.run, &u.credentials.roots))
+		pool_h2_frame(&wire, 4, 0, 0, {0, 4, 0x40, 0, 0, 0})
+		pool_h2_frame(&wire, 8, 0, 0, {0x40, 0, 0, 0})
+		append(&head, 0x82, 0x87, 0x41, 1, 'a', 0x04, u8(len(path)))
+		append(&head, ..transmute([]u8)path)
+		pool_h2_frame(&wire, 1, 5, 1, head[:])
+	}
+
+	_, error := tls_api.write(&c.conn, wire[:])
+	assert(error == nil)
+}
+
+@(test)
+clients_that_read_no_answer_leave_the_records_to_others :: proc(t: ^testing.T) {
+	for protocol in ([]Protocol{ .HTTP1, .HTTP2 }) {
+		u := new(Unread_Server)
+		defer free(u)
+		if !unread_server_start(t, u, 2, time.Minute, protocol) do return
+		defer unread_server_stop(t, u)
+		unread: [4]Pool_Client
+		defer for &c in unread do pool_client_close(&c)
+		for &c in unread do unread_client_ask(t, u, &c, protocol)
+
+		moved, same := 0, 0
+		for _ in 0 ..< 4000 {
+			now := unread_moved(u)
+			same = same + 1 if now == moved && now > len(unread) * UNREAD_BEGUN_BYTES else 0
+			moved = now
+			if same == 40 do break
+			time.sleep(5 * time.Millisecond)
+		}
+		testing.expectf(t, same == 40, "%v: the answers never came to rest: %d octets", protocol, moved)
+		held := unread_records(u)
+		testing.expectf(t, held == 0 || ODIN_OS != .Linux, "%v: they hold %d records", protocol, held)
+		testing.expect_value(t, server_memory(&u.run.s).record_waits, 0)
+	}
+	free_all(context.temp_allocator)
+}
+
+unread_moved :: proc(u: ^Unread_Server) -> (moved: int) {
+	sync.lock(&u.run.s._mutex)
+	defer sync.unlock(&u.run.s._mutex)
+	for conn in u.run.s._connections do moved += stream_sent(&conn.stream)
+	return
 }
 
 Confirmed_Pair :: struct {
@@ -516,6 +739,10 @@ unread_tail_look :: proc(u: ^Unread_Whole) -> (tail: Unread_Tail) {
 
 unread_tail_settled :: proc(t: ^testing.T, u: ^Unread_Whole, c: ^Pool_Client, size: int) -> (tail: Unread_Tail) {
 	unread_whole_open(t, u, c)
+	_ = unread_visit(&u.r, &u.run.s, proc(_: ^Server, conn: ^Server_Connection) -> int {
+		conn.stream._refused, conn.stream._tls.room_used = true, min(int) / 2
+		return 0
+	})
 	unread_whole_ask(u, c, 1, fmt.tprintf("/size/%d", size))
 	for same := 0; same < 20; {
 		time.sleep(5 * time.Millisecond)

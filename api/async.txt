@@ -3113,6 +3113,7 @@ internal	SERVER_H3_REQUEST_BLOCKS	const	untyped integer
 internal	SERVER_H3_REQUEST_SHARE_PERCENT	const	untyped integer
 internal	SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 internal	SERVER_HANDSHAKE_SCALE_FROM	const	untyped integer
+internal	SERVER_HANDSHAKE_STEPS	const	untyped integer
 internal	SERVER_HANDSHAKE_SWEEP	const	type_of(time.Millisecond)
 internal	SERVER_LARGE_SHARE_PERCENT	const	untyped integer
 internal	SERVER_LOAD_H3_RETRY	const	untyped integer
@@ -3174,6 +3175,7 @@ internal	STREAM_ABORT_FAREWELL	const	type_of(time.Second)
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
 internal	STREAM_TEARDOWN_TIMEOUT	alias	time.Second
+internal	STREAM_TLS_ROOM_BYTES	const	type_of(TLS_MAX_PLAINTEXT)
 internal	STREAM_TLS_WRITE_BYTES	const	type_of(TLS_BATCH_RECORDS)
 internal	Scope_Tree	alias	budget.Scope_Tree
 internal	Scope_Tree	target	struct
@@ -3385,6 +3387,9 @@ internal	Stream_TLS.staging_class	field	int
 internal	Stream_TLS.staging_lazy	field	bool
 internal	Stream_TLS.staging_standing	field	bool
 internal	Stream_TLS.direct_dry	field	bool
+internal	Stream_TLS.room_waits	field	bool
+internal	Stream_TLS.room_used	field	int
+internal	Stream_TLS.room_heard	field	int
 internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
 internal	Stream_TLS.outgoing_waits	field	bool
@@ -5010,12 +5015,13 @@ internal	stream_submit_close	proc	proc(s: ^Stream)
 internal	stream_tcp_wrote	proc	proc(s: ^Stream, n, wanted: int)
 internal	stream_teardown	proc	proc(s: ^Stream) -> Resume_Result
 internal	stream_tls_cancel_readable	proc	proc(user: rawptr)
-internal	stream_tls_direct_idle	proc	proc(s: ^Stream) -> bool
-internal	stream_tls_direct_wait	proc	proc(s: ^Stream, deadline: Deadline) -> (Error, bool)
+internal	stream_tls_direct_idle	proc	proc(s: ^Stream, withdrawn := false) -> bool
+internal	stream_tls_direct_wait	proc	proc(s: ^Stream, room: bool, deadline: Deadline) -> (Error, bool)
 internal	stream_tls_error	proc	proc(s: ^Stream, e: TLS_Error) -> Error
 internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
 internal	stream_tls_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
+internal	stream_tls_has_room	proc	proc(s: ^Stream) -> bool
 internal	stream_tls_new	proc	proc(s: ^Stream, lazy_staging := false) -> Error
 internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
@@ -5032,6 +5038,7 @@ internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
 internal	stream_tls_try_read	proc	proc(user: rawptr, dst: []u8) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error)
 internal	stream_tls_try_write	proc	proc(user: rawptr, src: []u8) -> (int, TLS_Try_Write_Result, net.Network_Error)
 internal	stream_tls_wait_readable	proc	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
+internal	stream_tls_withdraw_read	proc	proc(s: ^Stream, wanted: bool)
 internal	stream_tls_write_direct	proc	proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (n: int, error: Error, handled: bool)
 internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadline) -> Error
 internal	stream_unwind	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error

@@ -47,6 +47,8 @@ SERVER_ENCODERS_OFF :: -1
 
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
+SERVER_HANDSHAKE_STEPS :: 16
+
 SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT :: 2 * time.Second
 
 SERVER_HANDSHAKE_SCALE_FROM :: 50
@@ -2460,8 +2462,9 @@ server_connection_unparked :: proc(conn: ^Server_Connection) {
 }
 
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
-	on_peer := result == .Waiting && server_connection_on_peer(conn)
+	on_peer := server_connection_on_peer(conn)
 	sends_one := on_peer && tls_api.server_async_sends_record(conn.stream._tls.server)
+	on_peer &&= result == .Waiting
 	tls_record_source_settle(&conn._records, sends_one, server_connection_holds_request(conn))
 	conn._records.established = conn.exchanged || server_connection_in_exchange(conn)
 	sync.atomic_store(&conn.unit_records, conn._records.unit_size)
@@ -2476,7 +2479,14 @@ server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result
 }
 
 server_connection_holds_request :: proc(conn: ^Server_Connection) -> bool {
-	return conn.phase == .Serve_H2 && conn.h2 != nil && conn.h2._driver.request_waits
+	#partial switch conn.phase {
+	case .Serve_H1:
+		return conn.h1._starving
+	case .Serve_H2:
+		return conn.h2 != nil && conn.h2._driver.request_waits
+	}
+
+	return false
 }
 
 server_connection_progressed :: proc(
@@ -2565,6 +2575,7 @@ server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 
 server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 	s := conn.server
+	steps := 0
 
 	for {
 		switch conn.phase {
@@ -2651,6 +2662,11 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 
 			if error == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
+
+				if failed == nil && result == .Yield && steps < SERVER_HANDSHAKE_STEPS {
+					steps += 1
+					continue
+				}
 
 				if failed == nil {
 					on_client := server_handshake_awaits_client(conn, result)

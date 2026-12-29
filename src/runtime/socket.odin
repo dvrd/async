@@ -544,6 +544,16 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 	}
 }
 
+write_room :: proc(socket: Socket) -> Error {
+	fd := operation_socket(socket, {}, .Stream, .Write) or_return
+
+	for !socket_has_room(fd) {
+		operation_wait(socket, .Write, {}) or_return
+	}
+
+	return {}
+}
+
 close_stream :: proc(socket: Socket) -> Error {
 	return close_socket_kind(socket, .Stream, false)
 }

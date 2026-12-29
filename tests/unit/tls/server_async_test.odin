@@ -3212,6 +3212,57 @@ server_async_read_direct_falls_back :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_async_read_that_only_waits_is_withdrawn_without_a_callback :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect(t, !server_async_read_withdraw(&s), "there was no read")
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	testing.expect(t, !server_async_read_withdraw(&s), "the read had not looked at its stream")
+	testing.expect(t, !server_async_direct_ready(&s, false, withdrawn = true))
+
+	tcp_test_run(&stream)
+	assert(stream.waiting)
+	testing.expect(t, !server_async_direct_ready(&s, false), "a read is waiting")
+	testing.expect(t, server_async_direct_ready(&s, false, withdrawn = true))
+	testing.expect(t, server_async_read_withdraw(&s))
+	testing.expect(t, !op.pending && !stream.waiting && stream.wait_cancels == 1)
+	testing.expect(t, server_async_direct_ready(&s, false))
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 0)
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("direct"))
+	n, outcome, _ := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(buffer[:n]), "direct")
+
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	size, sealed := engine_record_seal(&peer, wire[:], .Application_Data, transmute([]u8)string("in parts"))
+	assert(sealed == nil)
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	append(&stream.input, ..wire[:8])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, !server_async_read_withdraw(&s), "the read has a part of a record")
+	append(&stream.input, ..wire[8:size])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "in parts")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+@(test)
 server_async_read_direct_claims_the_connection :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
