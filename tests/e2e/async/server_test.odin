@@ -248,7 +248,7 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 		},
 	}
 	assert(async.spawn(r, &app.task) == nil)
-	if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
+	if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, UC_GUARD), "the server began") {
 		return false
 	}
 
@@ -279,13 +279,13 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 			},
 		}
 		assert(async.spawn(r, &app.task) == nil)
-		if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
+		if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, UC_GUARD), "the server began") {
 			return false
 		}
 		if !async.is_network_error(app.begin_error) {
 			break
 		}
-		testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the failed server retired")
+		testing.expect(t, sync.sema_wait_with_timeout(&app.done, UC_GUARD), "the failed server retired")
 		app.begun, app.finished, app.begin_error = false, false, {}
 	}
 

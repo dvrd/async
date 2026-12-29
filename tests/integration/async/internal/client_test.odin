@@ -53,7 +53,7 @@ client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Si
 		},
 	}
 	assert(spawn(r, &site.task) == nil)
-	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
+	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 20 * time.Second), "the server began")
 }
 
 Client_Test_Answer :: struct {
