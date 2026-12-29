@@ -115,6 +115,7 @@ In_Stream :: struct {
 
 Request_List :: struct {
 	first, last: ^In_Stream,
+	count:       int,
 }
 
 Live_Config :: struct {
@@ -348,6 +349,7 @@ REQUEST_BLOCKS :: 12
 REQUEST_WAIT :: 2 * time.Second
 REQUEST_RETRY :: 100 * time.Millisecond
 REQUEST_RETRY_CROWD :: 1000
+REQUEST_FIT_PERIOD :: time.Second
 SECTION_ROOM :: 256
 RESPONSE_PIECE :: 1024
 RESPONSE_PIECE_HEADER :: 3
@@ -427,7 +429,12 @@ live_request_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 }
 
 live_request_fits :: proc(state: ^Live, blocks: int) -> bool {
-	pool := state.config.request_pool
+	pool, records := state.config.request_pool, state.config.record_pool
+
+	if records != nil &&
+	   !budget.block_tally_admits(state.requests.count, START_REQUEST_STREAMS, records) {
+		return false
+	}
 
 	if pool == nil {
 		return true
@@ -571,30 +578,74 @@ live_request_memory_give :: proc(state: ^Live, slot: ^In_Stream) {
 	slot.memory = {}
 }
 
-live_requests_fit :: proc(state: ^Live) -> bool {
+live_blocks_over :: proc(state: ^Live) -> bool {
 	if !budget.block_tally_above_kept(state.request_tally) {
+		return false
+	}
+
+	return budget.block_tally_excess(state.request_tally, live_request_pool(state)) != {}
+}
+
+live_records_over :: proc(state: ^Live) -> int {
+	records := state.config.record_pool
+
+	if records == nil {
+		return 0
+	}
+
+	return budget.block_excess(state.requests.count, START_REQUEST_STREAMS, records)
+}
+
+live_requests_over :: proc(state: ^Live, now: i64) -> bool {
+	if !live_blocks_over(state) && live_records_over(state) == 0 {
+		state.over_until = 0
+
+		return false
+	}
+
+	if state.over_until == 0 {
+		state.over_until = now + i64(REQUEST_FIT_PERIOD / time.Millisecond)
+	}
+
+	return now >= state.over_until
+}
+
+live_requests_fit :: proc(state: ^Live) -> bool {
+	if !live_requests_over(state, transport_now()) {
 		return true
 	}
 
-	pool := live_request_pool(state)
+	state.over_until = 0
+	records := live_records_over(state)
+	before: ^In_Stream
 
-	for slot := state.requests.last; slot != nil; slot = slot.prev {
-		if budget.block_tally_excess(state.request_tally, pool) == {} {
+	for slot := state.requests.last; slot != nil; slot = before {
+		before = slot.prev
+		blocks := live_blocks_over(state)
+
+		if !blocks && records == 0 {
 			break
 		}
 
-		if slot.released || slot.memory.pool == nil {
-			continue
-		}
-
 		handled := live_request_handled(slot)
-		code := Error_Code.H3_Request_Cancelled if handled else .H3_Request_Rejected
 
-		if !live_stream_error(state, slot, code, .Local if handled else .Rejected) {
-			return false
+		if !slot.released && (blocks || !handled) {
+			code := Error_Code.H3_Request_Cancelled if handled else .H3_Request_Rejected
+
+			if !live_stream_error(state, slot, code, .Local if handled else .Rejected) {
+				return false
+			}
+
+			live_slot_free(state, slot)
 		}
 
-		live_slot_free(state, slot)
+		if slot.released && records > 0 {
+			records -= 1
+
+			if !slot.cancel_pending {
+				live_slot_clear(state, slot)
+			}
+		}
 	}
 
 	return true
@@ -960,7 +1011,7 @@ Live :: struct {
 	held:                                                      ^Held_Memory,
 	open_requests, fresh_requests:                             int,
 	requests_seen:                                             u64,
-	wait_until, wait_next:                                     i64,
+	wait_until, wait_next, over_until:                         i64,
 	reason:                                                    string,
 	reason_buf:                                                [128]u8,
 	draining:                                                  bool,
@@ -2909,6 +2960,7 @@ live_slot_link :: proc(state: ^Live, slot: ^In_Stream) {
 	assert(before == nil || before.id < slot.id, "a request has one record")
 	after := before.next if before != nil else list.first
 	slot.prev, slot.next = before, after
+	list.count += 1
 
 	if before != nil {
 		before.next = slot
@@ -2929,6 +2981,8 @@ live_slot_link :: proc(state: ^Live, slot: ^In_Stream) {
 
 live_slot_unlink :: proc(state: ^Live, slot: ^In_Stream) {
 	list := &state.requests
+	list.count -= 1
+	assert(list.count >= 0)
 
 	if slot.prev != nil {
 		slot.prev.next = slot.next

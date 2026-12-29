@@ -912,6 +912,58 @@ h3_a_client_is_allowed_more_streams_as_it_opens_them :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&blocks.pages), 0)
 }
 
+@(test)
+h3_a_client_that_holds_its_requests_leaves_records_for_the_next_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	LEFT :: 50
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	blocks := pool_test_blocks(256, 2)
+	defer pool_test_blocks_free(blocks)
+	server := new(Abuse_Server)
+	defer free(server)
+	port := pool_test_listen(t, server, store, blocks)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pools := new([2]Pool)
+	defer free(pools)
+	clients: [2]^Client
+
+	for &pool, i in pools {
+		clients[i] = abuse_connect(t, server, &pool, port, roots)
+		pool_test_handover(blocks)
+	}
+
+	defer for &pool in pools {
+		pool_close(&pool)
+	}
+
+	others: [dynamic][^]u8
+
+	for budget.block_pool_reach(&blocks.records) > LEFT {
+		record, failed := budget.block_take(&blocks.records)
+		assert(failed == nil)
+		append(&others, record)
+	}
+
+	opened := credit_test_open(server, clients[:], 1, 1 + LEFT + START_REQUEST_STREAMS)
+	testing.expect(t, opened > 1 + START_REQUEST_STREAMS)
+	held := 0
+
+	for c in server.listener.peers {
+		if p := live_of(c); p != nil && p.adopted {
+			held = max(held, p.requests.count)
+		}
+	}
+
+	testing.expect_value(t, held, START_REQUEST_STREAMS)
+	pool_test_ask(t, clients[1], 0, START_REQUEST_STREAMS)
+	answers := pool_test_answers_wait(server, clients[1], 0, START_REQUEST_STREAMS)
+	testing.expect_value(t, answers, Pool_Test_Answers{ answered = START_REQUEST_STREAMS })
+	pool_test_refill(&blocks.records, &others)
+}
+
 CLOSING_TEST_ACK_DELAY :: 16_383 * 1000
 CLOSING_TEST_CONTROL :: 2
 

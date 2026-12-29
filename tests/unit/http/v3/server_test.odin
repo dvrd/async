@@ -2272,9 +2272,185 @@ h3_memory_a_handler_keeps_counts_until_it_goes_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget.block_pool_out(&pool.pool), 0)
 }
 
+record_test_hold :: proc(others: ^[dynamic][^]u8, records: ^Record_Test_Pool, left: int) {
+	for budget.block_pool_reach(&records.pool) > 0 && budget.block_tally_left(&records.pool) > left {
+		record, failed := budget.block_take(&records.pool)
+		assert(failed == nil)
+		append(others, record)
+	}
+}
+
+record_test_release :: proc(others: ^[dynamic][^]u8, records: ^Record_Test_Pool) {
+	for record in others {
+		budget.block_give(&records.pool, record)
+	}
+
+	delete(others^)
+	others^ = nil
+}
+
+@(test)
+h3_past_its_first_requests_a_connection_takes_no_more_than_half_of_the_records_left :: proc(t: ^testing.T) {
+	records := record_test_pool(96)
+	defer record_test_pool_destroy(&records)
+	peers: [7]^Live
+	most := START_REQUEST_STREAMS
+
+	for want, i in ([len(peers)]int{ 30, 20, 13, most, most, most, 6 }) {
+		peers[i] = live_alone()
+		peers[i].config.record_pool = &records.pool
+
+		for peers[i].requests.count < 200 {
+			if live_request_open(peers[i], u64(4 * peers[i].requests.count), 1) == nil {
+				break
+			}
+		}
+
+		testing.expect_value(t, peers[i].requests.count, want)
+	}
+
+	live_slot_clear(peers[0], peers[0].requests.last)
+	testing.expect_value(t, peers[0].requests.count, 29)
+	testing.expect(t, live_request_open(peers[0], 400, 1) == nil, "it holds far more than is left")
+	live_release(peers[3], peers[3].requests.first, .Completed)
+	testing.expect(t, live_request_open(peers[3], 400, 1) == nil, "an answered request still holds its record")
+	testing.expect(t, live_request_open(peers[6], 400, 1) != nil, "the first requests of a connection may use the rest")
+
+	for peer in peers {
+		live_slots_free(peer)
+		testing.expect_value(t, peer.requests, Request_List{})
+		free(peer)
+	}
+
+	testing.expect_value(t, budget.block_pool_out(&records.pool), 0)
+}
+
+@(test)
+h3_a_connection_over_its_share_of_records_loses_what_no_handler_needs :: proc(t: ^testing.T) {
+	OPEN :: 24
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	records := record_test_pool(96)
+	defer record_test_pool_destroy(&records)
+	others: [dynamic][^]u8
+	defer record_test_release(&others, &records)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.config.record_pool = &records.pool
+
+	for i in 0 ..< OPEN {
+		body_pair_head(t, &p, u64(4 * i), 100)
+		live_receive_application(s)
+		slot := live_slot_find(s, u64(4 * i))
+
+		if i % 3 != 1 {
+			request_test_seen(s, slot)
+		}
+
+		if i % 3 == 2 {
+			live_response_sent(s, slot)
+		}
+	}
+
+	testing.expect_value(t, s.requests.count, OPEN)
+	record_test_hold(&others, &records, OPEN)
+	testing.expect(t, live_requests_fit(s) && s.over_until == 0, "it holds as much as is left")
+	record_test_hold(&others, &records, OPEN - 6)
+
+	for pause in ([]time.Duration{ 0, REQUEST_FIT_PERIOD - time.Millisecond }) {
+		quic.turn_tick = time.tick_add(quic.turn_tick, pause)
+		testing.expect(t, live_requests_fit(s) && s.over_until != 0)
+		testing.expect_value(t, s.requests.count, OPEN)
+	}
+
+	quic.turn_tick = time.tick_add(quic.turn_tick, time.Millisecond)
+	testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
+	testing.expect_value(t, s.requests.count, OPEN - 3)
+	testing.expect_value(t, budget.block_tally_left(&records.pool), OPEN - 3)
+
+	for i in 0 ..< OPEN {
+		buffer := quic.find_buf(&s.transport, u64(4 * i))
+		lost := i == 20 || i == 22 || i == 23
+		testing.expectf(t, (live_slot_find(s, u64(4 * i)) == nil) == lost, "request %d", i)
+		testing.expectf(t, buffer.reset == (i == 22), "request %d: reset %v", i, buffer.reset)
+		testing.expect(t, i != 22 || buffer.reset_error == u64(Error_Code.H3_Request_Rejected))
+	}
+
+	testing.expect(t, s.over_until == 0, "a second for each time")
+	record_test_hold(&others, &records, min(int))
+	testing.expect(t, live_requests_fit(s) && s.requests.count == OPEN - 3)
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_FIT_PERIOD)
+	testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
+	testing.expect_value(t, s.requests.count, START_REQUEST_STREAMS)
+	testing.expect(t, live_slot_find(s, 4) != nil, "the first nine requests are safe")
+	testing.expect_value(t, s.open_requests, START_REQUEST_STREAMS)
+
+	octets: [100]u8
+	body_pair_send(t, &p, 4 * 22, octets[:], true)
+
+	for _ in 0 ..< 2 {
+		live_receive_application(s)
+		testing.expect(t, !s.dead && live_slot_find(s, 4 * 22) == nil, s.reason)
+		pair_settle(t, p.pair)
+	}
+
+	testing.expect(t, quic.find_buf(&s.transport, 4 * 22) == nil, "the stream of a request without a record ends")
+}
+
+@(test)
+h3_a_request_whose_cancellation_waits_keeps_its_record_and_costs_no_other :: proc(t: ^testing.T) {
+	OPEN :: 14
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	records := record_test_pool(96)
+	defer record_test_pool_destroy(&records)
+	others: [dynamic][^]u8
+	defer record_test_release(&others, &records)
+	p: Body_Pair
+	body_pair_open(t, &p)
+	defer body_pair_close(&p)
+	s := p.live
+	s.config.record_pool = &records.pool
+
+	for i in 0 ..< OPEN {
+		body_pair_head(t, &p, u64(4 * i), 100)
+		live_receive_application(s)
+	}
+
+	record_test_hold(&others, &records, OPEN - 4)
+	out_fill(&s.qpack, &s.decoder)
+	defer out_release(&s.qpack, &s.decoder)
+
+	for _ in 0 ..< 3 {
+		assert(live_requests_fit(s))
+		quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_FIT_PERIOD)
+		testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
+		testing.expect_value(t, s.open_requests, OPEN - 2)
+		testing.expect_value(t, s.requests.count, OPEN)
+	}
+
+	s.decoder.sent = s.decoder.n
+
+	for id in ([]u64{ 4 * (OPEN - 1), 4 * (OPEN - 2) }) {
+		slot := live_slot_find(s, id)
+		testing.expect(t, slot.released && slot.cancel_pending)
+		testing.expect(t, live_cancel_request(s, slot, .Rejected) && !slot.cancel_pending)
+	}
+
+	assert(live_requests_fit(s))
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_FIT_PERIOD)
+	testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
+	testing.expect_value(t, s.requests.count, OPEN - 2)
+	testing.expect_value(t, s.open_requests, OPEN - 2)
+}
+
 @(test)
 h3_a_connection_that_holds_more_than_is_left_loses_its_newest_requests :: proc(t: ^testing.T) {
 	OPEN :: 24
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
 	pool: Request_Test_Pool
 	request_test_pool(&pool, 160)
 	defer request_test_pool_destroy(&pool)
@@ -2305,12 +2481,27 @@ h3_a_connection_that_holds_more_than_is_left_loses_its_newest_requests :: proc(t
 		assert(failed == nil)
 	}
 
-	testing.expect(t, live_requests_fit(s))
+	testing.expect(t, live_requests_fit(s) && s.over_until == 0)
 	testing.expect_value(t, s.open_requests, OPEN)
 
-	for _ in 0 ..< 6 {
-		_, failed := budget.arena_alloc(&others, 4000)
-		assert(failed == nil)
+	for round in 0 ..< 2 {
+		passing: budget.Arena
+		assert(budget.arena_init(&passing, &pool.pool) == .None)
+		defer budget.arena_destroy(&passing)
+
+		for _ in 0 ..< 6 {
+			_, failed := budget.arena_alloc(&passing if round == 0 else &others, 4000)
+			assert(failed == nil)
+		}
+
+		testing.expect(t, live_requests_fit(s))
+		testing.expect_value(t, s.over_until, transport_now() + i64(REQUEST_FIT_PERIOD / time.Millisecond))
+		quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_FIT_PERIOD - time.Millisecond)
+		testing.expect(t, live_requests_fit(s))
+		testing.expect_value(t, s.open_requests, OPEN)
+		budget.arena_destroy(&passing)
+		testing.expect(t, live_requests_fit(s) && (s.over_until == 0) == (round == 0), "a second for each time")
+		quic.turn_tick = time.tick_add(quic.turn_tick, time.Millisecond)
 	}
 
 	testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
@@ -2331,6 +2522,8 @@ h3_a_connection_that_holds_more_than_is_left_loses_its_newest_requests :: proc(t
 		assert(failed == nil)
 	}
 
+	testing.expect(t, live_requests_fit(s) && s.open_requests == OPEN - 3)
+	quic.turn_tick = time.tick_add(quic.turn_tick, REQUEST_FIT_PERIOD)
 	testing.expect(t, live_requests_fit(s) && !s.dead, s.reason)
 	testing.expect_value(t, s.open_requests, budget.BLOCK_TALLY_KEPT.blocks)
 }

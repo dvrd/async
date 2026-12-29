@@ -530,11 +530,13 @@ No request failed. With v0.16.2, 25 new connections held 83,688 of its 83,712 bl
 
 **What an attack on requests gets.** Requests have memory of their own, `request.block` and `h3.stream`. Measured the same way, against a server with 57,693 blocks and 30,769 records. 600 connections opened all the requests they were allowed, 24,028, and left the last octet off every header section. No request of another client failed, and only the page of 31 requests took longer, 612 ms instead of 400: a client that finds no `quic.stream_page` left opens nine requests at a time. With v0.16.2, 20 such connections made a third of the others' requests fail.
 
-A request can hold more than two blocks: an upload with long headers, or an answer that its client does not read. So a connection that holds 20 blocks or more gets another one only while it holds less than half of what is left, and one that holds more than all that is left loses its newest requests. Measured with this rule:
+A request can hold more than two blocks: an upload with long headers, or an answer that its client does not read. So a connection that holds 20 blocks or more gets another one only while it holds less than half of what is left, and one that holds more than all that is left loses its newest requests. Over HTTP/2 and HTTP/3 it has a second to finish some of them first. Records follow the same rule from the tenth request of a connection on, except that a request which a handler has seen is never lost for its record. Measured with this rule:
 
 | Hostile connections | What each does | What others notice |
 | --- | --- | --- |
 | 600, HTTP/3 | opens uploads with 3,900 octets of headers and sends no body | nothing fails; a page of 31 requests takes 400 to 560 ms instead of 310 |
+| 2,600, HTTP/3, on a server for 3,000 | opens every request it may and leaves the last octet off its header section | nothing fails; the page takes 360 to 530 ms instead of 350 to 390 |
+| 500, HTTP/3, on a server with 256 MB | the same | nothing fails; the page takes 560 to 600 ms |
 | 600, HTTP/3 | asks for a page of 30 KB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 580 ms, an upload of 1 MiB 770 instead of 470 |
 | 400, HTTP/2 | the same, 100 streams | nothing |
 | 600, HTTP/3 | asks for a streamed answer of 1 MiB on every stream it may open, reads nothing | nothing fails; the page takes 560 to 575 ms instead of 340 to 380, an upload of 1 MiB 790 to 940 instead of 500 |
@@ -548,6 +550,8 @@ A request can hold more than two blocks: an upload with long headers, or an answ
 v0.16.2 failed every request of others with the first 100 HTTP/2 connections, and every request over HTTP/1.1 with the 800 that ask for a streamed answer. An answer that a handler streams lies in the same blocks, up to `max_retained_bytes` (64 KB) of it. 100 HTTP/2 connections that each leave 100 such answers unread take that server from 761 MB to 768, and 400 of them to 786. While they stayed in ordinary memory it was 1,447 and 2,101 MB.
 
 What a client uploads over HTTP/2 and no handler has read lies there too. Its connection may send 65,535 octets at first, and more once uploads are open that may send more: up to 1 MiB for one connection, and for all of them together up to half of what is left. An upload whose octets find no block is reset, and its connection goes on. 400 connections that leave 20 uploads unread take the server to 828 MB. With v0.16.2 they took 1,311 MB and failed every request of others. What a handler sends through a WebSocket over HTTP/2 waits in ordinary memory, 32 KB at most for each session.
+
+**What remains.** 20 blocks and nine records are safe for every connection, for a hostile one too. So enough of them still use up the memory for requests. On a server with 256 MB it took 700 HTTP/3 connections: about a third of the requests of others failed. On a 1 GiB server 2,600 connections that opened uploads with long headers made one page in three lose requests. `max_connections_per_address` raises the number of addresses that takes.
 
 **What a host can observe.** A session ticket remembers the limits it was issued under. When an update or a setting lowers one of them (`max_window_bytes` under 64 KiB, `max_request_streams` under 9), an old ticket is refused early data once; the handshake goes on without it and the new ticket carries the new limits.
 
