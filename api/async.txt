@@ -4438,6 +4438,7 @@ internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream
 internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator
 internal	h2_server_request_bytes	proc	proc(s: ^H2_Server) -> int
+internal	h2_server_request_scope	proc	proc(s: ^H2_Server) -> (budget.Scope, budget.Scope_Error)
 internal	h2_server_requests_fit	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_response_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, output: http2.Stream_Output)

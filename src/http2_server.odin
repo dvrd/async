@@ -3948,28 +3948,9 @@ h2_server_request_allocator :: proc(s: ^H2_Server) -> mem.Allocator {
 
 h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	st.request.allocator = h2_server_request_allocator(s)
-	scope := s._driver.scope
 
-	if !budget.managed(scope) {
+	if !budget.managed(st.request.scope) {
 		return true
-	}
-
-	if limits := s._config.request_limits; limits != {} {
-		child, error := budget.create_child(scope, limits)
-
-		if error != .None {
-			return false
-		}
-
-		st.request.scope = child
-	} else {
-		retained, error := budget.retain_scope(scope)
-
-		if error != .None {
-			return false
-		}
-
-		st.request.scope = retained
 	}
 
 	binding, error := budget.create(st.request.scope, { backing = h2_server_request_allocator(s) })
@@ -4492,11 +4473,17 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 	}
 
 	assert(pool.block_bytes >= budget.ARENA_BLOCK_HEADER + size_of(H2_Server_Stream))
-	arena: budget.Arena
+	scope, unscoped := h2_server_request_scope(s)
 
+	if unscoped != .None {
+		return nil
+	}
+
+	arena: budget.Arena
 	limit := h2_server_request_bytes(s) + 2 * pool.block_bytes
 
-	if budget.arena_init(&arena, pool, {}, limit, &s._tally) != .None {
+	if budget.arena_init(&arena, pool, scope, limit, &s._tally) != .None {
+		budget.release_scope(&scope)
 		return nil
 	}
 
@@ -4505,14 +4492,30 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 
 	if failed != nil {
 		budget.arena_destroy(&arena)
+		budget.release_scope(&scope)
 		return nil
 	}
 
 	assert(rawptr(raw_data(record)) == rawptr(uintptr(arena.first) + budget.ARENA_BLOCK_HEADER))
 	st := cast(^H2_Server_Stream)raw_data(record)
 	st.arena = arena
+	st.request.scope = scope
 	st.pins = 1
 	return st
+}
+
+h2_server_request_scope :: proc(s: ^H2_Server) -> (budget.Scope, budget.Scope_Error) {
+	connection := s._driver.scope
+
+	if !budget.managed(connection) {
+		return {}, .None
+	}
+
+	if limits := s._config.request_limits; limits != {} {
+		return budget.create_child(connection, limits)
+	}
+
+	return budget.retain_scope(connection)
 }
 
 h2_server_stream_pin :: proc(st: ^H2_Server_Stream) {

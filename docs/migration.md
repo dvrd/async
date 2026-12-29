@@ -10,6 +10,12 @@ A client that takes nothing of its answer is cut after 60 seconds, as with nginx
 
 While the server is short of room (less than a quarter of the memory for requests is free, or 95% of `memory_limit` or of `max_connections` is used) such a client is still cut after 5 seconds, whatever the limits say.
 
+### The limits of a request count its memory over HTTP/2 again
+
+`connection_limits` and `http2.request_limits` had counted almost nothing of an HTTP/2 request since v0.14.0, when its record, its headers and its stored answer moved into shared blocks. They count it again, block by block (4 KiB), as over HTTP/1.1. A request that does not fit is refused with REFUSED_STREAM, so the client may send it again, and the connection goes on; an answer that does not fit gives the handler `.Capacity`.
+
+A host that sets these limits should check that they leave room for the requests one connection may have open: each takes at least one block. A server without a `scope` is not affected.
+
 ## v0.17.0
 
 The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe. A host that drives `shared:async/http/v3` itself must change its code for the first one.

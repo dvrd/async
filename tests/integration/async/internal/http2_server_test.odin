@@ -8,6 +8,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "budget"
 
 H2S_BODY :: 8 << 20
 H2S_CLOSE :: 2900 * time.Millisecond
@@ -45,6 +46,7 @@ H2S_Client :: struct {
 	ended_on: u32,
 	pong:     bool,
 	keep:     bool,
+	reset:    u32,
 	payload:  [dynamic]u8,
 }
 
@@ -79,6 +81,8 @@ h2s_read :: proc(c: ^H2S_Client) {
 				c.ended = true
 				c.ended_on = u32(b[5]) << 24 | u32(b[6]) << 16 | u32(b[7]) << 8 | u32(b[8])
 			}
+		case 3:
+			c.reset = u32(b[9]) << 24 | u32(b[10]) << 16 | u32(b[11]) << 8 | u32(b[12])
 		case 4:
 			if b[4] & 1 == 0 {
 				c.settings = true
@@ -634,4 +638,104 @@ h2_server_keeps_a_whole_answer_in_the_blocks_of_its_request :: proc(t: ^testing.
 		h2s_kept_case(t, .Reset, size)
 		h2s_kept_case(t, .Close, size)
 	}
+}
+
+H2S_REFUSED_STREAM :: 7
+
+H2S_Limited_Run :: struct {
+	r:        Runtime,
+	s:        Server,
+	task:     Task,
+	scope:    Budget_Scope,
+	limits:   Budget_Limits,
+	begin:    Error,
+	port:     int,
+	ready:    sync.Sema,
+	begun:    bool,
+	requests: int,
+}
+
+h2s_limited_case :: proc(t: ^testing.T, limits: Budget_Limits) -> (c: H2S_Client, requests: int) {
+	run := new(H2S_Limited_Run)
+	defer free(run)
+	run.limits = limits
+	scope, created := budget.create_root({bytes = 64 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	run.scope = scope
+	defer budget.release_scope(&run.scope)
+	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Limited_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					intrinsics.atomic_add(&(cast(^H2S_Limited_Run)user).requests, 1)
+					_ = response_text(response, .OK, "ok")
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.HTTP2},
+					scope     = run.scope,
+					http2     = {request_limits = run.limits},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, run)
+				run.port = server_port(&run.s) if run.begin == nil else 0
+				sync.post(&run.ready)
+				if run.begin != nil {
+					return .Done
+				}
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^H2S_Limited_Run)data).s)
+		},
+		on_done = proc(data: rawptr) {
+			server_destroy(&(cast(^H2S_Limited_Run)data).s)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	c.socket = socket
+	defer net.close(c.socket)
+	defer delete(c.buffer)
+	_ = net.set_option(c.socket, .Receive_Timeout, 100 * time.Millisecond)
+	request := H2S_REQUEST
+	_, sent := net.send_tcp(c.socket, transmute([]u8)request)
+	testing.expect(t, sent == nil, "sent the request")
+	began := time.tick_now()
+	for !c.ended && c.reset == 0 && !c.gone && time.tick_since(began) < 30 * time.Second {
+		h2s_read(&c)
+	}
+	requests = intrinsics.atomic_load(&run.requests)
+	return
+}
+
+@(test)
+h2_server_holds_each_request_to_its_limits :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	c, requests := h2s_limited_case(t, {bytes = 1})
+	testing.expect_value(t, c.reset, H2S_REFUSED_STREAM)
+	testing.expect(t, !c.ended && !c.gone, "only the request is refused, not its connection")
+	testing.expect_value(t, requests, 0)
+	c, requests = h2s_limited_case(t, {bytes = 1 << 20, streams = 4, jobs = 4})
+	testing.expect(t, c.ended && c.reset == 0 && !c.gone, "a request within its limits is answered")
+	testing.expect_value(t, requests, 1)
 }
