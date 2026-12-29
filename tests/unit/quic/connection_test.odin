@@ -1076,7 +1076,7 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 }
 
 @(test)
-reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
+reset_terminal_clears_the_journal :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
@@ -1088,10 +1088,9 @@ reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 
 	reset_terminal(c)
 	testing.expect(t, c.stateless_reset)
-	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
-	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0)
 	testing.expect(t, record_tx(c, {pn = 0, done = true}))
-	testing.expect(t, c.tx_order_n == 1 && journal_order_live(c, 0))
+	testing.expect(t, len(journal(c)) == 1 && journal(c)[0].active)
 }
 
 ACK_WORK_FULL_PACKETS :: 16
@@ -1172,7 +1171,7 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 
 	sp.next_send = 3 * CONNECTION_PACKETS + 2
 	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS)
-	testing.expect_value(t, c.tx_used, len(c.tx))
+	testing.expect_value(t, len(journal(c)), len(c.tx))
 }
 
 ack_work_search :: proc(n: int) -> int {
@@ -1183,10 +1182,10 @@ ACK_WORK_ENTRY_STEPS :: 8
 
 ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 	search :: ack_work_search
-	bound := ranges * (3 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER))
+	bound := ranges * (3 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_FRAMES))
 	bound += (CID_SLOTS + CID_CONTROL_SLOTS + 1) * search(ranges)
 	bound += search(K_MAX_PACKETS_PER_SPACE)
-	bound += lost * (search(TX_ORDER) + search(CONNECTION_PACKETS))
+	bound += lost * (search(TX_FRAMES) + search(CONNECTION_PACKETS))
 	bound += 11 * K_MAX_PACKETS_PER_SPACE
 	bound += 3 * CONNECTION_PACKETS + 2 * packets
 	bound += min(packets * PACKET_STREAM_FRAMES, TX_FRAMES) * ACK_WORK_ENTRY_STEPS
@@ -1228,7 +1227,7 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 	testing.expect_value(t, c.model.live_packets, 0)
-	testing.expect_value(t, c.tx_used, 0)
+	testing.expect_value(t, len(journal(c)), 0)
 
 	for sent in c.post_handshake.packets {
 		testing.expect(t, !sent.active)
@@ -1274,7 +1273,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, Connection_Error.None)
 	log.infof("an ACK of one range of 10 packets took %d steps", ack_steps)
 	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS - 10)
-	testing.expect_value(t, c.tx_used, len(c.tx) - 10 * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, len(journal(c)), len(c.tx) - 10 * PACKET_STREAM_FRAMES)
 	for i in 0 ..< CONNECTION_PACKETS {
 		b := find_buf(c, 4 * u64(i))
 		testing.expect_value(t, b.fin_acked, i < 10)
@@ -1285,7 +1284,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.post_handshake.send_head, 10)
 	testing.expect_value(t, c.post_handshake.send_off, CONNECTION_PACKETS)
 	search :: ack_work_search
-	searches := 4 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER)
+	searches := 4 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_FRAMES)
 	searches += CID_SLOTS + CID_CONTROL_SLOTS + 1
 	steps := 10 * (9 + PACKET_STREAM_FRAMES * ACK_WORK_ENTRY_STEPS)
 	bound := searches + steps + K_MAX_PACKETS_PER_SPACE + 1

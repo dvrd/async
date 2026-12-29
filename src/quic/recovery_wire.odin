@@ -141,7 +141,7 @@ recovery_emit :: proc(m: ^Recovery, now: i64, req: Recovery_Emit) -> Recovery_Er
 			path          = m.path,
 			number        = sp.next_send,
 			sent_at       = now,
-			sent_bytes    = req.bytes,
+			sent_bytes    = u16(req.bytes),
 			ack_eliciting = true,
 			in_flight     = true,
 			zero_rtt      = req.zero_rtt,
@@ -432,7 +432,6 @@ recovery_stream_send_admit :: proc(
 	}
 
 	s := stream_at(m, slot)
-	s.max_send = limit
 	s.send = .Send
 	s.next_offset = high + u64(n)
 	m.data_sent += u64(n)
@@ -469,7 +468,6 @@ recovery_stream_send_ack :: proc(
 	}
 
 	sub_send_retained(m, s, n)
-	s.acked += u64(n)
 	if fin {
 		s.fin_acked = true
 	}

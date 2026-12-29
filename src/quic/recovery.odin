@@ -258,7 +258,7 @@ retire_held :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	copy := p^
 
 	if p.in_flight && p.path_epoch == m.path_epoch && p.path == m.path {
-		m.bytes_in_flight -= p.sent_bytes
+		m.bytes_in_flight -= int(p.sent_bytes)
 		if m.bytes_in_flight < 0 {
 			m.bytes_in_flight = 0
 		}
@@ -694,7 +694,7 @@ recovery_acknowledge_ranges :: proc(
 		}
 
 		if acked[i].path_epoch == m.path_epoch && acked[i].path == m.path {
-			on_packet_acked_cc(m, acked[i].sent_at, acked[i].sent_bytes)
+			on_packet_acked_cc(m, acked[i].sent_at, int(acked[i].sent_bytes))
 		}
 	}
 
@@ -1209,10 +1209,6 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 			continue
 		}
 
-		if m.max_stream_data_send > s.max_send {
-			s.max_send = m.max_stream_data_send
-		}
-
 		s.recv_max = max(s.recv_max, recovery_receive_start(m, s.id))
 	}
 
@@ -1237,40 +1233,28 @@ note_peaks :: proc(m: ^Recovery) {
 	}
 }
 
-add_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	s.retained += n
+add_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
+	s.send_retained += n
 	m.retained += n
 	note_peaks(m)
 }
 
-sub_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	drop := n
-
-	if drop > s.retained {
-		drop = s.retained
-	}
-
-	s.retained -= drop
-	m.retained -= drop
-	if m.retained < 0 {
-		m.retained = 0
-	}
-}
-
-add_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	s.send_retained += n; add_retained(m, s, n)
-}
-
 sub_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	drop := min(n, s.send_retained); s.send_retained -= drop; sub_retained(m, s, drop)
+	drop := min(n, s.send_retained)
+	s.send_retained -= drop
+	m.retained -= drop
 }
 
 add_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	s.recv_retained += n; add_retained(m, s, n)
+	s.recv_retained += n
+	m.retained += n
+	note_peaks(m)
 }
 
 sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
-	drop := min(n, s.recv_retained); s.recv_retained -= drop; sub_retained(m, s, drop)
+	drop := min(n, s.recv_retained)
+	s.recv_retained -= drop
+	m.retained -= drop
 }
 
 recovery_stream_id :: proc(m: ^Recovery, slot: int) -> u64 {

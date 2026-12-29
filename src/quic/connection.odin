@@ -179,35 +179,53 @@ Connection_Timer :: struct {
 
 Buf :: struct {
 	id:                                                             u64,
-	user:                                                           rawptr,
-	n:                                                              int,
-	sent:                                                           int,
-	recv_n:                                                         int,
-	reset_final:                                                    u64,
-	reset_error, recv_reset_error, received_stop_error, stop_error: u64,
-	send_base:                                                      u64,
-	send_head, recv_head:                                           int,
-	held:                                                           [Direction]int,
+	send_base, recv_base, recv_final, recv_written:                 u64,
+	send_limit, recv_credit, blocked_at:                            u64,
+	using lengths:                                                  Buf_Lengths,
+	held, head:                                                     [Direction]i32,
+	using flags:                                                    Buf_Flags,
 	near:                                                           [Direction]Near_Blocks,
 	table:                                                          [Direction][^]u32,
-	send_acked:                                                     int,
-	recv_held:                                                      int,
-	recv_base, recv_final, recv_written:                            u64,
-	send_limit:                                                     u64,
-	recv_credit:                                                    u64,
-	blocked_at:                                                     u64,
-	used:                                                           bool,
-	fin, fin_sent, reset, reset_sent:                               bool,
-	recv_fin, recv_reset:                                           bool,
-	want_stop, stop_sent, stop_retry, stop_acked:                   bool,
-	stop:                                                           bool,
-	retry_pending:                                                  bool,
-	fin_acked, fin_retry, reset_retry, reset_acked:                 bool,
-	credit_dirty:                                                   bool,
-	blocked, blocked_dirty:                                         bool,
-	fin_read, reset_read:                                           bool,
-	delivered:                                                      bool,
-	slot:                                                           u8,
+	user:                                                           rawptr,
+	reset_error, recv_reset_error, received_stop_error, stop_error: u64,
+}
+
+Buf_Lengths :: bit_field [5]u32 {
+	n:          int | 32,
+	sent:       int | 32,
+	send_acked: int | 32,
+	recv_n:     int | 32,
+	recv_held:  int | 32,
+}
+
+#assert(STREAM_WINDOW_MAX < 1 << 31)
+#assert(size_of(Buf) == 192)
+
+Buf_Flags :: bit_field u32 {
+	slot:          u8   | 8,
+	used:          bool | 1,
+	fin:           bool | 1,
+	fin_sent:      bool | 1,
+	fin_acked:     bool | 1,
+	fin_retry:     bool | 1,
+	fin_read:      bool | 1,
+	reset:         bool | 1,
+	reset_sent:    bool | 1,
+	reset_retry:   bool | 1,
+	reset_acked:   bool | 1,
+	reset_read:    bool | 1,
+	recv_fin:      bool | 1,
+	recv_reset:    bool | 1,
+	want_stop:     bool | 1,
+	stop_sent:     bool | 1,
+	stop_retry:    bool | 1,
+	stop_acked:    bool | 1,
+	stop:          bool | 1,
+	retry_pending: bool | 1,
+	credit_dirty:  bool | 1,
+	blocked:       bool | 1,
+	blocked_dirty: bool | 1,
+	delivered:     bool | 1,
 }
 
 Connection :: struct {
@@ -236,8 +254,6 @@ Connection :: struct {
 	floor:                                       Connection_Floor,
 	flight:                                      ^Connection_Flight,
 	tx:                                          []Tx_Packet,
-	tx_order_pn:                                 []u64,
-	tx_order_slot:                               []u16,
 	flight_earn_from:                            u64,
 	unacked_since:                               i64,
 	unacked_held:                                bool,
@@ -294,9 +310,7 @@ Connection :: struct {
 	aead_sealed:                                 u64,
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
-	tx_active:                                   [TX_FRAMES / 64]u64,
-	tx_end, tx_used:                             int,
-	tx_order_lo, tx_order_n:                     int,
+	tx_lo, tx_end:                              int,
 	path_responses:                              Path_Responses,
 	directional_limits:                          bool,
 	peer_bidi_local, peer_bidi_remote, peer_uni: u64,
@@ -951,9 +965,8 @@ reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 
 	buf.reset = true
 	buf.reset_error = code
-	buf.reset_final = buf.send_base + u64(buf.n)
 	own_model_stream(c, id)
-	_ = recovery_stream_send_reset(&c.model, id, buf.reset_final)
+	_ = recovery_stream_send_reset(&c.model, id, send_end(buf))
 	return .None
 }
 
@@ -2885,9 +2898,8 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 		}
 
 		buf.reset = true
-		buf.reset_final = buf.send_base + u64(buf.n)
 		own_model_stream(c, buf.id)
-		_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
+		_ = recovery_stream_send_reset(&c.model, buf.id, send_end(buf))
 	}
 
 	if parsed.new_token && c.role != .Client {

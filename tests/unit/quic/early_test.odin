@@ -629,10 +629,10 @@ early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
 	n, we := write(c, 0, body[:], true)
 	testing.expect(t, n == len(body) && we == .None)
 	c.max_data_dirty = true
-	tx := c.tx_used
+	tx := len(journal(c))
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	sent, pe := early_pump(c, 1, packet[:])
 	testing.expect(t, sent > 0 && pe == .None, "the stream went in 0-RTT")
 	testing.expect(t, c.max_data_dirty, "MAX_DATA rode in a 0-RTT packet")
-	testing.expect_value(t, c.tx_used - tx, 1)
+	testing.expect_value(t, len(journal(c)) - tx, 1)
 }

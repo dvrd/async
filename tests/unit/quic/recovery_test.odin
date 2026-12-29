@@ -603,12 +603,12 @@ configure_only_raises_limits :: proc(t: ^testing.T) {
 	lower.recv_max_uni_stream_data = 39
 	testing.expect_value(t, recovery_configure(m, lower), Recovery_Error.Protocol)
 	testing.expect_value(t, m.max_uni_stream_data_recv, u64(40))
-	h.st[0] = {active = true, max_send = 5, recv_max = 50}
+	h.st[0] = {active = true, recv_max = 50}
 	h.st[1] = {active = true, id = 4, recv_max = 40}
 	h.st[2] = {active = true, id = 3, recv_max = 40}
 	raised := Recovery_Limits{10, 25, 2, 30, 45, 3, 60}
 	testing.expect_value(t, recovery_configure(m, raised), Recovery_Error.None)
-	testing.expect_value(t, h.st[0].max_send, u64(25))
+	testing.expect_value(t, m.max_stream_data_send, u64(25))
 	testing.expect_value(t, h.st[0].recv_max, u64(50))
 	testing.expect_value(t, h.st[1].recv_max, u64(45))
 	testing.expect_value(t, h.st[2].recv_max, u64(60))

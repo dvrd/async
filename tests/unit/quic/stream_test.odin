@@ -552,7 +552,6 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	defer test_flight_give(c)
 	testing.expect(t, c.flight == nil)
 	testing.expect_value(t, len(c.tx), FLOOR_FRAMES)
-	testing.expect_value(t, len(c.tx_order_pn), FLOOR_ORDER)
 	testing.expect_value(t, len(c.model.packets[APP]), FLOOR_PACKETS)
 	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
 
@@ -572,11 +571,9 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	testing.expect_value(t, journal_free(c), 0)
 	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
 	entries := c.floor.tx
-	order_pn := c.floor.tx_order_pn
-	order_slot := c.floor.tx_order_slot
 	testing.expect(t, !journal_room(c), "a peer that acknowledged nothing was given a flight")
 	testing.expect(t, !record_tx(c, {pn = 110, id = 999}))
-	testing.expect(t, c.flight == nil && c.tx_used == FLOOR_FRAMES)
+	testing.expect(t, c.flight == nil && len(journal(c)) == FLOOR_FRAMES)
 	testing.expect_value(t, c.floor.tx, entries)
 	c.model.spaces[APP].has_largest_acked = true
 	c.model.spaces[APP].largest_acked = 99
@@ -591,19 +588,15 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	testing.expect(t, record_tx(c, {pn = 110, id = 999}))
 	testing.expect(t, c.flight != nil, "a full floor did not take a flight")
 	testing.expect_value(t, len(c.tx), TX_FRAMES)
-	testing.expect_value(t, len(c.tx_order_pn), TX_ORDER)
 	testing.expect_value(t, len(c.model.packets[APP]), CONNECTION_PACKETS)
-	testing.expect_value(t, c.tx_used, FLOOR_FRAMES + 1)
-	testing.expect_value(t, c.tx_end, FLOOR_FRAMES + 1)
-	testing.expect_value(t, c.tx_order_n, FLOOR_FRAMES + 1)
+	testing.expect_value(t, len(journal(c)), FLOOR_FRAMES + 1)
 	testing.expect_value(t, c.tx[FLOOR_FRAMES].id, 999)
 
 	for entry, i in entries {
 		testing.expect_value(t, c.tx[i], entry)
-		testing.expect_value(t, c.tx_order_pn[i], order_pn[i])
-		testing.expect_value(t, c.tx_order_slot[i], order_slot[i])
-		testing.expect(t, journal_order_live(c, i))
 	}
+
+	testing.expect(t, journal_in_order(c))
 
 	for slot in 0 ..< FLOOR_PACKETS {
 		held := c.model.packets[APP][slot]
@@ -622,16 +615,16 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.floor.tx, [FLOOR_FRAMES]Tx_Packet{})
 	testing.expect_value(t, journal_unheld(c), 1)
 	journal_lost(c, []u64{100, 110})
-	testing.expect_value(t, c.tx_used, FLOOR_FRAMES - JOURNAL_PACKET_FRAMES)
+	testing.expect_value(t, len(journal(c)), FLOOR_FRAMES - JOURNAL_PACKET_FRAMES)
 	testing.expect_value(t, journal_unheld(c), 0)
 }
 
 @(test)
-floor_holds_the_initial_window_in_2560_bytes :: proc(t: ^testing.T) {
+floor_holds_the_initial_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
 	testing.expect_value(t, FLOOR_FRAMES, 40)
-	testing.expect_value(t, size_of(Connection_Floor), 2560)
-	testing.expect_value(t, size_of(Connection_Flight), 18944)
+	testing.expect_value(t, size_of(Connection_Floor), 1760)
+	testing.expect_value(t, size_of(Connection_Flight), 11264)
 	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
 }
 
@@ -653,27 +646,19 @@ floor_keeps_the_order_of_its_entries_as_they_come_and_go :: proc(t: ^testing.T) 
 		seed = seed * 6364136223846793005 + 1442695040888963407
 
 		for k in 0 ..< int(seed >> 33) % 3 + 1 {
-			slot := (int(seed >> 40) + 7 * k) % FLOOR_FRAMES
-			if c.tx[slot].active do journal_drop(c, &c.tx[slot])
+			journal(c)[(int(seed >> 40) + 7 * k) % FLOOR_FRAMES].active = false
 		}
 
-		journal_trim(c)
+		journal_close(c, c.tx_end)
 
 		for journal_free(c) > 0 {
 			testing.expect(t, record_tx(c, {pn = pn}))
 			pn += 1
 		}
 
-		held, last := 0, u64(0)
+		full := len(journal(c)) == FLOOR_FRAMES && c.flight == nil
 
-		for k in c.tx_order_lo ..< c.tx_order_n {
-			if !journal_order_live(c, k) do continue
-			testing.expect(t, held == 0 || c.tx_order_pn[k] > last)
-			last = c.tx_order_pn[k]
-			held += 1
-		}
-
-		if !testing.expectf(t, held == FLOOR_FRAMES && c.flight == nil, "step %d: %d entries in order", step, held) {
+		if !testing.expectf(t, full && journal_in_order(c), "step %d", step) {
 			return
 		}
 	}
@@ -698,18 +683,16 @@ flight_give_returns_the_journal_to_the_floor :: proc(t: ^testing.T) {
 	testing.expect(t, c.flight != nil, "a flight with entries in use was given back")
 
 	for &entry in journal(c) {
-		journal_drop(c, &entry)
+		entry.active = false
 	}
 
-	journal_trim(c)
+	journal_close(c, c.tx_end)
 	flight_settle(c)
 	testing.expect(t, c.flight == nil, "an empty flight was kept")
 	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
-	testing.expect(t, raw_data(c.tx_order_pn) == raw_data(c.floor.tx_order_pn[:]))
-	testing.expect(t, raw_data(c.tx_order_slot) == raw_data(c.floor.tx_order_slot[:]))
 	testing.expect(t, raw_data(c.model.packets[APP]) == raw_data(c.floor.app_pkts[:]))
 	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
-	testing.expect(t, c.tx_end == 0 && c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0)
 	testing.expect(t, record_tx(c, {pn = 500}))
 	testing.expect(t, c.flight == nil && c.floor.tx[0].active && c.floor.tx[0].pn == 500)
 }
@@ -745,7 +728,7 @@ journal_claim_with_a_full_window_is_not_demand :: proc(t: ^testing.T) {
 	testing.expect(t, !journal_reserve(c, 2))
 	testing.expect(t, c.flight == nil, "a window without room for a datagram took a flight")
 	testing.expect(t, !record_tx(c, {pn = 99}))
-	testing.expect_value(t, c.tx_used, FLOOR_FRAMES)
+	testing.expect_value(t, len(journal(c)), FLOOR_FRAMES)
 	c.model.bytes_in_flight = window - K_MIN_INITIAL_DATAGRAM
 	testing.expect(t, journal_reserve(c, 2), "a window with room for a datagram took no flight")
 	testing.expect(t, c.flight != nil)
@@ -767,33 +750,39 @@ journal_claim_of_a_probe_does_not_wait_for_the_window :: proc(t: ^testing.T) {
 }
 
 @(test)
-journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
+journal_closes_gaps_and_makes_room_at_its_end :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
 	defer test_flight_give(c)
 
-	for pn in 0 ..< 3 {
-		testing.expect(t, record_tx(c, {pn = u64(pn)}))
+	for pn in 0 ..< u64(TX_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = pn, id = 7 * pn}))
 	}
 
-	testing.expect_value(t, c.tx_end, 3)
-	journal_drop(c, &c.tx[1])
-	journal_drop(c, &c.tx[2])
-	journal_trim(c)
-	testing.expect_value(t, c.tx_end, 1)
-	testing.expect_value(t, c.tx_used, 1)
-	testing.expect_value(t, journal_free(c), TX_FRAMES - 1)
-
-	for pn in 3 ..< u64(TX_FRAMES + 2) {
-		_ = record_tx(c, {pn = pn})
-	}
-
-	testing.expect_value(t, c.tx_used, TX_FRAMES)
+	testing.expect(t, !record_tx(c, {pn = TX_FRAMES}), "a full journal took an entry")
+	entries := journal(c)
+	entries[1].active = false
+	entries[2].active = false
+	entries[4].active = false
+	journal_close(c, c.tx_lo + 5)
+	testing.expect_value(t, journal_free(c), 3)
 	testing.expect_value(t, c.tx_end, TX_FRAMES)
-	testing.expect(t, !record_tx(c, {pn = 99}))
+
+	for pn in ([3]u64{TX_FRAMES, TX_FRAMES + 1, TX_FRAMES + 1}) {
+		testing.expect(t, record_tx(c, {pn = pn, id = 7 * pn}))
+	}
+
+	testing.expect_value(t, journal_free(c), 0)
+	testing.expect(t, journal_in_order(c))
+	testing.expect(t, journal(c)[0].pn == 0 && journal(c)[1].pn == 3 && journal(c)[2].pn == 5)
+
+	for entry in journal(c) {
+		testing.expect_value(t, entry.id, 7 * entry.pn)
+	}
+
 	journal_clear(c)
-	testing.expect(t, c.tx_end == 0 && c.tx_used == 0 && len(journal(c)) == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0 && len(journal(c)) == 0)
 }
 
 @(test)
@@ -813,10 +802,10 @@ retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	testing.expect(t, record_tx(c, {pn = 3}))
 	testing.expect(t, record_tx(c, {pn = 5, data_blocked = true}))
 	testing.expect(t, record_tx(c, {pn = 5, streams_blocked = {true, false}}))
-	journal_drop(c, &c.tx[0])
-	journal_trim(c)
+	journal(c)[0].active = false
+	journal_close(c, c.tx_end)
 	testing.expect(t, record_tx(c, {pn = 9, done = true}))
-	testing.expect_value(t, c.tx[0].pn, 9)
+	testing.expect_value(t, len(journal(c)), 3)
 	c.done_sent = true
 
 	retry_oldest(c)
@@ -1402,11 +1391,11 @@ record_counts_the_blocks_it_holds :: proc(t: ^testing.T) {
 	b := new_record(c, 0)
 	testing.expect(t, win_reserve(c, b, .Send, 0, CONNECTION_STREAM_BYTES))
 	testing.expect(t, win_reserve(c, b, .Recv, 0, 1))
-	testing.expect_value(t, b.held[.Send], CONNECTION_STREAM_BYTES / SMALL_BLOCK)
-	testing.expect_value(t, b.held[.Recv], 1)
+	testing.expect_value(t, int(b.held[.Send]), CONNECTION_STREAM_BYTES / SMALL_BLOCK)
+	testing.expect_value(t, int(b.held[.Recv]), 1)
 	win_advance(c, b, .Send, SMALL_BLOCK)
-	testing.expect_value(t, b.held[.Send], CONNECTION_STREAM_BYTES / SMALL_BLOCK - 1)
-	testing.expect_value(t, c.streams.held[.Send], b.held[.Send])
+	testing.expect_value(t, int(b.held[.Send]), CONNECTION_STREAM_BYTES / SMALL_BLOCK - 1)
+	testing.expect_value(t, c.streams.held[.Send], int(b.held[.Send]))
 	win_clear(c, b, .Send)
 	win_clear(c, b, .Recv)
 	testing.expect(t, b.held == {} && c.streams.held[.Send] == 0 && c.streams.held[.Recv] == 0)
@@ -1608,18 +1597,18 @@ send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, win_missing(c, b, .Send, b.send_base, b.send_base + 2 * block), 3)
 	testing.expect(t, win_reserve(c, b, .Send, b.send_base, b.send_base + 2 * block))
-	testing.expect_value(t, b.held[.Send], 3)
+	testing.expect_value(t, int(b.held[.Send]), 3)
 	lo, hi := win_send_held(c, b)
 	testing.expect(t, lo == 3 && hi == 6, "blocks 3, 4 and 5")
 
 	testing.expect_value(t, win_missing(c, b, .Send, b.send_base + block, b.send_base + 4 * block), 2)
 	testing.expect(t, win_reserve(c, b, .Send, b.send_base + block, b.send_base + 4 * block))
-	testing.expect_value(t, b.held[.Send], 5)
+	testing.expect_value(t, int(b.held[.Send]), 5)
 
 	to := b.send_base + 2 * block
 	win_advance(c, b, .Send, to)
 	b.send_base = to
-	testing.expect_value(t, b.held[.Send], 3)
+	testing.expect_value(t, int(b.held[.Send]), 3)
 	lo, hi = win_send_held(c, b)
 	testing.expect(t, lo == 5 && hi == 8, "blocks 5, 6 and 7")
 	testing.expect_value(t, win_missing(c, b, .Send, to, to + 3 * block), 1)
@@ -1688,7 +1677,7 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 				model[s].written += k
 			}
 		case 2, 3, 4:
-			if c.tx_used + 3 > len(c.tx) {
+			if len(journal(c)) + 3 > len(c.tx) {
 				continue
 			}
 
@@ -1785,13 +1774,13 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 				}
 
 				for &entry in journal(c) {
-					if entry.active && entry.pn == pkt.pn {
+					if entry.pn == pkt.pn {
 						mark_retry(c, entry)
-						journal_drop(c, &entry)
+						entry.active = false
 					}
 				}
 
-				journal_trim(c)
+				journal_close(c, c.tx_end)
 				pkt.gone = true
 
 				for f in 0 ..< pkt.count {
@@ -1870,19 +1859,19 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	pn: u64 = 0
 
 	for round in 0 ..< 8 {
-		for c.tx_used < len(c.tx) {
+		for len(journal(c)) < len(c.tx) {
 			testing.expect(t, record_tx(c, {pn = pn, id = 0, offset = 0, n = 1}))
 			pn += 1
 		}
 
 		if round < 7 {
 			for &entry in journal(c) {
-				if entry.active && entry.pn % 2 == u64(round % 2) {
-					journal_drop(c, &entry)
+				if entry.pn % 2 == u64(round % 2) {
+					entry.active = false
 				}
 			}
 
-			journal_trim(c)
+			journal_close(c, c.tx_end)
 		}
 	}
 
@@ -1898,60 +1887,72 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
-	before := c.tx_used
+	before := len(journal(c))
 	ack_steps = 0
 	{
 		context.allocator = mem.tracking_allocator(&tracker)
 		acknowledge_tx(c, parsed)
 	}
 
-	testing.expect_value(t, before - c.tx_used, len(parsed.ack_ranges))
-	searches := len(parsed.ack_ranges) * (int(bits.log2(uint(TX_ORDER))) + 1)
+	testing.expect_value(t, before - len(journal(c)), len(parsed.ack_ranges))
+	searches := len(parsed.ack_ranges) * (int(bits.log2(uint(TX_FRAMES))) + 1)
 	log.infof("an ACK of %d ranges took %d steps", len(parsed.ack_ranges), ack_steps)
-	testing.expectf(t, ack_steps <= TX_ORDER + searches, "%d steps", ack_steps)
+	bound := searches + len(parsed.ack_ranges) + TX_FRAMES
+	testing.expectf(t, ack_steps <= bound, "%d steps", ack_steps)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 }
 
 @(test)
-acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
+acknowledgment_walks_its_entries_and_the_older_ones_it_leaves :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
 	defer test_flight_give(c)
+	SEARCH := int(bits.log2(uint(TX_FRAMES))) + 1
 
 	for pn in 0 ..< u64(TX_FRAMES) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
 	}
 
-	parsed := Parsed {
-		ack = true,
-	}
-	ack_range_add(&parsed, 100, 109)
-	ack_steps = 0
-	acknowledge_tx(c, parsed)
-	testing.expect_value(t, c.tx_used, TX_FRAMES - 10)
-	search := int(bits.log2(uint(TX_ORDER))) + 1
-	testing.expectf(t, ack_steps <= search + 10, "%d steps", ack_steps)
+	steps_of :: proc(c: ^Connection, first, last: u64) -> int {
+		parsed := Parsed {
+			ack = true,
+		}
+		ack_range_add(&parsed, first, last)
+		ack_steps = 0
+		acknowledge_tx(c, parsed)
 
-	for k in 0 ..< TX_FRAMES {
-		testing.expect_value(t, c.tx[k].active, k < 100 || k >= 110)
+		return ack_steps
+	}
+
+	oldest := steps_of(c, 0, 9)
+	testing.expectf(t, oldest <= SEARCH + 2 * 10, "%d steps for the oldest", oldest)
+	middle := steps_of(c, 100, 109)
+	testing.expectf(t, middle <= SEARCH + 2 * 10 + 90, "%d steps for a range with a gap", middle)
+	again := steps_of(c, 100, 109)
+	testing.expectf(t, again <= SEARCH, "%d steps for a range that is gone", again)
+	testing.expect_value(t, len(journal(c)), TX_FRAMES - 20)
+	testing.expect(t, journal_in_order(c))
+
+	for entry, i in journal(c) {
+		testing.expect_value(t, entry.pn, u64(i + 10 if i < 90 else i + 20))
 	}
 }
 
 @(test)
-journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
+journal_holds_what_is_unacknowledged_in_packet_order :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
 	defer test_flight_give(c)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
-	pn: u64 = 0
-	squeezed := 0
+	expected: [dynamic]Tx_Packet
+	defer delete(expected)
+	pn, serial: u64
+	moved := 0
 
-	for step in 0 ..< 20000 {
-		n_before := c.tx_order_n
-
+	for step in 0 ..< 20_000 {
 		if rand.int_max(2) == 0 {
 			frames := 1 + rand.int_max(PACKET_STREAM_FRAMES)
 
@@ -1959,44 +1960,46 @@ journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 				continue
 			}
 
+			moved += 1 if c.tx_end + frames > len(c.tx) else 0
+
 			for _ in 0 ..< frames {
-				testing.expect(t, record_tx(c, {pn = pn, done = true}))
+				entry := Tx_Packet {
+					active = true,
+					pn     = pn,
+					offset = serial,
+				}
+				testing.expect(t, record_tx(c, entry))
+				append(&expected, entry)
+				serial += 1
 			}
 
 			pn += 1
 		} else {
-			for &entry in journal(c) {
-				if entry.active && rand.int_max(4) == 0 {
-					journal_drop(c, &entry)
+			reached := c.tx_lo
+			kept := 0
+
+			for &entry, i in journal(c) {
+				if rand.int_max(4) == 0 {
+					entry.active = false
+					reached = c.tx_lo + i + 1
+				} else {
+					expected[kept] = entry
+					kept += 1
 				}
 			}
 
-			journal_trim(c)
+			resize(&expected, kept)
+			journal_close(c, reached)
 		}
 
-		if c.tx_order_n < n_before && c.tx_used > 0 {
-			squeezed += 1
-		}
-
-		lo, n := c.tx_order_lo, c.tx_order_n
-		ok := lo <= n && n <= TX_ORDER
-		ok = ok && (lo == n || journal_order_live(c, lo))
-		live := 0
-
-		for k in lo ..< n {
-			ok = ok && (k == lo || c.tx_order_pn[k - 1] <= c.tx_order_pn[k])
-			live += 1 if journal_order_live(c, k) else 0
-		}
-
-		if !ok || live != c.tx_used {
-			testing.expectf(t, false, "step %d: order [%d, %d), %d live of %d", step, lo, n, live, c.tx_used)
+		if !testing.expectf(t, slice.equal(journal(c), expected[:]), "step %d", step) {
 			return
 		}
 	}
 
-	testing.expect(t, squeezed > 0, "the order never filled")
+	testing.expect(t, moved > 100, "the journal seldom reached its end")
 	journal_clear(c)
-	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0)
 }
 
 @(test)
@@ -2012,7 +2015,7 @@ send_ack_moves_the_frontier_and_counts_what_is_acknowledged_above_it :: proc(t: 
 
 	testing.expect_value(t, send_ack(c, b, 0, 130), 130)
 	testing.expect(t, b.send_base == 130 && b.n == 126 && b.sent == 126 && b.send_acked == 0)
-	testing.expect_value(t, b.held[.Send], 1)
+	testing.expect_value(t, int(b.held[.Send]), 1)
 	testing.expect_value(t, win_count(c, b, .Send, .Acked, 130, 126), 0)
 
 	testing.expect_value(t, send_ack(c, b, 200, 20), 20)
@@ -2070,7 +2073,6 @@ acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	b.n = 200
 	b.sent = 200
 	b.reset = true
-	b.reset_final = 200
 	testing.expect(t, record_tx(c, {pn = 0, id = 0, offset = 0, n = 100}))
 	testing.expect(t, record_tx(c, {pn = 1, id = 0, offset = 100, n = 100}))
 	testing.expect(t, record_tx(c, {pn = 2, id = 0, offset = 200, reset = true}))
@@ -2086,27 +2088,25 @@ acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	ack_range_add(&ack, 2, 2)
 	acknowledge_tx(c, ack)
 	testing.expect(t, b.reset_acked && b.send_base == 200 && b.n == 0 && b.send_acked == 0)
-	testing.expect_value(t, b.held[.Send], 0)
+	testing.expect_value(t, int(b.held[.Send]), 0)
 
 	ack = { ack = true }
 	ack_range_add(&ack, 0, 0)
 	acknowledge_tx(c, ack)
 	testing.expect(t, b.send_base == 200 && b.n == 0 && b.send_acked == 0)
-	testing.expect_value(t, c.tx_used, 0)
+	testing.expect_value(t, len(journal(c)), 0)
 }
 
-journal_order_valid :: proc(c: ^Connection) -> bool {
-	lo, n := c.tx_order_lo, c.tx_order_n
-	ok := lo <= n && n <= TX_ORDER
-	ok = ok && (lo == n || journal_order_live(c, lo))
-	live := 0
+journal_in_order :: proc(c: ^Connection) -> bool {
+	entries := journal(c)
 
-	for k in lo ..< n {
-		ok = ok && (k == lo || c.tx_order_pn[k - 1] <= c.tx_order_pn[k])
-		live += 1 if journal_order_live(c, k) else 0
+	for entry, i in entries {
+		if !entry.active || i > 0 && entries[i - 1].pn > entry.pn {
+			return false
+		}
 	}
 
-	return ok && live == c.tx_used
+	return true
 }
 
 journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
@@ -2124,18 +2124,18 @@ journal_acknowledge_every_other :: proc(c: ^Connection) {
 		}
 
 		for &entry in journal(c) {
-			if entry.active && entry.pn == p.number {
-				journal_drop(c, &entry)
+			if entry.pn == p.number {
+				entry.active = false
 			}
 		}
 
 		p = {}
 	}
 
-	journal_trim(c)
+	journal_close(c, c.tx_end)
 }
 
-journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64) {
+journal_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64) {
 	for slot in 0 ..< CONNECTION_PACKETS {
 		journal_send_held(t, c, slot, next)
 		next += 1
@@ -2152,19 +2152,18 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 		}
 	}
 
-	testing.expect_value(t, c.tx_order_n, TX_ORDER)
-	testing.expect_value(t, c.tx_used, len(c.tx))
-	testing.expect(t, journal_order_valid(c))
+	testing.expect_value(t, len(journal(c)), len(c.tx))
+	testing.expect(t, journal_in_order(c))
 	return next
 }
 
 @(test)
-journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
+journal_retry_finds_lost_entries_in_a_full_journal :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
 	defer test_flight_give(c)
-	next := journal_order_full_fixture(t, c)
+	next := journal_full_fixture(t, c)
 	lost: [8]u64
 	n := 0
 
@@ -2181,25 +2180,21 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c.done_sent = true
 	journal_lost(c, lost[:])
 	testing.expect(t, !c.done_sent)
-	testing.expect_value(t, c.tx_used, len(c.tx) - len(lost) * JOURNAL_PACKET_FRAMES)
-	testing.expect_value(t, c.tx_order_n, TX_ORDER)
-	testing.expect(t, journal_order_valid(c))
+	testing.expect_value(t, len(journal(c)), len(c.tx) - len(lost) * JOURNAL_PACKET_FRAMES)
+	testing.expect(t, journal_in_order(c))
 
 	for &p in c.flight.app_pkts[CONNECTION_PACKETS - 8:] {
 		p = {}
 	}
 
 	sync_tx(c)
-	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
-	testing.expect_value(t, c.tx_order_n, TX_ORDER)
-	testing.expect(t, journal_order_valid(c))
+	testing.expect_value(t, len(journal(c)), len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
+	testing.expect(t, journal_in_order(c))
 	testing.expect_value(t, journal_unheld(c), 0)
 	journal_lost(c, []u64{lost[0], next + 10})
-	testing.expect_value(t, c.tx_used, len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
+	testing.expect_value(t, len(journal(c)), len(c.tx) - 16 * JOURNAL_PACKET_FRAMES)
 	journal_send_held(t, c, 0, next)
-	testing.expect_value(t, c.tx_order_lo, 0)
-	testing.expect_value(t, c.tx_order_n, c.tx_used)
-	testing.expect(t, journal_order_valid(c))
+	testing.expect(t, journal_in_order(c))
 }
 
 @(test)
@@ -2210,12 +2205,11 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	defer test_flight_give(c)
 	c.model.initialized = true
 	c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
-	next := journal_order_full_fixture(t, c)
+	next := journal_full_fixture(t, c)
 	order_injected(&c.model, int(Space.Application))
 	testing.expect_value(t, recovery_reject_early_packets(&c.model), Recovery_Error.None)
 	journal_clear(c)
-	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
-	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0)
 
 	for p in c.flight.app_pkts {
 		testing.expect(t, !p.active)
@@ -2228,10 +2222,10 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	ack_range_add(&parsed, 0, next - 1)
 	acknowledge_tx(c, parsed)
 	journal_lost(c, []u64{0, next - 1})
-	testing.expect_value(t, c.tx_used, 0)
+	testing.expect_value(t, len(journal(c)), 0)
 	journal_send_held(t, c, 0, next)
-	testing.expect_value(t, c.tx_order_n, JOURNAL_PACKET_FRAMES)
-	testing.expect(t, journal_order_valid(c))
+	testing.expect_value(t, len(journal(c)), JOURNAL_PACKET_FRAMES)
+	testing.expect(t, journal_in_order(c))
 }
 
 @(test)
@@ -2443,52 +2437,6 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-journal_bits_follow_the_entries :: proc(t: ^testing.T) {
-	c := new(Connection)
-	defer free(c)
-	testing.expect(t, test_flight_take(c))
-	defer test_flight_give(c)
-	seed := u64(0x9e3779b97f4a7c15)
-	pn := u64(0)
-
-	for step in 0 ..< 5_000 {
-		seed = seed * 6364136223846793005 + 1442695040888963407
-		roll := seed >> 33
-
-		if roll % 3 != 0 && c.tx_used < len(c.tx) {
-			expected := -1
-			for e, i in c.tx {
-				if !e.active {
-					expected = i
-					break
-				}
-			}
-			testing.expect(t, record_tx(c, {pn = pn}))
-			if !testing.expectf(t, c.tx[expected].active && c.tx[expected].pn == pn, "step %d: not entry %d", step, expected) {
-				return
-			}
-			pn += 1
-		} else if c.tx_used > 0 {
-			at := int(roll / 3) % len(c.tx)
-			for !c.tx[at].active {
-				at = (at + 1) % len(c.tx)
-			}
-			journal_drop(c, &c.tx[at])
-		}
-
-		for e, i in c.tx {
-			bit := c.tx_active[i / 64] & (u64(1) << uint(i % 64)) != 0
-			if !testing.expectf(t, bit == e.active, "step %d: entry %d", step, i) {
-				return
-			}
-		}
-	}
-
-	journal_clear(c)
-	testing.expect(t, c.tx_active == {}, "a bit left by journal_clear")
-}
-
 Store_Fixture :: struct {
 	blocks, pages:             budget.Block_Pool,
 	region, pages_region, own: []u8,
@@ -2562,7 +2510,7 @@ stream_tables_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
 	for d in Direction {
 		b := &c.bufs[3]
 		b^ = { used = true }
-		base, _ := &b.recv_base, &b.recv_head
+		base := &b.recv_base
 
 		if d == .Send {
 			base = &b.send_base
@@ -2586,7 +2534,7 @@ stream_tables_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
 		testing.expect_value(t, win_need(c, b, d, 6 * POOL_BLOCK, 7 * POOL_BLOCK), 2)
 		testing.expect(t, win_reserve(c, b, d, 6 * POOL_BLOCK, 7 * POOL_BLOCK))
 		testing.expect(t, b.table[d] != nil && b.near[d] == {}, "the fifth needs one")
-		testing.expect_value(t, b.held[d], 5)
+		testing.expect_value(t, int(b.held[d]), 5)
 		testing.expect_value(t, budget.block_pool_out(&f.blocks), 6)
 		testing.expect_value(t, c.streams.held[d], 6)
 		got: [2 * POOL_BLOCK - 100]u8

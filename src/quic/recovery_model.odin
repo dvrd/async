@@ -75,9 +75,9 @@ Recovery_Packet :: struct {
 	path_epoch:     u64,
 	number:         u64,
 	sent_at:        i64,
-	sent_bytes:     int,
 	acked_after_at: i64,
 	path:           u32,
+	sent_bytes:     u16,
 	ecn_mark:       u8,
 	active:         bool,
 	ack_eliciting:  bool,
@@ -88,23 +88,27 @@ Recovery_Packet :: struct {
 	off_network:    bool,
 }
 
+#assert(size_of(Recovery_Packet) == 48)
+
 Recovery_Stream :: struct {
-	id:                           u64,
-	max_send:                     u64,
-	next_offset:                  u64,
-	acked:                        u64,
-	recv_max:                     u64,
-	recv_got:                     u64,
-	recv_final:                   u64,
-	recv_highest:                 u64,
-	consumed:                     u64,
-	retained:                     int,
-	send_retained, recv_retained: int,
-	active:                       bool,
-	send:                         Recovery_Send_State,
-	recv:                         Recovery_Recv_State,
-	fin_sent, fin_acked:          bool,
-	recv_fin:                     bool,
+	id:                  u64,
+	next_offset:         u64,
+	recv_max:            u64,
+	recv_got:            u64,
+	recv_final:          u64,
+	recv_highest:        u64,
+	consumed:            u64,
+	using retained:      Recovery_Retained,
+	active:              bool,
+	send:                Recovery_Send_State,
+	recv:                Recovery_Recv_State,
+	fin_sent, fin_acked: bool,
+	recv_fin:            bool,
+}
+
+Recovery_Retained :: bit_field u64 {
+	send_retained: int | 32,
+	recv_retained: int | 32,
 }
 
 Recovery_Space_State :: struct {
@@ -440,23 +444,18 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 		}
 
 		for p in m.packets[space] {
-			if p.active {
-				live += 1
-				if p.sent_bytes < 0 {
-					return false
-				}
-			}
+			live += 1 if p.active else 0
 		}
 	}
 
 	for slot in 0 ..< stream_slots(m) {
 		if s := stream_at(m, slot); s.active {
 			streams += 1
-			if s.retained < 0 {
+			if s.send_retained < 0 || s.recv_retained < 0 {
 				return false
 			}
 
-			retained += s.retained
+			retained += s.send_retained + s.recv_retained
 		}
 	}
 

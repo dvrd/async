@@ -882,7 +882,7 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 	c.model.bytes_in_flight = 0
 	for packet in c.model.packets[2] {
 		if packet.active && packet.in_flight && packet.path == c.model.path {
-			c.model.bytes_in_flight += packet.sent_bytes
+			c.model.bytes_in_flight += int(packet.sent_bytes)
 		}
 	}
 
@@ -1037,7 +1037,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			   packet.in_flight &&
 			   packet.path == u32(i + 1) &&
 			   packet.path_epoch == c.model.path_epoch {
-				c.model.bytes_in_flight += packet.sent_bytes
+				c.model.bytes_in_flight += int(packet.sent_bytes)
 			}
 		}
 

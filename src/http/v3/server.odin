@@ -999,7 +999,6 @@ Live :: struct {
 	peer_active_cid:                                           u64,
 	enc:                                                       Encoder,
 	dec:                                                       Decoder,
-	refs:                                                      [4]Section_Ref,
 	ends:                                                      Endpoint_Streams,
 	control:                                                   Out_Stream,
 	encoder:                                                   Out_Stream,

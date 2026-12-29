@@ -1390,7 +1390,7 @@ conn_reset_ack_reclaims_retained_send_window :: proc(t: ^testing.T) {
 			found = true
 			testing.expect(t, b.reset_acked)
 			testing.expect_value(t, b.n, 0)
-			testing.expect_value(t, b.send_base, b.reset_final)
+			testing.expect_value(t, b.send_base, 3)
 		}
 	}
 	testing.expect(t, found)
@@ -2333,7 +2333,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	held := false
 
 	for tx in quic.journal(p.client) {
-		held = held || tx.active && tx.pn == 0 && tx.n == 4
+		held = held || tx.pn == 0 && tx.n == 4
 	}
 
 	testing.expect(t, held, "a Handshake ACK acknowledged an application packet")
@@ -4116,7 +4116,7 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 
 	shared_pn :: proc(c: ^quic.Connection) -> (pn: u64, frames: int) {
 		for tx in quic.journal(c) {
-			if tx.active && tx.pn >= pn {
+			if tx.pn >= pn {
 				if tx.pn > pn {
 					frames = 0
 				}
@@ -4184,10 +4184,7 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 		testing.expectf(t, b == nil || b.fin_acked && b.n == 0, "stream %d: not acknowledged", id)
 	}
 
-	for tx in quic.journal(p.client) {
-		testing.expect(t, !tx.active, "the journal still holds a frame")
-	}
-
+	testing.expect_value(t, len(quic.journal(p.client)), 0)
 	testing.expect(t, p.client.flight == nil, "the acknowledged flight was given back")
 }
 
@@ -4215,8 +4212,8 @@ conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
 	assert(se == .None)
 	frames := 0
 
-	for tx in p.client.tx {
-		frames += int(tx.active && tx.fin && tx.n == 0)
+	for tx in quic.journal(p.client) {
+		frames += int(tx.fin && tx.n == 0)
 	}
 
 	testing.expect_value(t, frames, len(ids))
@@ -4309,10 +4306,10 @@ conn_packet_carries_eight_streams :: proc(t: ^testing.T) {
 		testing.expect(t, n == len(body) && e == .None)
 	}
 
-	used := p.client.tx_used
+	used := len(quic.journal(p.client))
 	sent, e := post(p, p.client, {drop = true})
 	testing.expect(t, sent > 0 && e == .None)
-	testing.expect_value(t, p.client.tx_used - used, 8)
+	testing.expect_value(t, len(quic.journal(p.client)) - used, 8)
 	waiting := 0
 
 	for s in 0 ..< STREAMS {
@@ -4351,13 +4348,13 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 64 {
-			free := quic.TX_FRAMES - p.client.tx_used
-			used := p.client.tx_used
+			free := quic.TX_FRAMES - len(quic.journal(p.client))
+			used := len(quic.journal(p.client))
 			sent, e := post(p, p.client, {drop = true})
 			testing.expect(t, e == .None || e == .Congestion)
-			recorded := p.client.tx_used - used
+			recorded := len(quic.journal(p.client)) - used
 			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
-			full = full || p.client.tx_used == quic.TX_FRAMES
+			full = full || len(quic.journal(p.client)) == quic.TX_FRAMES
 			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
 
 			if sent == 0 {
@@ -4526,12 +4523,12 @@ conn_limits_ride_in_the_stream_packet :: proc(t: ^testing.T) {
 
 	p.server.max_streams_dirty[0] = true
 	p.server.max_data_dirty = true
-	tx := p.server.tx_used
+	tx := len(quic.journal(p.server))
 	sent, e := post(p, p.server, {})
 	testing.expect(t, sent > 0 && e == .None)
 	testing.expect(t, p.server.max_streams_dirty == {}, "the limit waits for a packet of its own")
 	testing.expect(t, !p.server.max_data_dirty, "MAX_DATA waits for a packet of its own")
-	testing.expect_value(t, p.server.tx_used - tx, STREAMS + 1)
+	testing.expect_value(t, len(quic.journal(p.server)) - tx, STREAMS + 1)
 
 	for s in 0 ..< STREAMS {
 		b := quic.find_buf(p.server, u64(4 * s))
