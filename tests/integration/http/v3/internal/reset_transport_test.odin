@@ -165,10 +165,18 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	}
 
 	lane := pool.slots[0].client
-	for flushed := time.tick_now(); time.tick_since(flushed) < 200 * time.Millisecond; {
+	settled := false
+	for began := time.tick_now(); !settled && time.tick_since(began) < E2E_EXCHANGE_WAIT; {
 		_ = client_pump(lane)
-		thread.yield()
+		_, unacknowledged := quic.ack_eliciting_oldest(&lane.transport)
+		owed := lane.transport.model.ack_pending[int(quic.Space.Application)]
+		if unacknowledged || owed || batch_test_queued_units(lane.socket) > 0 {
+			time.sleep(time.Millisecond)
+			continue
+		}
+		settled = h3_test_wait_read(&server.steps, server.listener.socket) && batch_test_queued_units(lane.socket) == 0
 	}
+	testing.expect(t, settled, "nothing is in flight between the lane and the server")
 	sync.atomic_store(&server.forget, true)
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
@@ -459,4 +467,49 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 	testing.expect_value(t, string(body[:n]), "reset-owned")
 	testing.expect_value(t, server.calls, 1)
 	testing.expect_value(t, server.releases, 1)
+}
+
+@(test)
+h3_listener_reserves_reset_leases_for_its_connections :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	secrets: quic.Reset_Secrets
+	key: [32]u8
+
+	for &value, i in key {
+		value = u8(i + 1)
+	}
+
+	assert(quic.reset_secrets_init(&secrets, key[:], 57, {}, reset_wall_now()) == .None)
+	server := new(Reset_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		reset                = &secrets,
+		max_connections      = 100,
+	}
+
+	_, ok := listener_listen(&server.listener)
+	assert(ok)
+	wanted := 100 * (quic.CID_SLOTS + 1)
+	testing.expect_value(t, secrets._reserved, wanted)
+	leases := make([]quic.Reset_CID_Lease, wanted)
+	defer delete(leases)
+	cid: [16]u8
+
+	for &lease in leases {
+		e: quic.Reset_Error
+		lease, e = quic.reset_cid_issue(&secrets, cid[:], reset_wall_now())
+		testing.expect_value(t, e, quic.Reset_Error.None)
+	}
+
+	for &lease in leases {
+		testing.expect_value(t, quic.reset_cid_release(&secrets, &lease, reset_wall_now()), quic.Reset_Error.None)
+	}
+
+	listener_close(&server.listener)
+	testing.expect_value(t, secrets._reserved, 0)
+	testing.expect_value(t, quic.reset_secrets_destroy(&secrets), quic.Reset_Error.None)
 }

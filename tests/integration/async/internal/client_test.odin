@@ -753,21 +753,13 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 		sync.atomic_add(&s.calls, 1)
 		r.user_data = rawptr(uintptr(1))
 	}
-	live: ^http3.Live
-	for p in s.listener.peers {
-		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(http3.Live) {
-			live = http3.live_of(p)
-		}
-	}
-	if live == nil {
-		return .Failed
-	}
+	live := r.live
 	if s.first == nil {
 		s.first = live
 		goaway: [16]u8
 		n, e, _ := http3.goaway_encode(goaway[:], .Client, 0)
 		assert(e == nil)
-		live.control.n += copy(live.control.data[live.control.n:], goaway[:n])
+		live.control.n += copy(http3.out_free(&live.control), goaway[:n])
 	}
 	if live == s.first {
 		return .Pending

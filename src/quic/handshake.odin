@@ -38,44 +38,49 @@ Handshake :: struct {
 	have_initial:           bool,
 	have_handshake:         bool,
 	have_one_rtt:           bool,
-	initial:                Initial_Key_Pair,
-	handshake_read:         Packet_Keys,
-	handshake_write:        Packet_Keys,
+	using levels:           ^Handshake_Levels,
 	one_rtt_read:           Packet_Keys,
 	one_rtt_write:          Packet_Keys,
-	zero_rtt_write:         Packet_Keys,
-	zero_rtt_read:          Packet_Keys,
+	zero_rtt:               Packet_Keys,
 	resumption_master:      [32]u8,
 	have_resumption_master: bool,
 	early_accepted:         bool,
 	resumed:                bool,
 	peer_not_after:         time.Time,
 	have_zero_rtt:          bool,
-	handshake_secret:       [32]u8,
-	client_finished:        [tls.FINISHED_MESSAGE_SIZE]u8,
 	client_finished_len:    int,
 	client_auth_flight:     []u8,
 	client_auth_allocator:  mem.Allocator,
-	crypto:                 [3]Crypto_Reassembly,
 	largest_pn:             [3]u64,
 	have_largest:           [3]bool,
 	local_parameters:       []u8,
 	retry_transcript:       []u8,
 }
 
+Handshake_Levels :: struct {
+	initial:          Initial_Key_Pair,
+	handshake_read:   Packet_Keys,
+	handshake_write:  Packet_Keys,
+	handshake_secret: [32]u8,
+	client_finished:  [tls.FINISHED_MESSAGE_SIZE]u8,
+	crypto:           [3]Crypto_Reassembly,
+}
+
 handshake_init :: proc(
 	h: ^Handshake,
+	levels: ^Handshake_Levels,
 	role: Role,
 	alpn: []string,
 	initial_crypto, handshake_crypto, one_rtt_crypto: []u8,
 	coverage: [3][]u8 = {},
 ) -> Session_Error {
-	if h == nil {
+	if h == nil || levels == nil {
 		return .Invalid_State
 	}
 
 	handshake_release_client_flight(h)
-	h^ = {}
+	levels^ = {}
+	h^ = { levels = levels }
 	h.failed = true
 	if role != .Client && role != .Server {
 		return .Invalid_State
@@ -102,31 +107,55 @@ handshake_init :: proc(
 	return .None
 }
 
+Handshake_Saved :: struct {
+	handshake: Handshake,
+	levels:    Handshake_Levels,
+}
+
+handshake_save :: proc(saved: ^Handshake_Saved, h: ^Handshake) {
+	saved.handshake.levels = &saved.levels
+	handshake_copy(&saved.handshake, h)
+}
+
+handshake_copy :: proc(dst, src: ^Handshake) {
+	levels := dst.levels
+	assert(levels != nil && src.levels != nil && levels != src.levels)
+	levels^ = src.levels^
+	dst^ = src^
+	dst.levels = levels
+}
+
+handshake_levels_clear :: proc(levels: ^Handshake_Levels) {
+	for &reassembly in levels.crypto {
+		crypto_reassembly_discard(&reassembly)
+	}
+
+	initial_key_pair_clear(&levels.initial)
+	packet_keys_clear(&levels.handshake_read)
+	packet_keys_clear(&levels.handshake_write)
+	crypto.zero_explicit(&levels.handshake_secret, size_of(levels.handshake_secret))
+	crypto.zero_explicit(&levels.client_finished, size_of(levels.client_finished))
+}
+
 handshake_fail :: proc(h: ^Handshake) {
 	if h == nil {
 		return
 	}
 
-	initial_key_pair_clear(&h.initial)
-	packet_keys_clear(&h.handshake_read)
-	packet_keys_clear(&h.handshake_write)
+	if h.levels != nil {
+		handshake_levels_clear(h.levels)
+	}
+
 	packet_keys_clear(&h.one_rtt_read)
 	packet_keys_clear(&h.one_rtt_write)
-	packet_keys_clear(&h.zero_rtt_write)
-	packet_keys_clear(&h.zero_rtt_read)
+	packet_keys_clear(&h.zero_rtt)
 	crypto.zero_explicit(&h.resumption_master, size_of(h.resumption_master))
 	h.have_resumption_master = false
 	h.have_zero_rtt = false
 	h.early_accepted = false
 	h.resumed = false
-	crypto.zero_explicit(&h.handshake_secret, size_of(h.handshake_secret))
 	handshake_release_client_flight(h)
-	crypto.zero_explicit(&h.client_finished, size_of(h.client_finished))
 	h.client_finished_len = 0
-	for i in 0 ..< 3 {
-		crypto_reassembly_discard(&h.crypto[i])
-	}
-
 	h.have_initial = false
 	h.have_handshake = false
 	h.have_one_rtt = false
@@ -169,18 +198,18 @@ handshake_install_zero_rtt :: proc(
 	}
 
 	if packet_keys_set_aes(
-		&h.zero_rtt_write,
+		&h.zero_rtt,
 		keys.key[:],
 		keys.iv[:],
 		keys.hp[:],
 		keys.secret[:],
 		false,
 	) != .None {
-		packet_keys_clear(&h.zero_rtt_write)
+		packet_keys_clear(&h.zero_rtt)
 		return .Invalid_State
 	}
 
-	h.zero_rtt_write.zero_rtt = true
+	h.zero_rtt.zero_rtt = true
 	h.have_zero_rtt = true
 	return .None
 }
@@ -404,8 +433,11 @@ handshake_discard_initial :: proc(h: ^Handshake) -> Session_Error {
 		return .Discarded
 	}
 
-	initial_key_pair_clear(&h.initial)
-	crypto_reassembly_discard(&h.crypto[int(Encryption_Level.Initial)])
+	if h.levels != nil {
+		initial_key_pair_clear(&h.initial)
+		crypto_reassembly_discard(&h.crypto[int(Encryption_Level.Initial)])
+	}
+
 	h.have_initial = false
 	h.initial_discarded = true
 	h.largest_pn[int(Encryption_Level.Initial)] = 0
@@ -418,10 +450,13 @@ handshake_discard_handshake_keys :: proc(h: ^Handshake) -> Session_Error {
 		return .Discarded
 	}
 
-	packet_keys_clear(&h.handshake_read)
-	packet_keys_clear(&h.handshake_write)
-	crypto.zero_explicit(&h.handshake_secret, size_of(h.handshake_secret))
-	crypto_reassembly_discard(&h.crypto[int(Encryption_Level.Handshake)])
+	if h.levels != nil {
+		packet_keys_clear(&h.handshake_read)
+		packet_keys_clear(&h.handshake_write)
+		crypto.zero_explicit(&h.handshake_secret, size_of(h.handshake_secret))
+		crypto_reassembly_discard(&h.crypto[int(Encryption_Level.Handshake)])
+	}
+
 	h.have_handshake = false
 	h.handshake_discarded = true
 	h.largest_pn[int(Encryption_Level.Handshake)] = 0
@@ -433,6 +468,13 @@ handshake_discard_handshake_keys :: proc(h: ^Handshake) -> Session_Error {
 	}
 
 	return .None
+}
+
+handshake_server_confirm :: proc(h: ^Handshake) {
+	assert(h.role == .Server)
+	_ = handshake_discard_initial(h)
+	_ = handshake_discard_handshake_keys(h)
+	h.levels = nil
 }
 
 handshake_release_client_flight :: proc(h: ^Handshake) {
@@ -519,6 +561,7 @@ handshake_ingest_crypto :: proc(
 		return .Discarded
 	}
 
+	assert(h.levels != nil)
 	e := crypto_reassembly_write(&h.crypto[int(level)], offset, data)
 
 	if e == .Cap_Overflow || e == .Overlap_Mismatch || e == .Span_Exhausted {
@@ -570,7 +613,7 @@ handshake_reconstruct_pn :: proc(
 }
 
 handshake_crypto_bytes :: proc(h: ^Handshake, level: Encryption_Level) -> ([]u8, Crypto_Error) {
-	if h == nil || h.failed {
+	if h == nil || h.failed || h.levels == nil {
 		return nil, .Discarded
 	}
 
@@ -857,7 +900,6 @@ Crypto_Reassembly :: struct {
 	buf:                                    []u8,
 	span_count, contiguous, received_bytes: int,
 	discarded:                              bool,
-	released:                               bool,
 	_external_coverage:                     []u8,
 	_inline_coverage:                       [CRYPTO_INLINE_COVERAGE_BYTES]u8,
 }
@@ -1113,7 +1155,7 @@ handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> 
 	if h.failed { return .Invalid_State }
 	if h.role != .Server { return .Invalid_State }
 	if len(traffic_secret) != 32 { return .Invalid_State }
-	if h.zero_rtt_read.initialized { return .Invalid_State }
+	if h.zero_rtt.initialized { return .Invalid_State }
 
 	secret: [32]u8
 	copy(secret[:], traffic_secret)
@@ -1125,7 +1167,7 @@ handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> 
 	}
 
 	if packet_keys_set_aes(
-		&h.zero_rtt_read,
+		&h.zero_rtt,
 		keys.key[:],
 		keys.iv[:],
 		keys.hp[:],
@@ -1135,15 +1177,14 @@ handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> 
 		return .Invalid_State
 	}
 
-	h.zero_rtt_read.zero_rtt = true
+	h.zero_rtt.zero_rtt = true
 	h.have_zero_rtt = true
 	return .None
 }
 
 handshake_discard_zero_rtt :: proc(h: ^Handshake) {
 	if h != nil {
-		packet_keys_clear(&h.zero_rtt_write)
-		packet_keys_clear(&h.zero_rtt_read)
+		packet_keys_clear(&h.zero_rtt)
 		h.have_zero_rtt = false
 	}
 }
@@ -1156,7 +1197,7 @@ handshake_zero_rtt_header_protection_apply :: proc(
 		return .Invalid_Keys
 	}
 
-	return header_protection_apply(packet, &h.zero_rtt_write, .Zero_RTT)
+	return header_protection_apply(packet, &h.zero_rtt, .Zero_RTT)
 }
 
 handshake_zero_rtt_header_protection_remove :: proc(
@@ -1167,7 +1208,7 @@ handshake_zero_rtt_header_protection_remove :: proc(
 		return .Invalid_Keys
 	}
 
-	return header_protection_remove(packet, &h.zero_rtt_read, .Zero_RTT)
+	return header_protection_remove(packet, &h.zero_rtt, .Zero_RTT)
 }
 
 handshake_zero_rtt_payload_seal :: proc(
@@ -1181,7 +1222,7 @@ handshake_zero_rtt_payload_seal :: proc(
 		return 0, .Invalid_Keys
 	}
 
-	return payload_seal(dst, header, plain, &h.zero_rtt_write, pn)
+	return payload_seal(dst, header, plain, &h.zero_rtt, pn)
 }
 
 handshake_zero_rtt_payload_open :: proc(
@@ -1195,7 +1236,7 @@ handshake_zero_rtt_payload_open :: proc(
 		return 0, .Invalid_Keys
 	}
 
-	return payload_open(dst, header, cipher, &h.zero_rtt_read, pn)
+	return payload_open(dst, header, cipher, &h.zero_rtt, pn)
 }
 
 handshake_remember_ticket :: proc(

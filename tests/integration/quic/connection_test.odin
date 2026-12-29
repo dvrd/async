@@ -261,6 +261,8 @@ Pair :: struct {
 	payloads:       []u8,
 	timers:         []sim.Timer_Slot,
 	flight:         ^Flight,
+	keys:           quic.Key_Cache,
+	key_slots:      [2]quic.Key_Slot,
 }
 
 open_pair :: proc(
@@ -270,11 +272,20 @@ open_pair :: proc(
 	windows: quic.Stream_Windows = {},
 	raise_stream_limits := false,
 	zero_client_cid := false,
+	server_windows: ^quic.Stream_Windows = nil,
+	server_streams := [2]u64{},
+	server_most := quic.Credit_Limits{},
+	server_refused: ^u64 = nil,
 ) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
 	p.client = new(quic.Connection)
 	p.server = new(quic.Connection)
+
+	for &slot in p.key_slots {
+		quic.key_cache_add(&p.keys, &slot)
+	}
+
 	local_storage := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
 	local := local_storage[:0] if zero_client_cid else local_storage[:]
@@ -292,6 +303,7 @@ open_pair :: proc(
 				raise_stream_limits = raise_stream_limits,
 				max_datagram = 1200,
 				full_size = full_size,
+				keys = &p.keys,
 			},
 		),
 		.None,
@@ -306,10 +318,14 @@ open_pair :: proc(
 				peer_cid = local[:],
 				material = material_of(p.flight),
 				limits = limits,
-				windows = windows,
+				windows = windows if server_windows == nil else server_windows^,
 				raise_stream_limits = raise_stream_limits,
+				recv_streams = server_streams,
+				most = server_most,
+				refused_packets = server_refused,
 				max_datagram = 1200,
 				full_size = full_size,
+				keys = &p.keys,
 			},
 		),
 		.None,
@@ -391,7 +407,9 @@ deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
 }
 
 settle :: proc(t: ^testing.T, p: ^Pair) {
-	sent_ok :: proc(e: quic.Connection_Error) -> bool {return e == .None || e == .Congestion}
+	sent_ok :: proc(e: quic.Connection_Error) -> bool {
+		return e == .None || e == .Congestion || e == .Capacity
+	}
 	for _ in 0 ..< 256 {
 		if quic.established(p.client) && quic.established(p.server) && p.link.stats.packets == 0 {
 			cn, ce := post(p, p.client, {})
@@ -418,6 +436,13 @@ settle :: proc(t: ^testing.T, p: ^Pair) {
 		}
 	}
 	testing.expect(t, false, "settle")
+}
+
+flight_earn :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection) {
+	testing.expect_value(t, quic.queue_ping(c), quic.Connection_Error.None)
+	settle(t, p)
+	testing.expect(t, quic.flight_earned(c), "an acknowledged PING earned no flight")
+	testing.expect(t, c.flight == nil)
 }
 
 pace :: proc(p: ^Pair) -> bool {
@@ -833,10 +858,14 @@ peer_started_key_update_updates_both_directions :: proc(t: ^testing.T) {
 	key_update_exchange(t, p, 0, 1)
 }
 
-ciphers_wiped :: proc(c: ^quic.Connection) -> bool {
-	bytes_of := (cast([^]u8)&c.ciphers)[:size_of(c.ciphers)]
+key_slots_wiped :: proc(p: ^Pair) -> bool {
+	for &slot in p.key_slots {
+		if slot.holder != nil || !mem.check_zero(mem.ptr_to_bytes(&slot.ciphers)) {
+			return false
+		}
+	}
 
-	return crypto.is_zero_constant_time(bytes_of) == 1
+	return true
 }
 
 @(test)
@@ -845,10 +874,11 @@ established_packets_key_no_aes :: proc(t: ^testing.T) {
 	stale := quic.aes_stale_keyings
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
-	testing.expect(t, ciphers_wiped(p.client) && ciphers_wiped(p.server))
+	testing.expect(t, key_slots_wiped(p), "a connection holds keys before its first packet")
 	settle(t, p)
-	testing.expect(t, p.client.ciphers.read.keyed && p.server.ciphers.write.keyed)
-	testing.expect(t, p.client.ciphers.read_generations.has_next)
+	client, server := quic.ciphers_held(p.client), quic.ciphers_held(p.server)
+	testing.expect(t, client != nil && client.read.keyed && client.read_generations.has_next)
+	testing.expect(t, server != nil && server.write.keyed)
 	before := quic.aes_keyings
 	key_update_exchange(t, p, 0, 1)
 	testing.expect_value(t, quic.aes_keyings - before, 0)
@@ -857,12 +887,41 @@ established_packets_key_no_aes :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.aes_keyings - before, 2 * 2 + 2)
 	before = quic.aes_keyings
 	key_update_exchange(t, p, 4, 5)
+	testing.expect(t, client.read_generations.has_previous && server.read_generations.has_previous)
+	p.link.now += 5000
+	key_update_exchange(t, p, 8, 9)
 	testing.expect_value(t, quic.aes_keyings - before, 0)
+	testing.expect(t, !client.read_generations.has_previous && !server.read_generations.has_previous)
+	testing.expect(t, mem.check_zero(mem.ptr_to_bytes(&server.read_generations.previous)))
 	testing.expect_value(t, quic.aes_stale_keyings, stale)
 	quic.cancel(p.client)
-	testing.expect(t, ciphers_wiped(p.client))
+	testing.expect(t, quic.ciphers_held(p.client) == nil && quic.ciphers_held(p.server) != nil)
 	quic.connection_destroy(p.server)
-	testing.expect(t, ciphers_wiped(p.server))
+	testing.expect(t, key_slots_wiped(p), "a connection that ended left its keys behind")
+}
+
+@(test)
+connections_that_share_one_key_slot_update_their_keys :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	stale := quic.aes_stale_keyings
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	p.keys = {}
+	quic.key_cache_add(&p.keys, &p.key_slots[0])
+	settle(t, p)
+
+	for round in u64(0) ..< 3 {
+		before := quic.aes_keyings
+		peer_key_update(t, p)
+		testing.expect(t, quic.aes_keyings - before >= 3 * 5, "the two did not take turns")
+		testing.expect(t, p.server.hs.one_rtt_read.has_prev && p.client.hs.one_rtt_read.has_prev)
+		p.link.now += 5000
+		key_update_exchange(t, p, 4 * round, 4 * round + 1)
+		testing.expect(t, !p.server.hs.one_rtt_read.has_prev && !p.client.hs.one_rtt_read.has_prev)
+	}
+
+	testing.expect_value(t, quic.aes_stale_keyings, stale)
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 }
 
 @(test)
@@ -906,6 +965,7 @@ conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) 
 	p := open_pair(t, wide_limits(), false, {send = 256 * 1024, recv = 1 << 20, allocator = context.allocator})
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	data := make([]u8, 1 << 20)
 	defer delete(data)
 	written := 0
@@ -1508,6 +1568,230 @@ conn_idle_output_preparation_is_not_successful_transmission :: proc(t: ^testing.
 	testing.expect(t, c.idle_expired && c.phase == .Closed && c.idle.last_activity == 1700 * U)
 }
 
+silent_ping :: proc(t: ^testing.T, p: ^Pair, now: i64) {
+	packet: [1200]u8
+	testing.expect_value(t, quic.queue_ping(p.client), quic.Connection_Error.None)
+	n, e := quic.pump(p.client, now, packet[:])
+	testing.expect(t, n > 0 && e == .None, "the client sent no PING")
+	testing.expect_value(t, quic.ingest(p.server, now, 1, packet[:n]), quic.Connection_Error.None)
+
+	for _ in 0 ..< 8 {
+		answer: [1200]u8
+		an, ae := quic.pump(p.server, now, answer[:])
+
+		if an == 0 || ae != .None {
+			break
+		}
+	}
+}
+
+@(test)
+conn_a_peer_that_sends_but_never_acknowledges_expires_like_a_silent_one :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	store := test_stream_store(TEST_STORE)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	_, we := quic.write(s, 1, []u8{1, 2, 3}, true)
+	testing.expect_value(t, we, quic.Connection_Error.None)
+	packet: [1200]u8
+	n, pe := quic.pump(s, start * U, packet[:])
+	testing.expect(t, n > 0 && pe == .None)
+	testing.expect(t, s.flight == nil, "a packet inside the floor took a flight")
+	testing.expect_value(t, s.model.order_n[int(quic.Space.Application)], 1)
+	deadline := (start + PERIOD) * U
+	now := start * U
+	ping_at := now + PING_EVERY * U
+	probes := 0
+	last: quic.Connection_Error
+
+	for _ in 0 ..< 64 {
+		if s.phase != .Established {
+			break
+		}
+
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.at <= deadline, "no timer by the acknowledgment deadline")
+		testing.expect(t, timer.idle == (timer.at == deadline), "the deadline is an idle timer")
+
+		if timer.at > ping_at {
+			now = ping_at
+			ping_at += PING_EVERY * U
+			silent_ping(t, p, now)
+			continue
+		}
+
+		now = max(now, timer.at)
+		tn: int
+		tn, last = quic.connection_on_timeout(s, now, packet[:])
+		probes += 1 if tn > 0 else 0
+	}
+
+	testing.expect_value(t, last, quic.Connection_Error.Closed)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, s.reason, "no acknowledgment")
+	testing.expect_value(t, now, deadline)
+	testing.expect(t, s.idle_expired, "the connection ends as an idle one does")
+	testing.expect(t, s.idle.last_activity > start * U, "the PINGs had restarted the idle timer")
+	testing.expect(t, probes >= 2, "probes went out before the connection expired")
+	testing.expect(t, s.flight == nil && p.client.flight == nil, "the floors held every packet")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+}
+
+@(test)
+conn_a_connection_that_gave_its_flight_back_expires_by_its_oldest_unacknowledged_packet :: proc(
+	t: ^testing.T,
+) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	APP :: int(quic.Space.Application)
+	store := test_stream_store(TEST_STORE)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	testing.expect(t, quic.flight_earned(s), "the acknowledged HANDSHAKE_DONE earned no flight")
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	packet: [1200]u8
+
+	for k in 0 ..= quic.FLOOR_PACKETS {
+		_, we := quic.write(s, 1, []u8{u8(k)}, false)
+		testing.expect_value(t, we, quic.Connection_Error.None)
+		n, pe := quic.pump(s, start * U, packet[:])
+		testing.expect(t, n > 0 && pe == .None)
+	}
+
+	testing.expect(t, s.flight != nil, "a packet past the floor took no flight")
+	testing.expect_value(t, s.model.order_n[APP], quic.FLOOR_PACKETS + 1)
+	deadline := (start + PERIOD) * U
+	now := start * U
+	ping_at := now + PING_EVERY * U
+	gave_back: i64
+	last: quic.Connection_Error
+
+	for _ in 0 ..< 256 {
+		if s.phase != .Established {
+			break
+		}
+
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.at <= deadline, "no timer by the acknowledgment deadline")
+
+		if timer.at > ping_at {
+			now = ping_at
+			ping_at += PING_EVERY * U
+			silent_ping(t, p, now)
+			continue
+		}
+
+		now = max(now, timer.at)
+		_, last = quic.connection_on_timeout(s, now, packet[:])
+
+		if gave_back == 0 && s.flight == nil && s.phase == .Established {
+			gave_back = now
+			testing.expect_value(t, s.model.pto_count, quic.K_PERSISTENT_CONGESTION_THRESHOLD)
+			testing.expect(t, s.model.order_n[APP] >= 1, "nothing was sent again from the floor")
+			held := s.model.packets[APP][s.model.order_slot[APP][0]]
+			testing.expect(t, held.sent_at == now, "a packet sent before the flight went back is held")
+			testing.expect(t, s.unacked_held && s.unacked_since == start * U)
+		}
+	}
+
+	testing.expect(t, gave_back > start * U && gave_back < deadline, "the flight never went back")
+	testing.expect_value(t, last, quic.Connection_Error.Closed)
+	testing.expect_value(t, s.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, s.reason, "no acknowledgment")
+	testing.expect_value(t, now, deadline)
+	testing.expect(t, s.idle.last_activity > start * U, "the PINGs had restarted the idle timer")
+	testing.expect_value(t, store.flights.spares, TEST_STREAM_FLIGHTS)
+	close_pair(p)
+}
+
+@(test)
+conn_an_idle_connection_with_nothing_outstanding_has_no_acknowledgment_deadline :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	PING_EVERY :: 300
+	store := test_stream_store(TEST_STORE)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	testing.expect(t, s.flight == nil, "nothing is outstanding")
+	_, armed := quic.ack_deadline(s)
+	testing.expect(t, !armed)
+	now := start * U
+
+	for _ in 0 ..< 3 * PERIOD / PING_EVERY {
+		now += PING_EVERY * U
+		silent_ping(t, p, now)
+		timer := quic.connection_timer(s, now)
+		testing.expect(t, timer.armed && timer.idle, "only the idle timer is armed")
+		testing.expect_value(t, timer.at, now + PERIOD * U)
+		testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+	}
+
+	close_pair(p)
+}
+
+@(test)
+conn_an_acknowledged_packet_moves_the_acknowledgment_deadline :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	PERIOD :: 1000
+	store := test_stream_store(TEST_STORE)
+	defer test_stream_store_free(store)
+	p := open_pair(t, wide_limits(), false, test_store_windows(store))
+	settle(t, p)
+	s := p.server
+	start := i64(p.link.now) + 1
+	clock: quic.Idle_State
+	assert(quic.idle_configure(&clock, PERIOD, 0, start))
+	assert(quic.configure_timing(s, clock) == .None)
+	packet: [1200]u8
+	now := start * U
+
+	for round in 0 ..< 4 {
+		_, we := quic.write(s, 1, []u8{u8(round)}, false)
+		testing.expect_value(t, we, quic.Connection_Error.None)
+		n, pe := quic.pump(s, now, packet[:])
+		testing.expect(t, n > 0 && pe == .None)
+		at, armed := quic.ack_deadline(s)
+		testing.expect(t, armed, "a packet in flight has a deadline")
+		testing.expect_value(t, at, now + PERIOD * U)
+		now += 5 * U
+		testing.expect_value(t, quic.ingest(p.client, now, 2, packet[:n]), quic.Connection_Error.None)
+		an, ae := quic.pump(p.client, now + 30 * U, packet[:])
+		testing.expect(t, an > 0 && ae == .None, "the client acknowledges")
+		now += 35 * U
+		testing.expect_value(t, quic.ingest(s, now, 1, packet[:an]), quic.Connection_Error.None)
+		_, armed = quic.ack_deadline(s)
+		testing.expect(t, !armed, "an acknowledged packet leaves no deadline")
+		now += (PERIOD - 100) * U
+		testing.expect_value(t, quic.connection_timer(s, now).idle, true)
+		testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
+	}
+
+	testing.expect(t, now > (start + 3 * PERIOD) * U)
+	close_pair(p)
+}
+
 Idle_UDP_Node :: struct {
 	connection: ^quic.Connection,
 	hold:       ^quic.Udp_Hold,
@@ -1622,6 +1906,55 @@ conn_authentication_precedes_reset_suffix_matching :: proc(t: ^testing.T) {
 	copy(p.server.migration.peer[0].token[:], packet[len(packet) - 16:])
 	testing.expect(t, quic.observe_unrouted_reset(p.server, packet))
 	testing.expect(t, quic.was_stateless_reset(p.server))
+}
+
+@(test)
+conn_a_lost_server_hello_is_sent_again :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, quic.Connection_Error.None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	lost := 0
+
+	for {
+		n, se := post(p, p.server, {drop = true})
+		if n == 0 || se != .None do break
+		lost += 1
+	}
+
+	testing.expect(t, lost > 1 && !p.client.accepted, "the ServerHello and what follows it")
+	now := us(p.link.now)
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	ends := [2]^quic.Connection{p.client, p.server}
+
+	for _ in 0 ..< 64 {
+		if quic.established(p.client) && quic.established(p.server) do break
+		sent := 0
+
+		for c, i in ends {
+			n, _ := quic.pump(c, now, packet[:])
+			sent += n
+			if n > 0 do _ = quic.ingest(ends[1 - i], now, u32(2 - i), packet[:n])
+		}
+
+		if sent > 0 do continue
+		first := 0
+		timers := [2]quic.Connection_Timer{quic.connection_timer(ends[0], now), quic.connection_timer(ends[1], now)}
+
+		if timers[1].armed && (!timers[0].armed || timers[1].at < timers[0].at) {
+			first = 1
+		}
+
+		testing.expect(t, timers[first].armed, "nobody sends again")
+		now = max(now, timers[first].at)
+		n, _ := quic.connection_on_timeout(ends[first], now, packet[:])
+		if n > 0 do _ = quic.ingest(ends[1 - first], now, u32(2 - first), packet[:n])
+	}
+
+	testing.expect(t, p.client.accepted, "the ServerHello never arrived")
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 }
 
 @(test)
@@ -1964,8 +2297,8 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	testing.expect_value(t, ce, .None)
 	testing.expect(t, p.client.model.spaces[1].next_send > 0, "the client sent no Handshake packet")
 	testing.expect_value(t, p.client.model.spaces[2].next_send, 0)
-	testing.expect(t, quic.flight_take(p.client))
-	p.client.app_pkts[0] = {
+	testing.expect(t, quic.flight_claim(p.client))
+	p.client.flight.app_pkts[0] = {
 		active      = true,
 		number      = 0,
 		stream_slot = -1,
@@ -1983,6 +2316,24 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	}
 
 	testing.expect(t, held, "a Handshake ACK acknowledged an application packet")
+}
+
+@(test)
+both_ends_erase_their_handshake_keys_once_it_is_confirmed :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Established)
+	testing.expect(t, p.client.seen_done, "the client heard that the server confirmed")
+	testing.expect(t, p.server.hs.levels == nil, "a server's connection has no use for the levels of its handshake")
+
+	for c in ([]^quic.Connection{p.server, p.client}) {
+		hs, levels := &c.hs, &c.spaces.levels
+		testing.expectf(t, hs.initial_discarded && hs.handshake_discarded, "%v kept a level", hs.role)
+		testing.expectf(t, !levels.handshake_read.initialized && !levels.handshake_write.initialized, "%v kept keys", hs.role)
+		testing.expectf(t, levels.handshake_secret == {}, "%v kept the handshake secret", hs.role)
+		testing.expectf(t, hs.one_rtt_read.initialized && hs.one_rtt_write.initialized, "%v lost its keys", hs.role)
+	}
 }
 
 @(test)
@@ -2341,7 +2692,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 		assert(e == nil)
 		assert(
 			quic.packet_keys_set_aes(
-				&client_early.zero_rtt_write,
+				&client_early.zero_rtt,
 				keys.key[:],
 				keys.iv[:],
 				keys.hp[:],
@@ -2352,7 +2703,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 		)
 		assert(
 			quic.packet_keys_set_aes(
-				&server_early.zero_rtt_read,
+				&server_early.zero_rtt,
 				keys.key[:],
 				keys.iv[:],
 				keys.hp[:],
@@ -2360,7 +2711,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 				false,
 			) ==
 			.None,
-		); client_early.zero_rtt_write.zero_rtt = true; server_early.zero_rtt_read.zero_rtt = true
+		); client_early.zero_rtt.zero_rtt = true; server_early.zero_rtt.zero_rtt = true
 		tls.quic_direction_keys_clear(&keys)
 		crypto.zero_explicit(&secret, size_of(secret))
 		limits := wide_limits()
@@ -2451,6 +2802,76 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 		quic.handshake_fail(&server_early)
 		close_pair(p)
 	}
+}
+
+@(test)
+conn_an_early_client_sends_its_finished_until_it_arrives :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+
+	for _ in 0 ..< 16 {
+		if p.client.authed do break
+		_, _ = post(p, p.client, {})
+		_, _ = post(p, p.server, {})
+		_ = deliver(p, i64(p.link.now))
+	}
+
+	testing.expect(t, p.client.authed && !p.client.seen_done && !p.server.got_finished)
+	provisional := quic.Handshake { role = .Client, have_zero_rtt = true }
+	provisional.zero_rtt = p.client.hs.one_rtt_write
+	provisional.zero_rtt.one_rtt, provisional.zero_rtt.zero_rtt = false, true
+	limits := wide_limits()
+	limits.recv_max_stream_data = quic.CONNECTION_STREAM_BYTES
+	cfg := quic.Adopt_Config {
+		role                   = .Client,
+		local_cid              = p.client.local_cid[:p.client.local_cid_len],
+		peer_cid               = p.server.local_cid[:p.server.local_cid_len],
+		limits                 = limits,
+		max_datagram           = 1200,
+		next_handshake_send_pn = p.client.model.spaces[int(quic.Space.Handshake)].next_send,
+	}
+	client := new(quic.Connection)
+	defer free(client)
+	defer quic.connection_destroy(client)
+	now := us(p.link.now)
+	testing.expect_value(t, quic.adopt_early(client, &provisional, cfg), quic.Connection_Error.None)
+	testing.expect(t, quic.handshake_note_finished_sent(&p.client.hs) == .None)
+
+	{
+		context.allocator = {procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			return nil, .Out_Of_Memory
+		}}
+		testing.expect_value(t, quic.confirm_early(client, &p.client.hs, cfg, true, now), quic.Connection_Error.Allocation)
+		testing.expect(t, quic.early(client) && p.client.hs.handshake_complete, "a refused confirmation changed the connection")
+	}
+
+	testing.expect_value(t, quic.confirm_early(client, &p.client.hs, cfg, true, now), quic.Connection_Error.None)
+
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	_, we := quic.write(client, 0, []u8{1, 2, 3}, true)
+	testing.expect_value(t, we, quic.Connection_Error.None)
+
+	for kind in ([]quic.Packet_Kind{.Handshake, .One_RTT}) {
+		n, e := quic.pump(client, now, packet[:])
+		view, _, ve := quic.packet_decode_v1(packet[:n], p.server.local_cid_len)
+		testing.expectf(t, e == .None && ve == .None && view.kind == kind, "%v: %v, %v", kind, e, view.kind)
+	}
+
+	for _ in 0 ..< 4 {
+		if quic.established(p.server) do break
+		timer := quic.connection_timer(client, now)
+		testing.expect(t, timer.armed, "nothing sends the Finished again")
+		now = max(now, timer.at)
+		n, e := quic.connection_on_timeout(client, now, packet[:])
+		testing.expect_value(t, e, quic.Connection_Error.None)
+
+		if n > 0 {
+			_ = quic.ingest(p.server, now, 1, packet[:n])
+		}
+	}
+
+	testing.expect(t, quic.established(p.server), "the Finished never arrived")
 }
 
 @(test)
@@ -2616,6 +3037,43 @@ conn_reset_final_size_past_max_data_is_flow_control_error :: proc(t: ^testing.T)
 	testing.expect(t, inject_reset(t, p, 4, 200) != .None)
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
 	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+@(test)
+conn_a_unidirectional_stream_has_a_limit_of_its_own :: proc(t: ^testing.T) {
+	Row :: struct {
+		id, end:     u64,
+		reset, fits: bool,
+	}
+
+	for row in ([]Row {
+		{2, 64, false, true},
+		{2, 65, false, false},
+		{2, 64, true, true},
+		{2, 65, true, false},
+		{0, 256, false, true},
+		{0, 257, false, false},
+		{0, 256, true, true},
+		{0, 257, true, false},
+	}) {
+		limits := wide_limits()
+		limits.recv_max_stream_data = 256
+		limits.recv_max_uni_stream_data = 64
+		p := open_pair(t, limits, false)
+		defer close_pair(p)
+		settle(t, p)
+		octet: [1]u8
+		e := quic.Connection_Error.None
+
+		if row.reset {
+			e = inject_reset(t, p, row.id, row.end)
+		} else {
+			e = inject_stream(t, p, row.id, row.end - 1, octet[:], false)
+		}
+
+		testing.expectf(t, (e == .None) == row.fits, "%v: %v", row, e)
+		testing.expectf(t, p.server.fail_code == u64(0 if row.fits else 0x3), "%v: %x", row, p.server.fail_code)
+	}
 }
 
 @(test)
@@ -2880,6 +3338,41 @@ conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
 }
 
 @(test)
+conn_a_lost_close_is_resent_unchanged_at_every_level :: proc(t: ^testing.T) {
+	for space in quic.Space {
+		p := open_pair(t, wide_limits(), false)
+		defer close_pair(p)
+
+		switch space {
+		case .Initial:
+			_, e := post(p, p.client, {drop = true})
+			testing.expect_value(t, e, quic.Connection_Error.None)
+		case .Handshake:
+			half_handshake(t, p)
+		case .Application:
+			settle(t, p)
+		}
+
+		testing.expect_value(t, quic.close(p.client), quic.Connection_Error.None)
+		sent, again: [quic.CONNECTION_MAX_DATAGRAM]u8
+		n, e := quic.pump(p.client, us(p.link.now), sent[:])
+		testing.expect_value(t, e, quic.Connection_Error.None)
+		testing.expect_value(t, p.client.phase, quic.Connection_Phase.Draining)
+		testing.expectf(t, (n == 1200) == (space == .Initial), "a close of %d octets at %v", n, space)
+		testing.expect(t, space == .Initial || n <= quic.CLOSING_PACKET_MAX)
+		late := [?]u8{0x40, 1, 2, 3, 4, 5, 6, 7}
+		testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, late[:]), quic.Connection_Error.None)
+		m, re := quic.pump(p.client, us(p.link.now), again[:])
+		testing.expect_value(t, re, quic.Connection_Error.None)
+		testing.expectf(t, m == n && sent == again, "%v: %d octets again for %d", space, m, n)
+		quic.cancel(p.client)
+		testing.expect(t, p.client.closing_packet == {}, "a cancelled connection kept its close")
+		testing.expect(t, p.client.spaces.closing_packet == {}, "a cancelled connection kept its Initial close")
+		testing.expect(t, p.client.spaces.material.shared == {}, "a cancelled connection kept its secret")
+	}
+}
+
+@(test)
 conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
@@ -2926,6 +3419,7 @@ conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), true, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	m := &p.client.model
 	m.congestion_window = 64 * 1200
 	m.ssthresh = i64(m.congestion_window)
@@ -3190,7 +3684,7 @@ conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.
 		testing.expect(t, false, "the other roots did not load")
 		return
 	}
-	p.client.material.roots = other.roots[:other.count]
+	p.client.spaces.material.roots = other.roots[:other.count]
 	for _ in 0 ..< 16 {
 		if p.client.phase == .Failed {
 			break
@@ -3746,6 +4240,7 @@ conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
 	p := open_pair(t, limits, false, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	STREAMS :: 100
 	body: [40]u8
 
@@ -3817,6 +4312,7 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 	p := open_pair(t, limits, false, bulk_windows())
 	defer close_pair(p)
 	settle(t, p)
+	flight_earn(t, p, p.client)
 	STREAMS :: 99
 	ROUNDS :: 2 * quic.TX_FRAMES / STREAMS + 1
 	body: [4]u8
@@ -3834,13 +4330,13 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 64 {
-			free := len(p.client.tx) - p.client.tx_used
+			free := quic.TX_FRAMES - p.client.tx_used
 			used := p.client.tx_used
 			sent, e := post(p, p.client, {drop = true})
 			testing.expect(t, e == .None || e == .Congestion)
 			recorded := p.client.tx_used - used
 			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
-			full = full || p.client.tx_used == len(p.client.tx)
+			full = full || p.client.tx_used == quic.TX_FRAMES
 			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
 
 			if sent == 0 {

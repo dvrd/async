@@ -91,6 +91,7 @@ Pool_Slot :: struct {
 	port:                  int,
 	origin:                [256]u8,
 	origin_len:            int,
+	host_identity:         [32]u8,
 	client:                ^Client,
 	lane:                  u64,
 	holder:                rawptr,
@@ -189,6 +190,9 @@ Client :: struct {
 	client_certificate_count:    int,
 	get_client_certificate:      tls.Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
+	client_identity:             [32]u8,
+	client_identity_present:     bool,
+	client_identity_valid:       bool,
 	finished_at:                 int,
 	finished_started:            bool,
 	handshake_probe_at:                                                           i64,
@@ -201,6 +205,8 @@ Client :: struct {
 	ends:                       Endpoint_Streams,
 	retry:                      Client_Retry,
 	transport:                  quic.Connection,
+	keys:                       quic.Key_Cache,
+	key_slot:                   quic.Key_Slot,
 	adopted:                    bool,
 	request:                    Client_Request,
 	header_count, header_bytes: int,
@@ -220,6 +226,7 @@ Client :: struct {
 	encoder_out:                            Out_Stream,
 	decoder_out:                            Out_Stream,
 	hs:                                     quic.Handshake,
+	levels:                                 quic.Handshake_Levels,
 	socket:                                 net.UDP_Socket,
 	have_socket:                            bool,
 	peer:                                   net.Endpoint,
@@ -304,6 +311,42 @@ Client :: struct {
 	upload_ended:                                                                 bool,
 }
 
+lane_route_host :: proc(route: Lane_Route, name: string) -> string {
+	if route.host == "" {
+		return name
+	}
+
+	return route.host
+}
+
+lane_route_identity :: proc(route: Lane_Route, name: string) -> (identity: [32]u8) {
+	host := lane_route_host(route, name)
+
+	if host == name {
+		return
+	}
+
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	sha2.update(&hash, transmute([]u8)host)
+	sha2.final(&hash, identity[:])
+	return
+}
+
+lane_route_admits :: proc(route: Lane_Route, name: string, c: ^Client) -> bool {
+	if route.address_policy == nil {
+		return true
+	}
+
+	addresses := [1]net.Endpoint{ c.peer }
+
+	return route.address_policy(
+		lane_route_host(route, name),
+		addresses[:],
+		route.address_policy_user,
+	)
+}
+
 pool_pick :: proc(
 	pool: ^Pool,
 	origin: string,
@@ -315,6 +358,7 @@ pool_pick :: proc(
 	tunnel: bool = false,
 	holder: rawptr = nil,
 	reuse_only := false,
+	route: Lane_Route = {},
 ) -> (
 	index: int,
 	reuse: bool,
@@ -323,6 +367,7 @@ pool_pick :: proc(
 		return -1, false
 	}
 
+	host_identity := lane_route_identity(route, origin)
 	limit := pool.config.max_lanes
 
 	if limit == 0 {
@@ -345,6 +390,7 @@ pool_pick :: proc(
 		if slot.roots_identity != roots_identity { continue }
 		if slot.client_certificates != client_certificates { continue }
 		if string(slot.origin[:slot.origin_len]) != origin { continue }
+		if slot.host_identity != host_identity { continue }
 
 		if slot.holds > 0 && (holder == nil || slot.holder != holder) {
 			continue
@@ -364,6 +410,10 @@ pool_pick :: proc(
 		stale := alive && client_idle_stale(c, transport_now())
 
 		if alive && !stale && c.authed && client_accepts_new(c) && client_stream_budget(c) {
+			if !lane_route_admits(route, origin, c) {
+				continue
+			}
+
 			return i, true
 		}
 
@@ -442,11 +492,11 @@ pool_pick :: proc(
 		}
 
 		if c.shutdown.local_draining {
-			waiting = true
-
-			if time.tick_diff(waiting_since, c.drain_started) > 0 {
+			if !waiting || time.tick_diff(c.drain_started, waiting_since) > 0 {
 				waiting_since = c.drain_started
 			}
+
+			waiting = true
 
 			continue
 		}
@@ -496,6 +546,7 @@ pool_lookup :: proc(
 	}
 
 	roots_identity := tls.quic_roots_identity(roots)
+	host_identity := lane_route_identity(request.route, name)
 	now := transport_now()
 
 	for i in 0 ..< limit {
@@ -508,6 +559,7 @@ pool_lookup :: proc(
 		if slot.roots_identity != roots_identity { continue }
 		if slot.client_certificates != client_certificates { continue }
 		if string(slot.origin[:slot.origin_len]) != name { continue }
+		if slot.host_identity != host_identity { continue }
 
 		c := slot.client
 
@@ -674,6 +726,7 @@ pool_admit :: proc(
 		tunnel,
 		holder,
 		reuse_only,
+		request.route,
 	)
 
 	if reuse_only && (index < 0 || !picked) {
@@ -698,6 +751,7 @@ pool_admit :: proc(
 			roots_identity,
 			tunnel,
 			holder,
+			route = request.route,
 		)
 	}
 
@@ -735,6 +789,7 @@ pool_admit :: proc(
 	}
 
 	slot.origin_len = copy(slot.origin[:], name)
+	slot.host_identity = lane_route_identity(request.route, name)
 	slot.port = address.port
 	slot.roots_identity = roots_identity
 	slot.qpack = request.qpack
@@ -1044,6 +1099,10 @@ client_close :: proc(c: ^Client) {
 		c.early_started = false
 	}
 
+	for out in ([3]^Out_Stream{ &c.control, &c.encoder_out, &c.decoder_out }) {
+		out_release(&c.qpack, out)
+	}
+
 	qpack_transport_destroy(&c.qpack)
 	quic.handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.private_key, size_of(c.private_key))
@@ -1233,6 +1292,12 @@ client_start_open :: proc(
 	c.client_certificate_count = copy(c.client_certificates[:], request.certificates)
 	c.get_client_certificate = request.get_client_certificate
 	c.get_client_certificate_user = request.get_client_certificate_user
+	c.client_identity, c.client_identity_present, c.client_identity_valid =
+		tls.client_certificates_identity(
+			c.client_certificates[:c.client_certificate_count],
+			c.get_client_certificate,
+			c.get_client_certificate_user,
+		)
 	c.peer = address
 	c.name = string(c.name_buf[:copy(c.name_buf[:], name)])
 	c.roots = roots
@@ -1248,6 +1313,7 @@ client_start_open :: proc(
 	crypto.rand_bytes(c.odcid[:c.odcid_len])
 	if quic.handshake_init(
 		   &c.hs,
+		   &c.levels,
 		   .Client,
 		   []string{ "h3" },
 		   c.crypto_buf[0][:],
@@ -1867,7 +1933,14 @@ client_append_quic_params :: proc(hello: []u8, n: int, params: []u8) -> (int, bo
 
 client_transport_parameters :: proc(dst, scid: []u8, local_idle_ms: u64 = 30000) -> int {
 	at := 0
-	live_put_limits(dst, &at, local_idle_ms, CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS)
+	limits := quic.Credit_Limits {
+		window = RECEIVE_CONNECTION_WINDOW,
+		stream_window = RECEIVE_STREAM_WINDOW,
+		uni_stream_window = RECEIVE_STREAM_WINDOW,
+		streams = { CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS },
+	}
+
+	live_put_limits(dst, &at, local_idle_ms, limits)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at
@@ -2666,7 +2739,7 @@ client_progress :: proc(c: ^Client) {
 		return
 	}
 
-	keys_before: quic.Handshake
+	keys_before: quic.Handshake_Saved
 	defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 
 	if !c.accepted {
@@ -2743,7 +2816,7 @@ client_progress :: proc(c: ^Client) {
 		}
 
 		c.server_hello_len = copy(c.server_hello[:], bytes[:msg])
-		keys_before = c.hs
+		quic.handshake_save(&keys_before, &c.hs)
 		qerr := quic.handshake_accept_client_hello(
 			&c.hs,
 			shared,
@@ -2756,7 +2829,7 @@ client_progress :: proc(c: ^Client) {
 		)
 
 		if qerr != nil {
-			c.hs = keys_before
+			quic.handshake_copy(&c.hs, &keys_before.handshake)
 			client_crypto_error(c, .Protocol, "accept", tls.quic_crypto_error(qerr))
 			quic.handshake_fail(&c.hs)
 			return
@@ -2795,7 +2868,7 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
-	keys_before = c.hs
+	quic.handshake_save(&keys_before, &c.hs)
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
 		c.hello[c.hello_at:c.hello_len],
@@ -2829,13 +2902,17 @@ client_progress :: proc(c: ^Client) {
 			}
 		}
 
-		c.hs = keys_before
+		quic.handshake_copy(&c.hs, &keys_before.handshake)
 		client_crypto_error(c, kind, "authenticate", tls.quic_crypto_error(qerr))
 		quic.handshake_fail(&c.hs)
 		return
 	}
 
 	c.authed = true
+	c.client_certificates = {}
+	c.client_certificate_count = 0
+	c.get_client_certificate = nil
+	c.get_client_certificate_user = nil
 	c.server_flight_len = len(bytes)
 	c.handshakes += 1
 }
@@ -3415,7 +3492,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				return true, true
 			}
 
-			if !qpack_out_room(&c.decoder_out, 16) {
+			if !qpack_out_room(&c.qpack, &c.decoder_out, 16) {
 				s.qpack_waiting = true
 				return true, true
 			}
@@ -4059,12 +4136,8 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					transport_now(),
 				)
 			} else {
-				duration := s.config.request_timeout
-
-				if duration <= 0 {
-					duration = 30 * time.Second
-				}
-
+				assert(endpoint.app_done, "a tunnel closes once its application is done")
+				duration := live_request_timeout(s.config^)
 				endpoint.closing_us = transport_now_us() + duration_us(duration)
 			}
 		case .Failed:

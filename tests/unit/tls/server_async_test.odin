@@ -2,6 +2,7 @@ package tls
 
 import "core:bytes"
 import "core:crypto/aead"
+import "core:crypto/hash"
 import "core:crypto/x25519"
 import "core:crypto/x509"
 import "core:fmt"
@@ -480,6 +481,7 @@ tcp_test_establish :: proc(
 	if result.calls != 0 {
 		return
 	}
+	testing.expect_value(t, len(s._rx_wire) + len(s._rx_plain) + len(s._tx_wire), 0)
 	assert(len(stream.output) > 5)
 	size := 5 + (int(stream.output[3]) << 8 | int(stream.output[4]))
 	sh := stream.output[5:size]
@@ -597,6 +599,82 @@ server_async_keys_live_in_the_callers_storage :: proc(t: ^testing.T) {
 	testing.expect(t, mem.check_zero_ptr(&keys, size_of(keys)), "wiped")
 	testing.expect_value(t, s._stats.live_bytes, 0)
 	testing.expect_value(t, s._stats.allocation_attempts, 0)
+}
+
+@(test)
+server_async_holds_its_handshake_only_until_it_is_over :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	keys: Server_Async_Keys
+	config := Server_Async_Config {
+		keys = &keys,
+	}
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	testing.expect(t, s._engine == nil, "the handshake is still held")
+	testing.expect_value(t, a.live, 0)
+	testing.expect_value(t, server_async_stats(&s).live_bytes, 0)
+	testing.expect(t, server_async_stats(&s).engine.allocation_attempts > 0, "its figures are kept")
+	testing.expect_value(t, size_of(keys), 2 * size_of(Record_Protection) + 2 * MAX_TRANSCRIPT_HASH_SIZE)
+
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	at := len(stream.output)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, []u8{1, 2, 3}), nil)
+	tcp_test_run(&stream)
+	plain: [64]u8
+	_, body, error := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, string(body), "\x01\x02\x03")
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{4, 5})
+	tcp_test_run(&stream)
+	testing.expect_value(t, string(buffer[:r.count]), "\x04\x05")
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect(t, mem.check_zero_ptr(&keys, size_of(keys)), "the keys are wiped at the end")
+}
+
+@(test)
+server_async_renews_its_keys_with_every_suite :: proc(t: ^testing.T) {
+	for suite in ([]Cipher_Suite{.TLS_AES_128_GCM_SHA256, .TLS_AES_256_GCM_SHA384, .TLS_CHACHA20_POLY1305_SHA256}) {
+		keys: Server_Async_Keys
+		s := Server_Async_Conn {
+			_cipher    = suite,
+			_key_grant = mem.ptr_to_bytes(&keys),
+		}
+		algorithm := CIPHER_SUITE_HASH[suite]
+		size := hash.DIGEST_SIZES[algorithm]
+		expected: [2][64]u8
+		for direction, i in ([]Server_Handshake_Direction{.Read, .Write}) {
+			for &b, at in expected[i][:size] do b = u8(at + 7 * i)
+			testing.expect_value(t, copy(server_async_secret(&s, direction), expected[i][:size]), size)
+			server_async_application_install(&s, direction)
+		}
+		testing.expect(t, s._read_keys && s._write_keys)
+		for round in 1 ..= 3 {
+			for direction, i in ([]Server_Handshake_Direction{.Read, .Write}) {
+				protection := &keys.read if direction == .Read else &keys.write
+				peer: Record_Protection
+				record_protection_init(&peer, suite, expected[i][:size])
+				wire, plain: [64]u8
+				n, sealed := engine_record_seal(&peer, wire[:], .Application_Data, []u8{1, 2, u8(round)})
+				testing.expect_value(t, sealed, nil)
+				_, body, opened := engine_record_open(protection, plain[:], wire[:n])
+				testing.expectf(t, opened == nil, "%v %v, renewed %d times: %v", suite, direction, round - 1, opened)
+				testing.expect_value(t, len(body), 3)
+				testing.expect_value(t, protection.gen, u64(round))
+				schedule_expand(algorithm, expected[i][:size], "traffic upd", nil, expected[i][:size])
+				server_async_rotate(&s, direction)
+				testing.expect_value(t, protection.seq, 0)
+			}
+		}
+	}
 }
 
 @(test)
@@ -1034,7 +1112,7 @@ server_async_protocol_truncation_close_and_post_handshake_failure :: proc(t: ^te
 server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
-	for point in 1 ..= 6 {
+	for point in 1 ..= 7 {
 		for fault in 0 ..< 4 {
 			stream: TCP_Test_Stream
 			defer tcp_test_destroy(&stream)
@@ -1061,7 +1139,7 @@ server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 			}
 			engine_server_async_handshake(&s, &op)
 			tcp_test_run(&stream)
-			if point == 6 && r.calls == 0 {
+			if point == 7 && r.calls == 0 {
 				secret: [32]u8
 				copy(secret[:], s._engine._flight.client_handshake_secret[:32])
 				key, iv := traffic_key_iv(secret)
@@ -1139,7 +1217,7 @@ server_async_handshake_policy_budget_deadline_and_bad_finished :: proc(t: ^testi
 		}
 		if mode == 3 {
 			testing.expect_value(t, server_async_stats(&s).engine.allocation_attempts, 0)
-			testing.expect_value(t, a.calls, 1)
+			testing.expect_value(t, a.calls, 2)
 			testing.expect_value(t, string(stream.output[:]), "\x15\x03\x03\x00\x02\x02\x16")
 		}
 		tcp_test_clean(t, &s, &a)
@@ -1282,6 +1360,7 @@ server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 
 @(test)
 server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
+	PEAK :: 149_765 + size_of(Server_Handshake)
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
 	first, second: [65536]u8
@@ -1298,7 +1377,7 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 		s: Server_Async_Conn
 		config: Server_Async_Config
 		if limited {
-			config.max_owned_bytes = 166409
+			config.max_owned_bytes = PEAK - 1
 		}
 		tcp_test_init(t, &s, &stream, &a, store, config)
 		for at := 0;
@@ -1319,9 +1398,9 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 		if limited {
 			testing.expect_value(t, r.calls, 1)
 			testing.expect(t, r.error != nil)
-			testing.expect(t, server_async_stats(&s).peak_bytes <= 166409)
+			testing.expect(t, server_async_stats(&s).peak_bytes < PEAK)
 		} else {
-			testing.expect_value(t, server_async_stats(&s).peak_bytes, 166410)
+			testing.expect_value(t, server_async_stats(&s).peak_bytes, PEAK)
 			fmt.printf(
 				"async server max retry+record buffers=%d accepted bytes; owner=%d\n",
 				server_async_stats(&s).peak_bytes,
@@ -1521,7 +1600,7 @@ server_async_takes_tickets_without_their_early_data :: proc(t: ^testing.T) {
 	if s._self == nil {
 		return
 	}
-	taken := s._engine._config.tickets
+	taken := s._config.handshake.tickets
 	testing.expect(t, taken != nil && taken != &tickets)
 	testing.expect(t, taken.keys == &keys)
 	testing.expect_value(t, taken.lifetime, time.Hour)
@@ -2154,6 +2233,30 @@ records_test_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	r.given += 1
 }
 
+Records_Line_Test :: struct {
+	using records: Records_Test,
+	s:             ^Server_Async_Conn,
+	stream:        ^TCP_Test_Stream,
+	waits:         int,
+}
+
+records_line_test_take :: proc(user: rawptr, size: int) -> [^]u8 {
+	line := cast(^Records_Line_Test)user
+	buffer := records_test_take(&line.records, size)
+	line.refuse = buffer != nil
+	return buffer
+}
+
+records_line_test_wait :: proc(user: rawptr, size, count: int) -> Server_Async_Record_Wait {
+	line := cast(^Records_Line_Test)user
+	line.waits += 1
+	line.refuse = false
+	tcp_test_schedule(line.stream, proc(data: rawptr) {
+		server_async_records_ready(cast(^Server_Async_Conn)data)
+	}, line.s)
+	return .Waiting
+}
+
 @(test)
 server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
 	records := new(Records_Test)
@@ -2213,6 +2316,89 @@ server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.detail, Error(.Limit_Exceeded))
 	testing.expect_value(t, records.taken, records.given)
 	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+@(test)
+server_async_handshake_waits_for_its_client_without_a_record_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := new(Records_Test)
+	defer free(records)
+	config: Server_Async_Config
+	config.records = { take = records_test_take, give = records_test_give, user = records }
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store, config)
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, records.taken, 0)
+
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	half := len(hello) / 2
+	header := record_header_encode({
+		content_type   = .Handshake,
+		legacy_version = LEGACY_TLS_1_2,
+		length         = u16(len(hello)),
+	})
+	append(&stream.input, ..header[:])
+	append(&stream.input, ..hello[:half])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, records.taken - records.given == 1, "a message that has begun has its buffer")
+	testing.expect_value(t, len(stream.output), 0)
+
+	append(&stream.input, ..hello[half:])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, len(stream.output) > 0 && s._rx.pending, "the server answered and waits")
+	testing.expect(t, records.taken > 1, "the answer went through a buffer")
+	testing.expect_value(t, records.given, records.taken)
+
+	append(&stream.input, u8(TLS_Content_Type.Application_Data), 3, 3, 0, 53)
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, records.taken - records.given == 1, "the client's answer has begun")
+	testing.expect_value(t, r.calls, 0)
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, records.given, records.taken)
+}
+
+@(test)
+server_async_handshake_waits_in_line_for_each_record_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	line := new(Records_Line_Test)
+	defer free(line)
+	line.s, line.stream, line.refuse = &s, &stream, true
+	config: Server_Async_Config
+	config.records = {
+		take = records_line_test_take,
+		give = records_test_give,
+		wait = records_line_test_wait,
+		user = line,
+	}
+	tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	testing.expect(t, line.taken > 2, "a buffer for the hello, the answer and the client's end")
+	testing.expect_value(t, line.waits, line.taken)
+	testing.expect_value(t, line.given, line.taken)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
@@ -3026,6 +3212,57 @@ server_async_read_direct_falls_back :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_async_read_that_only_waits_is_withdrawn_without_a_callback :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect(t, !server_async_read_withdraw(&s), "there was no read")
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	testing.expect(t, !server_async_read_withdraw(&s), "the read had not looked at its stream")
+	testing.expect(t, !server_async_direct_ready(&s, false, withdrawn = true))
+
+	tcp_test_run(&stream)
+	assert(stream.waiting)
+	testing.expect(t, !server_async_direct_ready(&s, false), "a read is waiting")
+	testing.expect(t, server_async_direct_ready(&s, false, withdrawn = true))
+	testing.expect(t, server_async_read_withdraw(&s))
+	testing.expect(t, !op.pending && !stream.waiting && stream.wait_cancels == 1)
+	testing.expect(t, server_async_direct_ready(&s, false))
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 0)
+	tcp_test_record(&stream, &peer, .Application_Data, transmute([]u8)string("direct"))
+	n, outcome, _ := server_async_read_direct(&s, buffer[:])
+	testing.expect_value(t, outcome, Server_Async_Direct.Done)
+	testing.expect_value(t, string(buffer[:n]), "direct")
+
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	size, sealed := engine_record_seal(&peer, wire[:], .Application_Data, transmute([]u8)string("in parts"))
+	assert(sealed == nil)
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	append(&stream.input, ..wire[:8])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect(t, !server_async_read_withdraw(&s), "the read has a part of a record")
+	append(&stream.input, ..wire[8:size])
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "in parts")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+@(test)
 server_async_read_direct_claims_the_connection :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
@@ -3335,4 +3572,37 @@ server_async_application_data_inside_a_split_key_update_fails_both_paths :: proc
 		tcp_test_run(&stream)
 		tcp_test_close(t, &s, &stream, &a)
 	}
+}
+
+@(test)
+server_async_awaits_peer_only_with_a_transfer_outstanding :: proc(t: ^testing.T) {
+	s := new(Server_Async_Conn)
+	defer free(s)
+	testing.expect(t, !server_async_awaits_peer(nil))
+	testing.expect(t, !server_async_awaits_peer(s), "not initialized")
+	s._self = s
+	s._phase = .Handshaking
+	testing.expect(t, !server_async_awaits_peer(s), "nothing asked of the peer")
+	s._rx.pending = true
+	testing.expect(t, server_async_awaits_peer(s), "a read is outstanding")
+	s._records_stalled = true
+	testing.expect(t, !server_async_awaits_peer(s), "the record pool owes the handshake a block")
+	s._records_stalled = false
+	s._queued = true
+	testing.expect(t, !server_async_awaits_peer(s), "a pump is queued on the executor")
+	s._queued = false
+	s._tx_done = true
+	testing.expect(t, !server_async_awaits_peer(s), "a finished write is not processed yet")
+	s._tx_done = false
+	s._failure = net.Connection_Error.Closed
+	testing.expect(t, !server_async_awaits_peer(s), "a failed handshake")
+	s._failure = nil
+	s._closing = true
+	testing.expect(t, !server_async_awaits_peer(s), "a closing connection")
+	s._closing = false
+	s._rx.pending = false
+	s._tx.pending = true
+	testing.expect(t, server_async_awaits_peer(s), "a flight is being written")
+	s._phase = .Established
+	testing.expect(t, !server_async_awaits_peer(s), "the handshake is over")
 }

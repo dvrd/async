@@ -320,7 +320,7 @@ stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
 	b := &c.bufs[4]
 	b.used = true
 	testing.expect_value(t, win_missing(c, b, .Recv, 0, 10), 1)
-	testing.expect(t, !win_reserve(c, b, .Recv, 0, 10) && pool_room(c, .Recv) == 0)
+	testing.expect(t, !win_reserve(c, b, .Recv, 0, 10) && pool_room(p, .Recv) == 0)
 	testing.expect(t, win_reserve(c, b, .Send, 0, 10) && p.held[.Send] == 1)
 	win_clear(c, a, .Recv)
 	testing.expect(t, p.held[.Recv] == 0 && win_reserve(c, b, .Recv, 0, 10))
@@ -354,19 +354,20 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
 	testing.expect_value(t, send_ack(c, b, 1000, 256), 216)
 	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
-	testing.expect(t, stream_extension_take(c))
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
 
 	for record in 0 ..< buf_slots(c) {
 		r := buf_at(c, record)
 		r^ = {
 			used      = true,
+			slot      = u8(record),
 			send_base = 77,
 			recv_base = 131,
 		}
 		testing.expect(t, win_reserve(c, r, .Send, 77, 77 + CONNECTION_STREAM_BYTES))
 		testing.expect(t, win_reserve(c, r, .Recv, 131, 131 + CONNECTION_STREAM_BYTES))
 	}
-	pool_reset(c)
+	windows_clear(c)
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
 }
 
@@ -518,12 +519,248 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
 
+test_flight_take :: proc(c: ^Connection) -> bool {
+	if c.tx == nil {
+		flight_wire(c)
+	}
+
+	return flight_claim(c)
+}
+
+test_flight_give :: proc(c: ^Connection) {
+	recovery_destroy(&c.model)
+	flight_give(c)
+}
+
+@(test)
+flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+	testing.expect(t, c.flight == nil)
+	testing.expect_value(t, len(c.tx), FLOOR_FRAMES)
+	testing.expect_value(t, len(c.tx_order_pn), FLOOR_ORDER)
+	testing.expect_value(t, len(c.model.packets[APP]), FLOOR_PACKETS)
+	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
+
+	for slot in 0 ..< FLOOR_PACKETS {
+		c.floor.app_pkts[slot] = {active = true, number = 100 + u64(slot), stream_slot = -1}
+		c.model.packet_active[APP] |= u64(1) << uint(slot)
+		c.model.order_slot[APP][slot] = u8(slot)
+	}
+
+	c.model.order_n[APP] = FLOOR_PACKETS
+
+	for k in 0 ..< u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = 100 + k / JOURNAL_PACKET_FRAMES, id = k}))
+	}
+
+	testing.expect(t, c.flight == nil, "the journal left the floor with room in it")
+	testing.expect_value(t, journal_free(c), 0)
+	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
+	entries := c.floor.tx
+	order_pn := c.floor.tx_order_pn
+	order_slot := c.floor.tx_order_slot
+	testing.expect(t, !journal_room(c), "a peer that acknowledged nothing was given a flight")
+	testing.expect(t, !record_tx(c, {pn = 110, id = 999}))
+	testing.expect(t, c.flight == nil && c.tx_used == FLOOR_FRAMES)
+	testing.expect_value(t, c.floor.tx, entries)
+	c.model.spaces[APP].has_largest_acked = true
+	c.model.spaces[APP].largest_acked = 99
+	testing.expect(t, !flight_earned(c), "an acknowledgment of no ack-eliciting packet earned a flight")
+	c.model.spaces[APP].next_send = 111
+	c.model.spaces[APP].acked_eliciting_end = 100
+	testing.expect(t, flight_earned(c))
+	c.flight_earn_from = 100
+	testing.expect(t, !flight_earned(c), "a packet sent before the flight went back earned it again")
+	c.flight_earn_from = 99
+	testing.expect(t, flight_earned(c))
+	testing.expect(t, record_tx(c, {pn = 110, id = 999}))
+	testing.expect(t, c.flight != nil, "a full floor did not take a flight")
+	testing.expect_value(t, len(c.tx), TX_FRAMES)
+	testing.expect_value(t, len(c.tx_order_pn), TX_ORDER)
+	testing.expect_value(t, len(c.model.packets[APP]), CONNECTION_PACKETS)
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx_end, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx_order_n, FLOOR_FRAMES + 1)
+	testing.expect_value(t, c.tx[FLOOR_FRAMES].id, 999)
+
+	for entry, i in entries {
+		testing.expect_value(t, c.tx[i], entry)
+		testing.expect_value(t, c.tx_order_pn[i], order_pn[i])
+		testing.expect_value(t, c.tx_order_slot[i], order_slot[i])
+		testing.expect(t, journal_order_live(c, i))
+	}
+
+	for slot in 0 ..< FLOOR_PACKETS {
+		held := c.model.packets[APP][slot]
+		testing.expect(t, held.active && held.number == 100 + u64(slot))
+		testing.expect_value(t, recovery_find_packet(&c.model, APP, held.number), slot)
+	}
+
+	for p in c.model.packets[APP][FLOOR_PACKETS:] {
+		testing.expect(t, !p.active && p.stream_slot == -1)
+	}
+
+	for p in c.floor.app_pkts {
+		testing.expect(t, !p.active && p.stream_slot == -1)
+	}
+
+	testing.expect_value(t, c.floor.tx, [FLOOR_FRAMES]Tx_Packet{})
+	testing.expect_value(t, journal_unheld(c), 1)
+	journal_lost(c, []u64{100, 110})
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES - JOURNAL_PACKET_FRAMES)
+	testing.expect_value(t, journal_unheld(c), 0)
+}
+
+@(test)
+floor_holds_the_initial_window_in_2720_bytes :: proc(t: ^testing.T) {
+	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
+	testing.expect_value(t, FLOOR_FRAMES, 40)
+	testing.expect_value(t, size_of(Connection_Floor), 2720)
+	testing.expect_value(t, size_of(Connection_Flight), 19968)
+	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
+}
+
+@(test)
+floor_keeps_the_order_of_its_entries_as_they_come_and_go :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+	pn := u64(0)
+
+	for ; pn < u64(FLOOR_FRAMES); pn += 1 {
+		testing.expect(t, record_tx(c, {pn = pn}))
+	}
+
+	seed := u64(0x9e3779b97f4a7c15)
+
+	for step in 0 ..< 1_000 {
+		seed = seed * 6364136223846793005 + 1442695040888963407
+
+		for k in 0 ..< int(seed >> 33) % 3 + 1 {
+			slot := (int(seed >> 40) + 7 * k) % FLOOR_FRAMES
+			if c.tx[slot].active do journal_drop(c, &c.tx[slot])
+		}
+
+		journal_trim(c)
+
+		for journal_free(c) > 0 {
+			testing.expect(t, record_tx(c, {pn = pn}))
+			pn += 1
+		}
+
+		held, last := 0, u64(0)
+
+		for k in c.tx_order_lo ..< c.tx_order_n {
+			if !journal_order_live(c, k) do continue
+			testing.expect(t, held == 0 || c.tx_order_pn[k] > last)
+			last = c.tx_order_pn[k]
+			held += 1
+		}
+
+		if !testing.expectf(t, held == FLOOR_FRAMES && c.flight == nil, "step %d: %d entries in order", step, held) {
+			return
+		}
+	}
+}
+
+@(test)
+flight_give_returns_the_journal_to_the_floor :: proc(t: ^testing.T) {
+	APP :: int(Space.Application)
+	c := new(Connection)
+	defer free(c)
+	flight_wire(c)
+	defer test_flight_give(c)
+	c.model.spaces[APP].next_send = 1
+	c.model.spaces[APP].acked_eliciting_end = 1
+
+	for k in 0 ..= u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = k}))
+	}
+
+	testing.expect(t, c.flight != nil)
+	flight_settle(c)
+	testing.expect(t, c.flight != nil, "a flight with entries in use was given back")
+
+	for &entry in journal(c) {
+		journal_drop(c, &entry)
+	}
+
+	journal_trim(c)
+	flight_settle(c)
+	testing.expect(t, c.flight == nil, "an empty flight was kept")
+	testing.expect(t, raw_data(c.tx) == raw_data(c.floor.tx[:]))
+	testing.expect(t, raw_data(c.tx_order_pn) == raw_data(c.floor.tx_order_pn[:]))
+	testing.expect(t, raw_data(c.tx_order_slot) == raw_data(c.floor.tx_order_slot[:]))
+	testing.expect(t, raw_data(c.model.packets[APP]) == raw_data(c.floor.app_pkts[:]))
+	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
+	testing.expect(t, c.tx_end == 0 && c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, record_tx(c, {pn = 500}))
+	testing.expect(t, c.flight == nil && c.floor.tx[0].active && c.floor.tx[0].pn == 500)
+}
+
+test_journal_full :: proc(t: ^testing.T, c: ^Connection) {
+	APP :: int(Space.Application)
+	flight_wire(c)
+	c.model.spaces[APP].next_send = 1
+	c.model.spaces[APP].acked_eliciting_end = 1
+	c.model.max_datagram_size = K_MIN_INITIAL_DATAGRAM
+	c.model.congestion_window = initial_window(K_MIN_INITIAL_DATAGRAM)
+
+	for k in 0 ..< u64(FLOOR_FRAMES) {
+		testing.expect(t, record_tx(c, {pn = k / JOURNAL_PACKET_FRAMES}))
+	}
+
+	testing.expect(t, flight_earned(c))
+	testing.expect_value(t, journal_free(c), 0)
+	testing.expect(t, c.flight == nil)
+}
+
+@(test)
+journal_claim_with_a_full_window_is_not_demand :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	test_journal_full(t, c)
+	defer test_flight_give(c)
+	window := c.model.congestion_window
+	c.model.bytes_in_flight = window
+	testing.expect(t, !journal_reserve(c, 1), "a full window was given a journal entry")
+	testing.expect(t, c.flight == nil, "a connection that may send nothing took a flight")
+	c.model.bytes_in_flight = window - K_MIN_INITIAL_DATAGRAM + 1
+	testing.expect(t, !journal_reserve(c, 2))
+	testing.expect(t, c.flight == nil, "a window without room for a datagram took a flight")
+	testing.expect(t, !record_tx(c, {pn = 99}))
+	testing.expect_value(t, c.tx_used, FLOOR_FRAMES)
+	c.model.bytes_in_flight = window - K_MIN_INITIAL_DATAGRAM
+	testing.expect(t, journal_reserve(c, 2), "a window with room for a datagram took no flight")
+	testing.expect(t, c.flight != nil)
+	testing.expect_value(t, journal_free(c), TX_FRAMES - FLOOR_FRAMES)
+}
+
+@(test)
+journal_claim_of_a_probe_does_not_wait_for_the_window :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	test_journal_full(t, c)
+	defer test_flight_give(c)
+	c.model.bytes_in_flight = 2 * c.model.congestion_window
+	testing.expect(t, !journal_reserve(c, 1))
+	testing.expect(t, c.flight == nil)
+	c.force_probe = true
+	testing.expect(t, journal_reserve(c, 1), "a probe waited for the congestion window")
+	testing.expect(t, c.flight != nil)
+}
+
 @(test)
 journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 0 ..< 3 {
 		testing.expect(t, record_tx(c, {pn = u64(pn)}))
@@ -552,8 +789,8 @@ journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
 retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	cid_fixture(c)
 	c.role = .Client
 	c.model.max_data = 1000
@@ -1138,6 +1375,135 @@ parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.retire_ids[0], u64(0))
 }
 
+frame_walk_count :: proc(parsed: ^Parsed, list: Parsed_List) -> (seen: int) {
+	walk: Parsed_Walk = ---
+	walk_start(&walk, parsed)
+
+	switch list {
+	case .New_ID:
+		for _ in walk_new_ids(&walk) {
+			seen += 1
+		}
+	case .Retire_ID:
+		for _ in walk_retire_ids(&walk) {
+			seen += 1
+		}
+	case .Path:
+		for _ in walk_paths(&walk) {
+			seen += 1
+		}
+	case .Stream:
+		for _ in walk_streams(&walk) {
+			seen += 1
+		}
+	case .Credit:
+		for _ in walk_credits(&walk) {
+			seen += 1
+		}
+	case .Crypto:
+		for _ in walk_cryptos(&walk) {
+			seen += 1
+		}
+	case .Reset:
+		for _ in walk_resets(&walk) {
+			seen += 1
+		}
+	case .Stop:
+		for _ in walk_stops(&walk) {
+			seen += 1
+		}
+	case .Data_Blocked:
+		for _ in walk_data_blocked(&walk) {
+			seen += 1
+		}
+	}
+
+	return seen
+}
+
+Frame_Work_Shape :: struct {
+	name:  string,
+	frame: []u8,
+	lists: []Parsed_List,
+}
+
+@(test)
+frame_walk_work_per_octet_is_bounded :: proc(t: ^testing.T) {
+	shapes := [?]Frame_Work_Shape {
+		{"empty STREAM", {0x0a, 0x00, 0x00}, {.Stream}},
+		{"RETIRE_CONNECTION_ID", {0x19, 0x01}, {.Retire_ID}},
+		{"MAX_STREAM_DATA", {0x11, 0x00, 0x00}, {.Credit}},
+		{"STREAM_DATA_BLOCKED", {0x15, 0x00, 0x00}, {.Data_Blocked}},
+		{"STOP_SENDING", {0x05, 0x00, 0x00}, {.Stop}},
+		{"RESET_STREAM", {0x04, 0x00, 0x00, 0x00}, {.Reset}},
+		{"empty CRYPTO", {0x06, 0x00, 0x00}, {.Crypto}},
+		{"PATH_RESPONSE", {0x1b, 1, 2, 3, 4, 5, 6, 7, 8}, {.Path}},
+		{
+			"mixed",
+			{0x19, 0x01, 0x02, 0x05, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00},
+			{.Retire_ID, .Stream, .Credit},
+		},
+	}
+
+	payload: [CONNECTION_MAX_RECEIVE]u8
+
+	for shape in shapes {
+		frames := len(payload) / len(shape.frame)
+		octets := frames * len(shape.frame)
+
+		for i in 0 ..< frames {
+			copy(payload[i * len(shape.frame):], shape.frame)
+		}
+
+		frame_steps = 0
+		parsed, ok := parse_frames(payload[:octets])
+		testing.expectf(t, ok, "%s: parse", shape.name)
+		testing.expectf(t, frame_steps <= octets, "%s: parse %d steps", shape.name, frame_steps)
+
+		for list in shape.lists {
+			frame_steps = 0
+			seen := frame_walk_count(&parsed, list)
+			testing.expectf(t, seen == frames, "%s: %v walked %d of %d", shape.name, list, seen, frames)
+			testing.expectf(
+				t,
+				frame_steps <= octets,
+				"%s: %v walk of %d octets took %d steps",
+				shape.name,
+				list,
+				octets,
+				frame_steps,
+			)
+		}
+	}
+}
+
+@(test)
+parsed_walk_keeps_each_frame_once_across_chunks :: proc(t: ^testing.T) {
+	FRAMES :: 1000
+	payload: [4 * FRAMES]u8
+
+	for i in 0 ..< FRAMES {
+		payload[4 * i] = 0x11
+		payload[4 * i + 1] = u8(i % 64)
+		payload[4 * i + 2] = 0x40 | u8(i >> 8)
+		payload[4 * i + 3] = u8(i)
+	}
+
+	parsed, ok := parse_frames(payload[:])
+	testing.expect(t, ok)
+	walk: Parsed_Walk = ---
+	walk_start(&walk, &parsed)
+	seen := 0
+
+	for f in walk_credits(&walk) {
+		testing.expect_value(t, f.id, u64(seen % 64))
+		testing.expect_value(t, f.value, u64(seen))
+		seen += 1
+	}
+
+	testing.expect_value(t, seen, FRAMES)
+}
+
 @(test)
 encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
 	data := [?]u8{1, 2, 3, 4, 5}
@@ -1220,8 +1586,8 @@ Ack_Model_Stream :: struct {
 acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	windows := Stream_Windows {
 		send      = ACK_MODEL_WINDOW,
 		recv      = 256,
@@ -1429,8 +1795,8 @@ acknowledgment_frontier_agrees_with_a_byte_model :: proc(t: ^testing.T) {
 acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1485,8 +1851,8 @@ acknowledgment_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 0 ..< u64(TX_FRAMES) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -1511,8 +1877,8 @@ acknowledgment_of_one_range_walks_only_its_entries :: proc(t: ^testing.T) {
 journal_order_holds_every_entry_in_use_by_number :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
 	pn: u64 = 0
@@ -1630,8 +1996,8 @@ win_count_counts_set_bits_across_blocks :: proc(t: ^testing.T) {
 acknowledged_reset_drops_the_out_of_order_count :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pool_small(c, context.allocator)
 	defer pool_release(c)
 	b := new_record(c, 0)
@@ -1683,11 +2049,11 @@ journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
 	}
 
-	c.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
+	c.flight.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
 }
 
 journal_acknowledge_every_other :: proc(c: ^Connection) {
-	for &p, slot in c.app_pkts {
+	for &p, slot in c.flight.app_pkts {
 		if !p.active || slot % 2 == 0 {
 			continue
 		}
@@ -1714,7 +2080,7 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 		journal_acknowledge_every_other(c)
 
 		for slot in 0 ..< CONNECTION_PACKETS {
-			if !c.app_pkts[slot].active {
+			if !c.flight.app_pkts[slot].active {
 				journal_send_held(t, c, slot, next)
 				next += 1
 			}
@@ -1731,13 +2097,13 @@ journal_order_full_fixture :: proc(t: ^testing.T, c: ^Connection) -> (next: u64)
 journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	next := journal_order_full_fixture(t, c)
 	lost: [8]u64
 	n := 0
 
-	for &p in c.app_pkts {
+	for &p in c.flight.app_pkts {
 		if n == len(lost) {
 			break
 		}
@@ -1754,7 +2120,7 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.tx_order_n, TX_ORDER)
 	testing.expect(t, journal_order_valid(c))
 
-	for &p in c.app_pkts[CONNECTION_PACKETS - 8:] {
+	for &p in c.flight.app_pkts[CONNECTION_PACKETS - 8:] {
 		p = {}
 	}
 
@@ -1775,10 +2141,10 @@ journal_retry_finds_lost_entries_with_the_order_full :: proc(t: ^testing.T) {
 journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.model.initialized = true
-	c.model.packets[int(Space.Application)] = c.app_pkts[:]
+	c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
 	next := journal_order_full_fixture(t, c)
 	order_injected(&c.model, int(Space.Application))
 	testing.expect_value(t, recovery_reject_early_packets(&c.model), Recovery_Error.None)
@@ -1786,7 +2152,7 @@ journal_clear_after_a_rejected_0rtt_forgets_every_entry :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
 	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
 
-	for p in c.app_pkts {
+	for p in c.flight.app_pkts {
 		testing.expect(t, !p.active)
 	}
 
@@ -1841,8 +2207,8 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1918,8 +2284,8 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1971,8 +2337,8 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 	state := rand.create(20261216)
 	context.random_generator = rand.default_random_generator(&state)
 	c.streams.allocator = context.allocator
-	testing.expect(t, stream_extension_take(c))
-	defer stream_extension_give(c)
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
+	defer stream_pages_give(c)
 	n := CONNECTION_STREAMS
 
 	for round in 0 ..< 400 {
@@ -2016,8 +2382,8 @@ used_step_walks_the_used_records_in_round_robin_order :: proc(t: ^testing.T) {
 journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	seed := u64(0x9e3779b97f4a7c15)
 	pn := u64(0)
 
@@ -2058,60 +2424,522 @@ journal_bits_follow_the_entries :: proc(t: ^testing.T) {
 	testing.expect(t, c.tx_active == {}, "a bit left by journal_clear")
 }
 
-@(test)
-stream_pool_rings_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
-	BLOCKS :: 32
-	RINGS :: 2
-	windows := Stream_Windows {
-		send      = 4096,
-		recv      = 4096,
+Store_Fixture :: struct {
+	blocks, pages:             budget.Block_Pool,
+	region, pages_region, own: []u8,
+	windows:                   Stream_Windows,
+	refused:                   u64,
+	c:                         ^Connection,
+}
+
+STORE_WINDOW :: 64 * POOL_BLOCK
+
+store_fixture :: proc(f: ^Store_Fixture, blocks: int, pages := 0) {
+	f.region = store_fixture_region(blocks * STREAM_STORE_STRIDE)
+	f.own = store_fixture_region(STREAM_STORE_STRIDE)
+	made := budget.block_pool_init_fixed(&f.blocks, f.region, STREAM_STORE_STRIDE, blocks, nil)
+	assert(made == .None)
+	f.windows = {
+		send      = STORE_WINDOW,
+		recv      = STORE_WINDOW,
 		allocator = mem.panic_allocator(),
+		store     = {pool = &f.blocks, base = raw_data(f.region), blocks = blocks},
+		own       = raw_data(f.own),
 	}
-	ring_bytes := stream_ring_bytes(windows.send, windows.recv)
-	region, failed := mem.alloc_bytes(BLOCKS * STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	f.c = new(Connection)
+
+	if pages == 0 {
+		return
+	}
+
+	stride := stream_page_bytes()
+	f.pages_region = store_fixture_region(pages * stride)
+	made = budget.block_pool_init_fixed(&f.pages, f.pages_region, stride, pages, nil)
+	assert(made == .None)
+	f.windows.store.pages = &f.pages
+}
+
+store_fixture_region :: proc(bytes: int) -> []u8 {
+	region, failed := mem.alloc_bytes(bytes, budget.BLOCK_ALIGNMENT)
 	assert(failed == nil)
-	rings_region, rings_failed := mem.alloc_bytes(RINGS * ring_bytes, budget.BLOCK_ALIGNMENT)
-	assert(rings_failed == nil)
-	defer {
-		sanitizer.address_unpoison(region)
-		sanitizer.address_unpoison(rings_region)
-		_ = mem.free_bytes(region)
-		_ = mem.free_bytes(rings_region)
+
+	return region
+}
+
+store_fixture_destroy :: proc(f: ^Store_Fixture) {
+	free(f.c)
+	budget.block_pool_destroy(&f.blocks)
+
+	if f.pages_region != nil {
+		budget.block_pool_destroy(&f.pages)
 	}
-	blocks, rings: budget.Block_Pool
-	assert(budget.block_pool_init_fixed(&blocks, region, STREAM_STORE_STRIDE, BLOCKS, nil) == .None)
-	assert(budget.block_pool_init_fixed(&rings, rings_region, ring_bytes, RINGS, nil) == .None)
-	defer budget.block_pool_destroy(&blocks)
-	defer budget.block_pool_destroy(&rings)
-	windows.store = { pool = &blocks, base = raw_data(region), blocks = BLOCKS, rings = &rings }
 
-	conns: [3]Connection
-	testing.expect_value(t, pool_setup(&conns[0], windows, 1 << 20), Connection_Error.None)
-	testing.expect_value(t, pool_setup(&conns[1], windows, 1 << 20), Connection_Error.None)
-	testing.expect_value(t, budget.block_pool_out(&rings), RINGS)
-	testing.expect_value(t, pool_setup(&conns[2], windows, 1 << 20), Connection_Error.Capacity)
-	testing.expect_value(t, budget.block_pool_out(&blocks), 2 * STREAM_FLOOR_BLOCKS)
+	for region in ([3][]u8{f.region, f.own, f.pages_region}) {
+		sanitizer.address_unpoison(region)
+		_ = mem.free_bytes(region)
+	}
+}
 
-	c := &conns[0]
+@(test)
+stream_tables_come_from_the_store_and_go_back :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 40 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	testing.expect_value(t, pool_setup(c, f.windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	octets: [4 * POOL_BLOCK]u8
+
+	for &octet, at in octets {
+		octet = u8(at * 7 + 1)
+	}
+
+	for d in Direction {
+		b := &c.bufs[3]
+		b^ = { used = true }
+		base, _ := &b.recv_base, &b.recv_head
+
+		if d == .Send {
+			base = &b.send_base
+			b.n = len(octets)
+		}
+
+		testing.expect(t, win_reserve(c, b, d, 0, u64(len(octets))))
+		win_write(c, b, d, 0, octets[:])
+		testing.expect(t, b.table[d] == nil && b.held[d] == STREAM_NEAR_BLOCKS)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), STREAM_NEAR_BLOCKS)
+
+		to := u64(2 * POOL_BLOCK + 100)
+		win_advance(c, b, d, to)
+		base^ = to
+		if d == .Send do b.n -= int(to)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), 2)
+		testing.expect_value(t, win_need(c, b, d, 4 * POOL_BLOCK, 6 * POOL_BLOCK), 2)
+		testing.expect(t, win_reserve(c, b, d, 4 * POOL_BLOCK, 6 * POOL_BLOCK))
+		testing.expect(t, b.table[d] == nil, "four blocks from the base need no table")
+
+		testing.expect_value(t, win_need(c, b, d, 6 * POOL_BLOCK, 7 * POOL_BLOCK), 2)
+		testing.expect(t, win_reserve(c, b, d, 6 * POOL_BLOCK, 7 * POOL_BLOCK))
+		testing.expect(t, b.table[d] != nil && b.near[d] == {}, "the fifth needs one")
+		testing.expect_value(t, b.held[d], 5)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), 6)
+		testing.expect_value(t, c.streams.held[d], 6)
+		got: [2 * POOL_BLOCK - 100]u8
+		win_read(c, b, d, to, got[:])
+		testing.expect(t, string(got[:]) == string(octets[to:]), "the blocks kept their order")
+
+		last := to + STORE_WINDOW
+		testing.expect(t, win_reserve(c, b, d, last - 1, last) || d == .Send, "to the end of the window")
+		win_clear(c, b, d)
+		testing.expect(t, b.table[d] == nil && b.held[d] == 0)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
+		testing.expect_value(t, c.streams.held[d], 0)
+	}
+}
+
+@(test)
+stream_tables_without_a_store_leave_the_pool_to_the_octets :: proc(t: ^testing.T) {
+	BLOCKS :: STREAM_TABLE_BLOCKS + 8
+	windows := Stream_Windows {
+		send      = BLOCKS * POOL_BLOCK,
+		recv      = BLOCKS * POOL_BLOCK,
+		send_pool = BLOCKS * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	c := new(Connection)
+	defer free(c)
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	b := &c.bufs[0]
+	b.used = true
+	testing.expect_value(t, win_need(c, b, .Send, 0, BLOCKS * POOL_BLOCK), BLOCKS)
+	testing.expect(t, win_reserve(c, b, .Send, 0, BLOCKS * POOL_BLOCK), "a window past one table block")
+	testing.expect_value(t, c.streams.held[.Send], BLOCKS)
+	testing.expect_value(t, pool_room(&c.streams, .Send), 1)
+}
+
+@(test)
+stream_pool_sends_from_its_own_block_when_the_store_lends_none :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 2 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	testing.expect_value(t, pool_setup(c, f.windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
 	p := &c.streams
-	a := &c.bufs[3]
-	b := &c.bufs[POOL_RING_RECORDS + 1]
+	a, b := &c.bufs[0], &c.bufs[1]
 	a.used, b.used = true, true
-	testing.expect(t, win_reserve(c, a, .Recv, 0, 2000), "the spare ring took the first group")
-	testing.expect(t, p.rings[0] != nil && p.ring_spare == nil)
-	testing.expect(t, !win_reserve(c, b, .Recv, 0, 2000), "a second group with no ring left")
-	testing.expect(t, p.rings[1] == nil && b.held[.Recv] == 0)
-	testing.expect_value(t, budget.block_pool_out(&rings), RINGS)
+	testing.expect_value(t, pool_spares(c, .Send), 2 + 1)
+	testing.expect_value(t, pool_spares(c, .Recv), 2)
 
-	win_clear(c, a, .Recv)
-	testing.expect(t, p.rings[0] == nil && p.ring_spare != nil, "an empty group became the spare")
-	testing.expect(t, win_reserve(c, b, .Recv, 0, 2000), "the spare went to the second group")
-	testing.expect(t, p.rings[1] != nil && b.held[.Recv] == 2)
+	testing.expect(t, win_reserve(c, a, .Send, 0, 1), "the store lends the first")
+	testing.expect(t, !p.own_used)
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 1)
+	testing.expect_value(t, pool_spares(c, .Send), 1)
+	testing.expect(t, !win_reserve(c, b, .Send, 0, POOL_BLOCK + 1), "two blocks are one too many")
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 1)
+
+	testing.expect(t, win_reserve(c, b, .Send, 0, 1), "its own block is left")
+	testing.expect(t, p.own_used && p.held[.Send] == 2)
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 1)
+	octets := [3]u8{1, 2, 3}
+	win_write(c, b, .Send, 0, octets[:])
+	testing.expect(t, f.own[0] == 1 && f.own[2] == 3, "the octets are in the connection's own memory")
+	testing.expect_value(t, pool_spares(c, .Send), 0)
+	testing.expect(t, !win_reserve(c, a, .Send, POOL_BLOCK, POOL_BLOCK + 1), "nothing is left")
+
+	b.n = 3
+	win_clear(c, b, .Send)
+	testing.expect(t, !p.own_used && mem.check_zero(f.own), "it came back empty")
+	testing.expect_value(t, pool_spares(c, .Send), 1)
+	win_clear(c, a, .Send)
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
+
+	blocks: [2 * STREAM_STORE_SHARE][^]u8
+
+	for &block in blocks {
+		failed: budget.Error
+		block, failed = budget.block_take(&f.blocks)
+		testing.expect(t, failed == nil)
+	}
+
+	testing.expect(t, !win_reserve(c, a, .Recv, 0, 1), "the receive side cannot have it")
+	testing.expect(t, win_reserve(c, a, .Send, 0, 1), "an empty store leaves a block to send from")
+
+	for block in blocks {
+		budget.block_give(&f.blocks, block)
+	}
+}
+
+@(test)
+stream_pool_lends_a_sixteenth_of_what_is_free :: proc(t: ^testing.T) {
+	COUNT :: 900
+
+	Cut :: struct {
+		pools, keep_each: int,
+		reach:            int,
+		lent:             int,
+	}
+
+	f: Store_Fixture
+	store_fixture(&f, COUNT)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	budget.block_pool_destroy(&f.blocks)
+
+	for cut in ([]Cut {
+		{1, COUNT, 900, 53},
+		{4, COUNT, 360, 21},
+		{8, COUNT, 200, 11},
+		{8, 0, 676, 39},
+		{8, 1, 893, 52},
+	}) {
+		pools: [8]budget.Block_Pool
+		sharded: budget.Sharded_Pool
+		sanitizer.address_unpoison(f.region)
+		made := budget.sharded_pool_init(
+			&sharded,
+			f.region,
+			STREAM_STORE_STRIDE,
+			pools[:cut.pools],
+			cut.keep_each,
+		)
+		assert(made == .None)
+		store := &pools[cut.pools - 1]
+		f.windows.store.pool = store
+		testing.expect_value(t, budget.block_pool_capacity(store), cut.reach)
+		testing.expect_value(t, pool_setup(c, f.windows, 1 << 20), Connection_Error.None)
+		testing.expect_value(t, budget.block_pool_out(store), 0)
+
+		for d in Direction {
+			testing.expect_value(t, pool_room(&c.streams, d), cut.reach / STREAM_STORE_SHARE)
+			taken: [COUNT]u32
+			count := 0
+
+			for has, _ := pool_has(c, d, 1); has; has, _ = pool_has(c, d, 1) {
+				if pool_room(&c.streams, d) == 0 {
+					break
+				}
+
+				taken[count] = pool_take(&c.streams, d)
+				assert(taken[count] != 0)
+				count += 1
+			}
+
+			testing.expectf(t, count == cut.lent, "%v: %v took %d blocks", cut, d, count)
+			free := cut.reach - count
+			testing.expect(t, count >= free / STREAM_STORE_SHARE && count - 1 < (free + 1) / STREAM_STORE_SHARE)
+
+			for entry in taken[:count] {
+				pool_give(&c.streams, d, entry, 0)
+			}
+		}
+
+		pool_release(c)
+		testing.expect_value(t, budget.block_pool_out(store), 0)
+		budget.sharded_pool_destroy(&sharded)
+	}
+
+	sanitizer.address_unpoison(f.region)
+	again := budget.block_pool_init_fixed(&f.blocks, f.region, STREAM_STORE_STRIDE, COUNT, nil)
+	assert(again == .None)
+}
+
+@(test)
+stream_pool_refuses_a_store_and_a_block_that_cannot_work :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	testing.expect_value(t, pool_setup(f.c, f.windows, 1 << 20), Connection_Error.None)
+	pool_release(f.c)
+
+	refused :: proc(t: ^testing.T, f: ^Store_Fixture, windows: Stream_Windows, why: string) {
+		e := pool_setup(f.c, windows, 1 << 20)
+		testing.expectf(t, e == .Invalid, "%s: %v", why, e)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
+	}
+
+	windows := f.windows
+	windows.store = {}
+	refused(t, &f, windows, "a block of its own without a store")
+	windows = f.windows
+	windows.own = windows.own[1:]
+	refused(t, &f, windows, "a block out of line")
+	windows = f.windows
+	windows.send, windows.recv = 0, 0
+	refused(t, &f, windows, "a store for windows of 256 octets")
+	windows = f.windows
+	windows.recv = STREAM_STORE_WINDOW_MAX + 1
+	refused(t, &f, windows, "a window whose table does not fit a block")
+	windows.recv = STREAM_STORE_WINDOW_MAX
+	testing.expect_value(t, pool_setup(f.c, windows, 1 << 20), Connection_Error.None)
+	pool_release(f.c)
+	windows = f.windows
+	windows.store.base = nil
+	refused(t, &f, windows, "a store without its memory")
+	windows = f.windows
+	windows.store.pages = &f.blocks
+	refused(t, &f, windows, "pages that hold no records")
+}
+
+@(test)
+stream_need_counts_the_blocks_and_the_table_a_frame_takes :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 40 * STREAM_STORE_SHARE)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	testing.expect_value(t, pool_setup(c, f.windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	c.recv_streams = {4, 4}
+	octets: [1200]u8
+
+	need :: proc(c: ^Connection, id, offset: u64, data: []u8) -> int {
+		blocks, fits := stream_need(c, {id = id, offset = offset, data = data})
+
+		return blocks if fits else -1
+	}
+
+	testing.expect_value(t, need(c, 0, 0, octets[:]), 2)
+	testing.expect_value(t, need(c, 0, 3 * POOL_BLOCK, octets[:1]), 1)
+	testing.expect_value(t, need(c, 0, 4 * POOL_BLOCK, octets[:1]), 2)
+	testing.expect_value(t, need(c, 0, STORE_WINDOW - 1, octets[:1]), 2)
+	testing.expect_value(t, need(c, 0, STORE_WINDOW, octets[:1]), -1)
+	testing.expect_value(t, need(c, 0, 0, nil), 0)
+	testing.expect_value(t, need(c, 3, 0, octets[:1]), 0)
+
+	b := new_record(c, 0)
+	c.opened[0] = 1
+	b.recv_base = 100
+	testing.expect_value(t, need(c, 0, 0, octets[:100]), 0)
+	testing.expect_value(t, need(c, 0, 0, octets[:101]), 1)
+	testing.expect_value(t, need(c, 0, STORE_WINDOW + 99, octets[:1]), 2)
+	testing.expect_value(t, need(c, 0, STORE_WINDOW + 100, octets[:1]), -1)
+	testing.expect(t, win_reserve(c, b, .Recv, 5 * POOL_BLOCK, 6 * POOL_BLOCK))
+	testing.expect(t, b.table[.Recv] != nil)
+	testing.expect_value(t, need(c, 0, 5 * POOL_BLOCK, octets[:]), 1)
+	testing.expect_value(t, need(c, 0, 5 * POOL_BLOCK, octets[:POOL_BLOCK]), 0)
+	b.recv_reset = true
+	testing.expect_value(t, need(c, 0, 9 * POOL_BLOCK, octets[:]), 0)
+}
+
+@(test)
+a_closed_connection_that_releases_its_streams_holds_no_shared_part :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 40 * STREAM_STORE_SHARE, STREAM_PAGES)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	testing.expect_value(t, pool_setup(c, f.windows, 4096), Connection_Error.None)
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
+	testing.expect(t, stream_pages_take(c, CONNECTION_STREAMS))
+	octets: [6000]u8 = 0xa5
+
+	for slot in ([2]int{0, CONNECTION_STREAMS - 1}) {
+		b := buf_at(c, slot)
+		b.used = true
+		used_mark(c, slot, true)
+		c.used_count += 1
+		testing.expect(t, win_reserve(c, b, .Send, 0, u64(len(octets))))
+		win_write(c, b, .Send, 0, octets[:])
+		b.n = len(octets)
+	}
+
+	testing.expect_value(t, budget.block_pool_out(&f.blocks), 2 * (6 + 1))
+	testing.expect_value(t, budget.block_pool_out(&f.pages), STREAM_PAGES)
+	release_all(&c.model)
+
+	for _ in 0 ..< 2 {
+		connection_release_streams(c)
+		testing.expect_value(t, budget.block_pool_out(&f.blocks), 0)
+		testing.expect_value(t, budget.block_pool_out(&f.pages), 0)
+		testing.expect(t, c.page_count == 0 && c.used_count == 0 && c.used_mask == {})
+		testing.expect(t, !c.bufs[0].used, "a record outlived its blocks")
+	}
 
 	pool_release(c)
-	pool_release(&conns[1])
-	testing.expect_value(t, budget.block_pool_out(&rings), 0)
-	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
+}
+
+@(test)
+stream_pool_spares_count_what_the_shared_part_of_the_store_holds :: proc(t: ^testing.T) {
+	BLOCKS :: 40 * STREAM_STORE_SHARE
+	KEEP :: 10 * STREAM_STORE_SHARE
+	f: Store_Fixture
+	store_fixture(&f, BLOCKS)
+	defer store_fixture_destroy(&f)
+	budget.block_pool_destroy(&f.blocks)
+	sanitizer.address_unpoison(f.region)
+	pools: [2]budget.Block_Pool
+	sharded: budget.Sharded_Pool
+	made := budget.sharded_pool_init(&sharded, f.region, STREAM_STORE_STRIDE, pools[:], KEEP)
+	assert(made == .None)
+	f.windows.store.pool = &pools[0]
+	c := f.c
+	testing.expect_value(t, pool_setup(c, f.windows, 1 << 20), Connection_Error.None)
+	own, shared := pools[0].spares, sharded.overflow.spares
+	testing.expect_value(t, pool_room(&c.streams, .Send), (own + shared) / STREAM_STORE_SHARE)
+	testing.expect_value(t, pool_spares(c, .Send), (own + shared) / STREAM_STORE_SHARE + 1)
+
+	elsewhere: [BLOCKS][^]u8
+	taken := 0
+
+	for budget.block_pool_reach(&pools[1]) > 0 {
+		block, error := budget.block_take(&pools[1])
+		assert(error == nil)
+		elsewhere[taken] = block
+		taken += 1
+	}
+
+	testing.expect_value(t, sharded.overflow.spares, 0)
+	testing.expect_value(t, pool_spares(c, .Send), own / STREAM_STORE_SHARE + 1)
+	b := &c.bufs[3]
+	b.used = true
+	blocks := own / STREAM_STORE_SHARE
+	testing.expect(t, blocks > STREAM_NEAR_BLOCKS)
+	testing.expect(t, !win_reserve(c, b, .Send, 0, u64(blocks + 1) * POOL_BLOCK), "the table is one of them")
+	testing.expect(t, win_reserve(c, b, .Send, 0, u64(blocks) * POOL_BLOCK), "the spares that were counted")
+	testing.expect(t, c.streams.own_used)
+
+	for block in elsewhere[:taken] {
+		budget.block_give(&pools[1], block)
+	}
+
+	pool_release(c)
+	budget.sharded_pool_destroy(&sharded)
+	sanitizer.address_unpoison(f.region)
+	again := budget.block_pool_init_fixed(&f.blocks, f.region, STREAM_STORE_STRIDE, BLOCKS, nil)
+	assert(again == .None)
+}
+
+@(test)
+a_server_erases_its_handshake_keys_when_the_connection_is_established :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	levels: Handshake_Levels
+	owner := server_handshake_with_every_key(&levels)
+	cfg := Adopt_Config {
+		role         = .Server,
+		local_cid    = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+		peer_cid     = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+		max_datagram = 1200,
+		limits       = {
+			max_data             = 8192,
+			max_stream_data      = 256,
+			max_streams          = 16,
+			recv_max_data        = 8192,
+			recv_max_stream_data = 256,
+			recv_max_streams     = 16,
+		},
+	}
+	testing.expect_value(t, adopt_established(c, &owner, cfg), .None)
+	defer connection_destroy(c)
+	testing.expect(t, mem.check_zero_ptr(&owner, size_of(owner)), "the handshake moved into the connection")
+	expect_handshake_keys_erased(t, &c.hs, &levels)
+}
+
+@(test)
+stream_unique_counts_what_is_new_and_compares_what_is_held :: proc(t: ^testing.T) {
+	SPAN :: 3 * POOL_BLOCK
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = 4 * POOL_BLOCK,
+		recv      = 4 * POOL_BLOCK,
+		send_pool = 4 * POOL_BLOCK,
+		recv_pool = 4 * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	b := &c.bufs[3]
+	b.used, b.slot = true, 3
+	state := rand.create(5521)
+	context.random_generator = rand.default_random_generator(&state)
+	data: [SPAN]u8
+	held: [SPAN]bool
+
+	for &octet in data {
+		octet = u8(rand.int_max(256))
+	}
+
+	for round in 0 ..< 400 {
+		at := rand.int_max(SPAN)
+		n := rand.int_max(min(SPAN - at, 1300) + 1)
+		octets := data[at:][:n]
+		new_ones := 0
+
+		for known in held[at:][:n] {
+			new_ones += 0 if known else 1
+		}
+
+		unique, same := stream_unique(c, b, u64(at), octets)
+		testing.expectf(t, same && unique == new_ones, "round %d: %d new, counted %d", round, new_ones, unique)
+
+		if n > 0 {
+			changed := rand.int_max(n)
+			octets[changed] ~= 0x40
+			_, same = stream_unique(c, b, u64(at), octets)
+			testing.expectf(t, same != held[at + changed], "round %d: octet %d", round, changed)
+			octets[changed] ~= 0x40
+		}
+
+		if round % 3 == 0 && n > 0 && new_ones > n / 2 {
+			testing.expect(t, win_fill(c, b, .Recv, u64(at), u64(at + n)))
+			win_write(c, b, .Recv, u64(at), octets)
+			win_set(c, b, .Recv, PRESENT, u64(at), n, true)
+
+			for &known in held[at:][:n] {
+				known = true
+			}
+		}
+	}
+
+	whole := 0
+
+	for known in held {
+		whole += 1 if known else 0
+	}
+
+	testing.expect(t, whole > SPAN / 2, "too little was held to compare anything")
 }
 
 @(test)
@@ -2128,7 +2956,7 @@ stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
 	defer pool_release(c)
 	b := &c.bufs[3]
-	b.used = true
+	b.used, b.slot = true, 3
 	block := u64(POOL_BLOCK)
 	data: [300]u8
 	for &v, i in data {
@@ -2158,4 +2986,108 @@ stream_blocks_are_wiped_up_to_their_highest_write :: proc(t: ^testing.T) {
 	send := win_ring(c, b, .Send)[0]
 	send_advance(c, b, 100)
 	testing.expect(t, mem.check_zero(pool_block(&c.streams, send)[4:]), "the send block is wiped")
+}
+
+@(test)
+stream_credit_packet_carries_the_connection_limit_once :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.start.window = 4096
+	c.credit.window = 4096
+	c.model.recv_max_data = 4096
+	testing.expect(t, !credit_carries_data(c, false), "the peer already holds this limit")
+	c.model.recv_max_data = 5000
+	testing.expect(t, credit_carries_data(c, false))
+	testing.expect(t, credit_carries_data(c, true))
+	c.max_data_dirty = true
+	testing.expect(t, credit_carries_data(c, false), "limits that stay behind leave the frame to the credit")
+	testing.expect(t, !credit_carries_data(c, true), "the limits already put MAX_DATA in this packet")
+	c.max_data_dirty = false
+	c.max_data_sent = 5000
+	testing.expect(t, !credit_carries_data(c, false), "a limit already sent is not sent again")
+
+	frame: [32]u8
+	at, ok := encode_credit(frame[:], 0, 8, 300, 5000)
+	testing.expect(t, ok)
+	testing.expect_value(t, at, 7)
+	testing.expect_value(t, frame[0], u8(0x10))
+	testing.expect_value(t, frame[3], u8(0x11))
+	at, ok = encode_credit(frame[:], 0, 8, 300, 5000, false)
+	testing.expect(t, ok)
+	testing.expect_value(t, at, 4)
+	testing.expect_value(t, frame[0], u8(0x11))
+	testing.expect_value(t, frame[1], u8(8))
+}
+
+@(test)
+stream_lost_limits_are_due_again_as_the_packet_carried_them :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Client
+	open, open_error := open_local(c, 0)
+	ended, ended_error := open_local(c, 4)
+	stopped, stopped_error := open_local(c, 8)
+	testing.expect(t, open_error == .None && ended_error == .None && stopped_error == .None)
+
+	if open == nil || ended == nil || stopped == nil {
+		return
+	}
+
+	ended.recv_fin = true
+	stopped.want_stop = true
+
+	Case :: struct {
+		lost:     Tx_Packet,
+		data:     bool,
+		requests: bool,
+		stream:   bool,
+		why:      string,
+	}
+
+	for item in ([]Case {
+		{{credit = true}, false, false, true, "a stream's limit"},
+		{{credit = true, max_data = true}, true, false, true, "a stream's limit and the connection's"},
+		{{id = 4, credit = true, max_data = true}, true, false, false, "both, and the stream ended"},
+		{{id = 4, credit = true}, false, false, false, "the limit of a stream that ended"},
+		{{id = 8, credit = true, max_data = true}, true, false, false, "both, and the stream was stopped"},
+		{{id = 12, credit = true, max_data = true}, true, false, false, "both, and the stream is gone"},
+		{{max_data = true}, true, false, false, "the connection's limit"},
+		{{max_streams = {true, false}}, false, true, false, "the number of streams"},
+	}) {
+		c.max_data_dirty = false
+		c.max_streams_dirty = {}
+		open.credit_dirty, ended.credit_dirty = false, false
+		mark_retry(c, item.lost)
+		testing.expectf(t, c.max_data_dirty == item.data, "%s: the connection", item.why)
+		testing.expectf(t, c.max_streams_dirty == {item.requests, false}, "%s: the streams", item.why)
+		testing.expectf(t, open.credit_dirty == item.stream, "%s: the stream", item.why)
+		testing.expectf(t, !ended.credit_dirty, "%s: a stream that ended needs none", item.why)
+		testing.expectf(t, !stopped.credit_dirty, "%s: a stream that was stopped gets none", item.why)
+	}
+}
+
+@(test)
+stream_connection_limit_is_announced_once_half_a_window_was_read :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.credit.start.window = 4096
+	c.credit.window = 4096
+	c.model.recv_max_data = 4096
+	max_data_owe(c)
+	testing.expect(t, !c.max_data_dirty, "the peer holds this limit from the handshake")
+	c.model.recv_max_data = 4096 + 2047
+	max_data_mark(c)
+	testing.expect(t, !c.max_data_dirty, "the peer still holds more than half a window")
+	max_data_owe(c)
+	testing.expect(t, c.max_data_dirty, "credit a reaped stream gave back is announced at once")
+	c.max_data_dirty = false
+	c.model.recv_max_data = 4096 + 2048
+	max_data_mark(c)
+	testing.expect(t, c.max_data_dirty)
+	c.max_data_dirty = false
+	c.max_data_sent = 4096 + 2048
+	max_data_mark(c)
+	max_data_owe(c)
+	testing.expect(t, !c.max_data_dirty, "a limit already sent is not marked again")
 }

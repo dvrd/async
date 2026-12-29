@@ -1,7 +1,9 @@
 package http3
 
 import "core:net"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "shared:async/tls"
 
@@ -413,4 +415,54 @@ nonblocking_pool_maintain_keeps_an_exchange_deadline_and_cancel :: proc(t: ^test
 	testing.expect_value(t, pool_maintain(pool, time.time_add(time.now(), time.Minute)), Client_Error.None)
 	testing.expect(t, a.client.deadline == want, "the exchange keeps its deadline")
 	testing.expect(t, a.client.request.cancel != nil, "the exchange keeps its cancel callback")
+}
+
+@(test)
+pool_maintain_closes_a_lane_whose_drain_the_peer_never_finishes :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+	if !e2e_start(t, f) {
+		return
+	}
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {max_lanes = 1, nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	request := Client_Request {
+		method    = "GET",
+		target    = "/fix/10",
+		authority = "synthetic.invalid",
+	}
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	a: Pool_Exchange
+	begun := pool_exchange_begin(pool, &a, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	finished, error := nb_run(&a)
+	lane := a.client
+	pool_exchange_end(&a)
+	if !testing.expectf(t, finished && error == .None, "exchange: %v %v", finished, error) {
+		return
+	}
+
+	sync.atomic_store(&f.stop, true)
+	thread.join(f.worker)
+	thread.destroy(f.worker)
+	f.worker = nil
+
+	client_begin_shutdown(lane)
+	testing.expect_value(t, pool_maintain(pool, deadline), Client_Error.None)
+	testing.expect(t, !lane.dead && !lane.shutdown.close_started, "the lane waits for the peer inside the patience")
+	index, _ := pool_pick(pool, "other.invalid", f.port)
+	testing.expect_value(t, index, -1)
+
+	lane.drain_started = time.tick_add(lane.drain_started, -POOL_DRAIN_PATIENCE)
+	testing.expect_value(t, pool_maintain(pool, deadline), Client_Error.None)
+	testing.expect(t, lane.shutdown.close_started, "a drain past the patience is closed whatever the lane retains")
+	testing.expect(t, client_retire_ready(lane), "the closed lane gives its slot back")
+	index, _ = pool_pick(pool, "other.invalid", f.port)
+	testing.expect_value(t, index, 0)
 }

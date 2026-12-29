@@ -4,6 +4,7 @@ package async_runtime
 import "base:intrinsics"
 import "core:net"
 import "core:sync"
+import "core:time"
 
 Socket :: struct {
 	_runtime: ^Runtime,
@@ -100,12 +101,13 @@ adopt_socket :: proc(
 
 	rx.free_count -= 1
 	slot^ = {
-		task        = owner,
-		socket      = socket,
-		generation  = generation,
-		next        = u32(owner.io_head + 1),
-		kind        = kind,
-		deadline_ns = connect_deadline_ns,
+		task           = owner,
+		socket         = socket,
+		generation     = generation,
+		next           = u32(owner.io_head + 1),
+		kind           = kind,
+		deadline_ns    = connect_deadline_ns,
+		farewell_until = slot.farewell_until,
 	}
 
 	if owner.io_head >= 0 {
@@ -542,6 +544,16 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 	}
 }
 
+write_room :: proc(socket: Socket) -> Error {
+	fd := operation_socket(socket, {}, .Stream, .Write) or_return
+
+	for !socket_has_room(fd) {
+		operation_wait(socket, .Write, {}) or_return
+	}
+
+	return {}
+}
+
 close_stream :: proc(socket: Socket) -> Error {
 	return close_socket_kind(socket, .Stream, false)
 }
@@ -592,6 +604,24 @@ close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -
 	return {}
 }
 
+address_limit_key :: proc(address: net.Address) -> net.Address {
+	ip, is6 := address.(net.IP6_Address)
+
+	if !is6 {
+		return address
+	}
+
+	mapped := ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 && ip[4] == 0 && ip[5] == 0xffff
+
+	if mapped {
+		return address
+	}
+
+	ip[4], ip[5], ip[6], ip[7] = 0, 0, 0, 0
+
+	return ip
+}
+
 bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	rx := socket_reactor(socket)
 
@@ -614,6 +644,56 @@ bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	}
 
 	return endpoint, {}
+}
+
+unconfirmed :: proc(socket: Socket) -> (int, Error) {
+	rx := socket_reactor(socket)
+
+	if rx == nil {
+		return 0, .Handle_Closed
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	slot, _, err := lookup_socket_locked(socket)
+
+	if err != nil {
+		return 0, err
+	}
+
+	return socket_unconfirmed(slot.socket)
+}
+
+GIVE_UP_FAREWELL_MAX :: 10 * time.Minute
+
+give_up :: proc(socket: Socket, farewell: time.Duration) -> Error {
+	if farewell < time.Second || farewell > GIVE_UP_FAREWELL_MAX {
+		return .Invalid_Config
+	}
+
+	rx := socket_reactor(socket)
+
+	if rx == nil {
+		return .Handle_Closed
+	}
+
+	now := operation_now(socket._runtime)
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	slot, _, err := lookup_socket_locked(socket)
+
+	if err != nil {
+		return err
+	}
+
+	earlier_one_ended := i64(slot.farewell_until) * i64(time.Second) <= now
+	says, error := socket_give_up(slot.socket, farewell if earlier_one_ended else 0)
+
+	if says {
+		slot.farewell_until = u32((now + i64(farewell)) / i64(time.Second)) + 1
+	}
+
+	return error
 }
 
 set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Error {

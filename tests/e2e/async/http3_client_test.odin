@@ -48,6 +48,10 @@ H3C_Client :: struct {
 	sent:     int,
 	have_head: bool,
 	policy:   int,
+	host:     string,
+	refuse:   bool,
+	offered:  [4]net.Endpoint,
+	offers:   int,
 	deadline: time.Duration,
 	done:     sync.Sema,
 }
@@ -55,15 +59,21 @@ H3C_Client :: struct {
 h3c_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	c := cast(^H3C_Client)user
 	intrinsics.atomic_add(&c.policy, 1)
+	for address in addresses {
+		if c.offers < len(c.offered) {
+			c.offered[c.offers] = address
+			c.offers += 1
+		}
+	}
 
-	return true
+	return !c.refuse
 }
 
 h3c_dial :: proc(c: ^H3C_Client) -> async.Dial_Config {
 	deadline := c.deadline if c.deadline > 0 else 20 * time.Second
 
 	return {
-		host = "127.0.0.1",
+		host = c.host if c.host != "" else "127.0.0.1",
 		port = c.port,
 		deadline = async.deadline_after(c.r, deadline),
 		address_policy = h3c_policy,
@@ -261,7 +271,7 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 		for j, i in jobs[1:] {
 			testing.expectf(t, j.error == nil && j.status == 200 && string(j.received[:]) == "hello\n", "hello %d: %v %d %q", i, j.error, j.status, string(j.received[:]))
 		}
-		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 2)
+		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 4)
 	}
 
 	h3e_pool_destroy(t, pool)
@@ -308,7 +318,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 		testing.expectf(t, hello.error == nil && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
 		big := &jobs[2]
 		testing.expectf(t, big.error == nil && big.status == 200 && len(big.received) == H3E_BIG, "big: %v %d %d bytes", big.error, big.status, len(big.received))
-		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 1)
+		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 3)
 	}
 
 	h3e_pool_destroy(t, pool)
@@ -317,6 +327,76 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 	testing.expect_value(t, app.requests, 3)
 	testing.expect_value(t, app.resets, 1)
+}
+
+h3c_second_user :: proc(
+	t: ^testing.T,
+	host: string,
+	lane_offers: int,
+	offered: net.Address,
+) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}) == nil)
+
+	first_jobs := []H3C_Job{{path = "/hello", method = .GET}}
+	defer h3c_free_jobs(first_jobs)
+	first := new(H3C_Client)
+	defer free(first)
+	h3c_run(first, &app, pool, &roots, first_jobs)
+	opened := sync.sema_wait_with_timeout(&first.done, 60 * time.Second)
+	testing.expect(t, opened, "the first user finished")
+	if opened {
+		hello := &first_jobs[0]
+		testing.expectf(t, hello.error == nil && hello.status == 200, "hello: %v %d", hello.error, hello.status)
+	}
+
+	second_jobs := []H3C_Job{{path = "/hello", method = .GET}}
+	defer h3c_free_jobs(second_jobs)
+	second := new(H3C_Client)
+	defer free(second)
+	second.host = host
+	second.refuse = true
+	if opened {
+		h3c_run(second, &app, pool, &roots, second_jobs)
+		refused := sync.sema_wait_with_timeout(&second.done, 60 * time.Second)
+		testing.expect(t, refused, "the second user finished")
+		if refused {
+			j := &second_jobs[0]
+			testing.expectf(t, j.error == .Policy_Refused, "the second user: %v %d", j.error, j.status)
+			testing.expect(t, !j.on_wire, "the refused request was never on the wire")
+			testing.expect_value(t, intrinsics.atomic_load(&second.policy), lane_offers + 1)
+			testing.expect_value(t, second.offers, lane_offers + 1)
+			for address in second.offered[:second.offers] {
+				testing.expect_value(t, address, net.Endpoint{offered, app.port})
+			}
+		}
+	}
+
+	h3e_pool_destroy(t, pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	testing.expect_value(t, app.requests, 1)
+}
+
+@(test)
+h3_pool_asks_the_address_policy_before_it_reuses_a_lane :: proc(t: ^testing.T) {
+	h3c_second_user(t, "127.0.0.1", 1, net.IP4_Loopback)
+}
+
+@(test)
+h3_pool_lane_is_not_offered_to_another_dial_host :: proc(t: ^testing.T) {
+	h3c_second_user(t, "127.0.0.2", 0, net.IP4_Address{127, 0, 0, 2})
 }
 
 @(test)

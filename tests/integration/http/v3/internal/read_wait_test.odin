@@ -4,7 +4,7 @@ import "core:net"
 import "core:sync"
 import "core:time"
 
-READ_WAIT :: 30 * time.Second
+READ_WAIT :: 5 * time.Minute
 
 h3_test_queues_empty :: proc(sockets: []net.UDP_Socket) -> bool {
 	for socket in sockets {

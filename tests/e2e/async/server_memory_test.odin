@@ -3,9 +3,11 @@ package async_e2e
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -25,7 +27,6 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	limit := async.server_memory_required({
 		workers = 1,
 		request_bytes = request_bytes,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols = {.HTTP1},
 		ws_session = async.ws_session_slot_bytes(sessions) or_else 0,
 	})
@@ -46,7 +47,8 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	large := memory.pools[async.SERVER_POOL_REQUEST_LARGE]
 	testing.expect_value(t, memory.limit_bytes, limit)
 	testing.expect(t, memory.reserved_bytes > 0, "the pools reserved")
-	testing.expect_value(t, memory.prefaulted_bytes, memory.reserved_bytes)
+	connections := (sm_slot_bytes(memory) + 4095) / 4096 * 4096
+	testing.expect_value(t, memory.prefaulted_bytes, memory.reserved_bytes - connections)
 	testing.expect(t, memory.reserved_bytes < limit, "the pools alone, not the limit")
 	testing.expect(t, memory.used_bytes >= memory.prefaulted_bytes, "the gauge counts the region")
 	testing.expect_value(t, blocks.name, "request.block")
@@ -85,6 +87,143 @@ server_memory_holds_connections_back_while_its_pool_is_empty :: proc(t: ^testing
 	for holder in holders[1:] do net.close(holder)
 	us_stop(t, app)
 	us_end(t, app)
+}
+
+sm_slot_bytes :: proc(memory: async.Server_Memory) -> i64 {
+	tcp := memory.pools[async.SERVER_POOL_CONNECTION]
+	h2 := memory.pools[async.SERVER_POOL_H2_CONNECTION]
+	h3 := memory.pools[async.SERVER_POOL_H3_CONNECTION]
+	bytes := i64(tcp.stride) * i64(tcp.count) + i64(h2.stride) * i64(h2.count)
+	return bytes + i64(h3.stride) * i64(h3.count)
+}
+
+SM_REST_BYTES :: 1 << 20
+
+@(test)
+server_memory_holds_nothing_for_connections_that_have_not_come :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls             = us_tls(app),
+		protocols       = {.HTTP1, .HTTP2, .HTTP3},
+		memory_limit    = 512 << 20,
+		max_connections = 1000,
+		http3           = {max_connections = 256, listeners = 2},
+	}
+	if us_start_shared(t, app, &r, config) {
+		memory := async.server_memory(&app.server)
+		slots := sm_slot_bytes(memory)
+		testing.expectf(t, slots > 16 << 20, "the connections are %d octets of the plan", slots)
+		testing.expectf(
+			t,
+			memory.prefaulted_bytes <= memory.reserved_bytes - slots,
+			"%d of %d octets taken at the start, %d of them for connections",
+			memory.prefaulted_bytes,
+			memory.reserved_bytes,
+			slots,
+		)
+		testing.expectf(
+			t,
+			memory.used_bytes <= memory.reserved_bytes - slots + SM_REST_BYTES,
+			"%d octets used with no connection open",
+			memory.used_bytes,
+		)
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+SM_FOLLOWED :: 200
+SM_EDGE_BYTES :: 2 * 65_536
+
+@(test)
+server_memory_follows_the_connections_that_are_open :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = 512, io_capacity = 1024}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		protocols       = {.HTTP1, .HTTP2},
+		memory_limit    = 256 << 20,
+		max_connections = 2 * SM_FOLLOWED,
+	}
+	if us_start(t, app, &r, config) {
+		start := async.server_memory(&app.server)
+		stride := i64(start.pools[async.SERVER_POOL_CONNECTION].stride)
+		for round in 0 ..< 2 {
+			open: [SM_FOLLOWED]net.TCP_Socket
+			for &socket in open {
+				socket = sm_dial(app.port)
+				sm_send(socket, "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n")
+				buffer: [512]u8
+				n, _ := net.recv_tcp(socket, buffer[:])
+				testing.expect(t, strings.has_prefix(string(buffer[:n]), "HTTP/1.1 200"), "served")
+			}
+			full := async.server_memory(&app.server)
+			testing.expect_value(t, full.pools[async.SERVER_POOL_CONNECTION].used, SM_FOLLOWED)
+			testing.expect_value(t, full.pools[async.SERVER_POOL_H2_CONNECTION].used, 0)
+			grown := full.used_bytes - start.used_bytes
+			testing.expectf(
+				t,
+				grown >= SM_FOLLOWED * stride - SM_EDGE_BYTES && grown <= SM_FOLLOWED * stride + SM_REST_BYTES,
+				"round %d: %d connections of %d octets took %d",
+				round,
+				SM_FOLLOWED,
+				stride,
+				grown,
+			)
+			for socket in open do net.close(socket)
+			testing.expect(t, sm_connections_reach(app, 0), "every connection ended")
+			kept := async.SERVER_CONNECTIONS_KEPT * sm_slot_pages_bytes(stride)
+			left := sm_bytes_fall_to(app, start.used_bytes + kept) - start.used_bytes
+			testing.expectf(
+				t,
+				left <= kept,
+				"round %d: %d octets still held once the connections left, %d at most in %d slots, %d while they were open",
+				round,
+				left,
+				kept,
+				async.SERVER_CONNECTIONS_KEPT,
+				grown,
+			)
+		}
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+sm_slot_pages_bytes :: proc(stride: i64) -> i64 {
+	page := i64(posix.sysconf(._PAGESIZE))
+	touched_wherever_it_begins := stride / page + 2
+	return touched_wherever_it_begins * page
+}
+
+sm_bytes_fall_to :: proc(app: ^US_App, most: i64) -> (used: i64) {
+	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
+		used = async.server_memory(&app.server).used_bytes
+		if used <= most do return used
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return used
+}
+
+sm_connections_reach :: proc(app: ^US_App, want: int) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		memory := async.server_memory(&app.server)
+		if memory.pools[async.SERVER_POOL_CONNECTION].used == want {
+			return true
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return false
 }
 
 @(test)
@@ -302,7 +441,6 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	shape := async.Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
@@ -371,24 +509,32 @@ server_tls_record_units_cannot_deadlock_on_partial_frames :: proc(t: ^testing.T)
 	us_end(t, app)
 }
 
+SMH_GUARD :: 5 * time.Minute
+SMH_TEST_GUARD :: 3 * SMH_GUARD
+SMH_OUT_OF_REACH :: time.Hour
+
 SMH_Client :: struct {
-	port:   int,
-	h2:     bool,
-	roots:  ^async.Cert_Pool,
-	attack: bool,
-	path:   string,
-	hold:   time.Duration,
-	served: bool,
-	done:   sync.Sema,
+	port:    int,
+	h2:      bool,
+	roots:   ^async.Cert_Pool,
+	attack:  bool,
+	path:    string,
+	release: ^bool,
+	holding: bool,
+	settled: sync.Sema,
+	served:  bool,
+	done:    sync.Sema,
 }
 
 smh_client_run :: proc(data: rawptr) {
 	c := cast(^SMH_Client)data
 	defer sync.post(&c.done)
-	started := time.tick_now()
+	defer if !sync.atomic_load(&c.holding) {
+		sync.post(&c.settled)
+	}
 	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, c.port})
 	if dialed != nil do return
-	_ = net.set_option(socket, .Receive_Timeout, 60 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, SMH_GUARD)
 	client: Sim_Client
 	client.transport.socket = socket
 	alpn := [1]string{"h2" if c.h2 else "http/1.1"}
@@ -402,7 +548,7 @@ smh_client_run :: proc(data: rawptr) {
 		return
 	}
 	defer tls.abort(&client.conn)
-	if tls.handshake_until(&client.conn, time.time_add(time.now(), 60 * time.Second)) != nil do return
+	if tls.handshake_until(&client.conn, time.time_add(time.now(), SMH_GUARD)) != nil do return
 	if !c.attack {
 		request := "GET /hello HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
 		_, _ = tls.write(&client.conn, transmute([]u8)request)
@@ -420,10 +566,12 @@ smh_client_run :: proc(data: rawptr) {
 	} else {
 		first = fmt.tprintf("POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n", c.path)
 	}
-	_, _ = tls.write(&client.conn, transmute([]u8)first)
+	if _, sent := tls.write(&client.conn, transmute([]u8)first); sent != nil do return
+	sync.atomic_store(&c.holding, true)
+	sync.post(&c.settled)
 	buffer: [4096]u8
 	acked := false
-	for time.tick_since(started) < c.hold {
+	for !sync.atomic_load(c.release) {
 		n, error := tls.read(&client.conn, buffer[:])
 		if error == nil && n > 0 && !acked && c.h2 {
 			_, _ = tls.write(&client.conn, transmute([]u8)string(H2I_SETTINGS_ACK))
@@ -433,6 +581,9 @@ smh_client_run :: proc(data: rawptr) {
 			text := fmt.tprintf("%v", error)
 			if !strings.contains(text, "Timeout") && !strings.contains(text, "Would_Block") do break
 		}
+	}
+	if !sync.atomic_load(c.release) {
+		sync.atomic_store(&c.holding, false)
 	}
 	free_all(context.temp_allocator)
 }
@@ -457,8 +608,12 @@ server_tls_open_requests_hold_no_record_unit_h2_hold :: proc(t: ^testing.T) {
 	smh_run(t, true, "/hold")
 }
 
+smh_records_out :: proc(server: ^async.Server) -> int {
+	return async.server_memory(server).pools[async.SERVER_POOL_TLS_RECORD].used
+}
+
 smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, SMH_TEST_GUARD)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 256, io_capacity = 512}) == nil)
 	assert(async.start(&r) == nil)
@@ -467,17 +622,33 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 	shape := async.Server_Memory_Shape {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
 		connections    = 64,
 	}
+	tls_config := us_tls(app)
+	tls_config.handshake_timeout = SMH_OUT_OF_REACH
+	tls_config.record_timeout = SMH_OUT_OF_REACH
 	config := async.Server_Config {
-		tls             = us_tls(app),
-		protocols       = {.HTTP1, .HTTP2},
-		memory_limit    = async.server_memory_required(shape),
-		max_connections = 64,
+		tls                 = tls_config,
+		protocols           = {.HTTP1, .HTTP2},
+		memory_limit        = async.server_memory_required(shape),
+		max_connections     = 64,
+		record_wait_timeout = SMH_OUT_OF_REACH,
+		http1               = {
+			head_timeout = SMH_OUT_OF_REACH,
+			body_timeout = SMH_OUT_OF_REACH,
+			idle_timeout = SMH_OUT_OF_REACH,
+		},
+		http2               = {
+			idle_timeout          = SMH_OUT_OF_REACH,
+			settings_timeout      = SMH_OUT_OF_REACH,
+			body_timeout          = SMH_OUT_OF_REACH,
+			body_rate_grace       = SMH_OUT_OF_REACH,
+			response_timeout      = SMH_OUT_OF_REACH,
+			response_idle_timeout = SMH_OUT_OF_REACH,
+		},
 	}
 	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
@@ -491,19 +662,59 @@ smh_run :: proc(t: ^testing.T, h2: bool, path: string) {
 	defer delete(attackers, runtime.heap_allocator())
 	threads := make([]^thread.Thread, len(attackers), runtime.heap_allocator())
 	defer delete(threads, runtime.heap_allocator())
+	protocol: async.Protocol = .HTTP2 if h2 else .HTTP1
+	release := false
+	started := 0
+	open := 0
 	for &c, i in attackers {
-		c = {port = app.port, h2 = h2, attack = true, path = path, roots = roots, hold = 20 * time.Second}
+		c = {port = app.port, h2 = h2, attack = true, path = path, roots = roots, release = &release}
 		threads[i] = thread.create_and_start_with_data(&c, smh_client_run)
+		started += 1
+		sync.sema_wait(&c.settled)
+		if !testing.expectf(t, sync.atomic_load(&c.holding), "attacker %d of %d sent its open request", i + 1, len(attackers)) {
+			break
+		}
+		began := time.tick_now()
+		for us_count(&app.requests, protocol) < started && time.tick_since(began) < SMH_GUARD {
+			time.sleep(time.Millisecond)
+		}
+		if !testing.expect_value(t, us_count(&app.requests, protocol), started) {
+			break
+		}
+		open += 1
 	}
-	time.sleep(2 * time.Second)
-	honest := SMH_Client{port = app.port, roots = roots}
-	honest_thread := thread.create_and_start_with_data(&honest, smh_client_run)
-	testing.expect(t, sync.sema_wait_with_timeout(&honest.done, 15 * time.Second), "the honest client ended")
-	thread.join(honest_thread)
-	thread.destroy(honest_thread)
-	testing.expectf(t, honest.served, "h2 %v %s: the honest client was not served", h2, path)
-	for &c, i in attackers {
-		testing.expect(t, sync.sema_wait_with_timeout(&c.done, 60 * time.Second), "an attacker ended")
+	if open == len(attackers) {
+		began := time.tick_now()
+		for smh_records_out(&app.server) != 0 && time.tick_since(began) < SMH_GUARD {
+			time.sleep(time.Millisecond)
+		}
+		testing.expect_value(t, smh_records_out(&app.server), 0)
+		testing.expect_value(t, sync.atomic_load(&app.failure_seen[protocol]), 0)
+		honest := SMH_Client{port = app.port, roots = roots}
+		honest_thread := thread.create_and_start_with_data(&honest, smh_client_run)
+		thread.join(honest_thread)
+		thread.destroy(honest_thread)
+		testing.expectf(t, honest.served, "h2 %v %s: the honest client was not served", h2, path)
+		holding := 0
+		for &c in attackers {
+			holding += int(sync.atomic_load(&c.holding))
+		}
+		memory := async.server_memory(&app.server)
+		log.infof(
+			"h2 %v %s: the honest client was served past %d open requests on %d record units; %d waits for a unit",
+			h2,
+			path,
+			holding,
+			units,
+			memory.record_waits,
+		)
+		testing.expect_value(t, holding, len(attackers))
+		testing.expect_value(t, memory.record_evictions, 0)
+		testing.expect_value(t, memory.record_wait_cuts, 0)
+	}
+	sync.atomic_store(&release, true)
+	for &c, i in attackers[:started] {
+		sync.sema_wait(&c.done)
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 	}
@@ -517,7 +728,6 @@ sml_shape :: proc(connections: int) -> async.Server_Memory_Shape {
 	return {
 		workers        = 2,
 		request_bytes  = async.SERVER_DEFAULT_REQUEST_BYTES,
-		h3_block_bytes = async.h3_request_block_bytes({}),
 		protocols      = {.HTTP1, .HTTP2},
 		tls            = true,
 		ws_session     = async.ws_session_slot_bytes({}) or_else 0,
@@ -597,6 +807,40 @@ server_memory_limit_of_64_mib_serves :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_memory_limit_of_64_mib_leaves_every_protocol_room :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	TASKS :: 4096
+	limit := i64(64 << 20)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = TASKS, io_capacity = 2 * TASKS}) == nil)
+	assert(async.start(&r) == nil)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := sml_config(app, limit, 0)
+	config.protocols = {.HTTP1, .HTTP2, .HTTP3}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	memory := async.server_memory(&app.server)
+	connections := memory.pools[async.SERVER_POOL_CONNECTION].count
+	testing.expectf(t, connections > 0 && connections < TASKS, "%d connections: the limit is the tighter bound", connections)
+	shed := limit / 100 * i64(async.SERVER_LOAD_SHED)
+	testing.expectf(t, memory.used_bytes < shed, "an idle server uses %d of %d", memory.used_bytes, limit)
+	roots := usl_roots()
+	defer usl_roots_destroy(roots)
+	client := SMH_Client{port = app.port, roots = roots}
+	worker := thread.create_and_start_with_data(&client, smh_client_run)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 60 * time.Second), "the client ended")
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, client.served, "one HTTP/1.1 request over TLS")
+	us_stop(t, app)
+	us_end(t, app)
+}
+
+@(test)
 server_memory_limit_at_the_minimum_serves :: proc(t: ^testing.T) {
 	sml_serves_one(t, async.server_memory_required(sml_shape(0)))
 }
@@ -617,4 +861,99 @@ server_memory_refuses_explicit_connections_past_the_share :: proc(t: ^testing.T)
 	testing.expectf(t, needed > limit, "%d connections need %d bytes", SML_CONNECTIONS, needed)
 	testing.expect_value(t, async.server_memory_plan(limit, shape).shortfall_bytes, needed - limit)
 	sml_refused(t, limit, SML_CONNECTIONS)
+}
+
+SMR_PIECES :: [3]int{100, 5_000, 20_000}
+SMR_REQUESTS :: 24
+
+SMR_App :: struct {
+	site:                          UC_Site,
+	served, past, cleared, damaged: int,
+}
+
+smr_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	if async.request_closed(r) {
+		return .Done
+	}
+	a := cast(^SMR_App)user
+	allocator := async.request_allocator(r)
+	whole := true
+	for size in SMR_PIECES {
+		piece, error := make([]u8, size, allocator)
+		whole &&= error == nil && len(piece) == size
+		for &octet in piece do octet = 'x'
+	}
+	_, past := make([]u8, 1 << 20, allocator)
+	a.past += int(past == .Out_Of_Memory)
+	a.cleared += int(mem.free_all(allocator) != .Mode_Not_Implemented)
+	a.damaged += int(async.request_path(r) != "/memory")
+	a.served += int(whole)
+	_ = async.response_text(w, .OK, "ok")
+	return .Done
+}
+
+smr_requests :: proc(t: ^testing.T, a: ^SMR_App, r: ^async.Runtime, protocol: async.Protocol, count: int) {
+	app := &a.site.app
+	configs := [?]async.Client_Config {
+		{dial = uc_dial(app.port, &a.site.roots), protocols = {protocol}, h3_pool = &a.site.pool},
+	}
+	jobs: [SMR_REQUESTS]UC_Job
+	for &job, i in jobs do job = {method = .GET, path = "/memory", after = i}
+	run := UC_Runner{port = app.port, configs = configs[:], jobs = jobs[:count]}
+	uc_run(t, &run, r)
+	for job in jobs[:count] {
+		testing.expectf(t, job.error == nil && job.status == 200, "%v: %v, status %d", protocol, job.error, job.status)
+	}
+	uc_free(&run)
+}
+
+smr_used_settles :: proc(app: ^US_App) -> (used: i64) {
+	used = async.server_memory(&app.server).used_bytes
+	for same := 0; same < 10; {
+		time.sleep(20 * time.Millisecond)
+		now := async.server_memory(&app.server).used_bytes
+		same = same + 1 if now == used else 0
+		used = now
+	}
+
+	return used
+}
+
+smr_used_falls_to :: proc(app: ^US_App, most: i64) -> (used: i64, fell: bool) {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		used = async.server_memory(&app.server).used_bytes
+		if used <= most do return used, true
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return used, false
+}
+
+@(test)
+server_request_memory_goes_with_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	a := new(SMR_App, runtime.heap_allocator())
+	defer free(a, runtime.heap_allocator())
+	app := &a.site.app
+	app.handler = smr_handler
+	if uc_site_start(t, &a.site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		one := i64(0)
+		for size in SMR_PIECES do one += i64(size)
+		for protocol in async.Protocol {
+			smr_requests(t, a, &r, protocol, 2)
+			before := smr_used_settles(app)
+			a.served, a.past = 0, 0
+			smr_requests(t, a, &r, protocol, SMR_REQUESTS)
+			after, fell := smr_used_falls_to(app, before + one / 2)
+			testing.expectf(t, fell, "%v: %d requests left %d octets behind", protocol, SMR_REQUESTS, after - before)
+			testing.expect_value(t, a.served, SMR_REQUESTS)
+			testing.expect_value(t, a.past, SMR_REQUESTS)
+		}
+		testing.expect_value(t, a.cleared, 0)
+		testing.expect_value(t, a.damaged, 0)
+	}
+	uc_site_stop(t, &a.site)
 }

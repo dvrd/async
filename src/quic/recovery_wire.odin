@@ -94,9 +94,13 @@ storage_alias :: proc(m: ^Recovery, data: []u8) -> bool {
 		}
 	}
 
-	resident := bytes.alias(data, mem.slice_to_bytes(m.streams))
+	for page in m.pages {
+		if bytes.alias(data, mem.ptr_to_bytes(page)) {
+			return true
+		}
+	}
 
-	return resident || bytes.alias(data, mem.slice_to_bytes(m.streams_extension))
+	return bytes.alias(data, mem.slice_to_bytes(m.streams))
 }
 
 long_header_size :: proc(m: ^Recovery, space: Space, pn_len, body: int) -> (int, Recovery_Error) {
@@ -538,7 +542,8 @@ recovery_emit :: proc(
 		p^ = {}
 		p.active = true
 		m.packet_active[int(req.space)] |= u64(1) << uint(packet_index)
-        p.path_epoch=m.path_epoch;p.path=m.path
+		p.path_epoch = m.path_epoch
+		p.path = m.path
 		p.number = sp.next_send
 		p.sent_at = now
 		p.sent_bytes = target
@@ -821,21 +826,20 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	has_ecn := false
 	ecn: u64
 	if has_ack {
+		if len(body) < at + 33 {
+			return .Protocol
+		}
+
 		a, aok := get_u64(body[at:])
 		b, bok := get_u64(body[at + 8:])
 		d, dok := get_u64(body[at + 16:])
-
-		if !aok || !bok || !dok || len(body) < at + 33 || d > u64(max(i64)) {
+		e, eok := get_u64(body[at + 25:])
+		assert(aok && bok && dok && eok)
+		if d > u64(max(i64)) {
 			return .Protocol
 		}
 
 		has_ecn = body[at + 24] != 0
-		e, eok := get_u64(body[at + 25:])
-
-		if !eok {
-			return .Protocol
-		}
-
 		ack_largest, ack_smallest, ack_delay, ecn = a, b, i64(d), e
 		at += 33
 	}
@@ -845,11 +849,15 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	fin := false
 
 	if flags & RECOVERY_FLAG_STREAM != 0 {
+		if len(body) < at + 19 {
+			return .Protocol
+		}
+
 		id, idok := get_u64(body[at:])
 		off, ook := get_u64(body[at + 8:])
 		ln, lok := get_u16(body[at + 16:])
-
-		if !idok || !ook || !lok || len(body) < at + 19 + int(ln) {
+		assert(idok && ook && lok)
+		if len(body) < at + 19 + int(ln) {
 			return .Protocol
 		}
 
@@ -859,12 +867,13 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	}
 
 	if flags & RECOVERY_FLAG_RESET != 0 {
-		id, idok := get_u64(body[at:])
-		final, fok := get_u64(body[at + 8:])
-
-		if !idok || !fok {
+		if len(body) < at + 16 {
 			return .Protocol
 		}
+
+		id, idok := get_u64(body[at:])
+		final, fok := get_u64(body[at + 8:])
+		assert(idok && fok)
 
 		stream_id, reset_final = id, final
 		at += 16
@@ -921,6 +930,7 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 			max_streams = m.max_streams_send,
 			recv_max_data = m.recv_max_data,
 			recv_max_stream_data = m.max_stream_data_recv,
+			recv_max_uni_stream_data = m.max_uni_stream_data_recv,
 			recv_max_streams = m.max_streams_recv,
 		}
 
@@ -1043,7 +1053,7 @@ recovery_stream_send_admit :: proc(
 		}
 
 		slot = alloc_stream(m, id)
-		stream_at(m, slot).recv_max = m.max_stream_data_recv
+		stream_at(m, slot).recv_max = recovery_receive_start(m, id)
 	}
 
 	s := stream_at(m, slot)
@@ -1160,7 +1170,7 @@ recovery_stream_receive_admit :: proc(
 	}
 
 	high, old_contiguous: u64
-	limit := m.max_stream_data_recv
+	limit := recovery_receive_start(m, id)
 
 	if slot >= 0 {
 		s := stream_at(m, slot)
@@ -1282,20 +1292,68 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 	}
 
 	if u64(n) > (u64(1) << 62) - 1 - m.recv_max_data { return .Invalid_Input }
-	if u64(n) > (u64(1) << 62) - 1 - stream_at(m, slot).recv_max { return .Invalid_Input }
-
-	stream_limit := stream_at(m, slot).recv_max + u64(n)
 
 	if e := recovery_consume_recv(m, id, n); e != .None {
 		return e
 	}
 
-	m.recv_max_data += u64(n)
-	if resumed_slot := find_stream(m, id); resumed_slot >= 0 {
-		stream_at(m, resumed_slot).recv_max = stream_limit
-	}
+	_ = recovery_receive_grant(m, u64(n))
 
 	return .None
+}
+
+recovery_stream_receive_discard :: proc(m: ^Recovery, id: u64) -> (highest, granted: u64) {
+	slot := find_stream(m, id)
+
+	if slot < 0 {
+		return 0, 0
+	}
+
+	s := stream_at(m, slot)
+	assert(s.recv_highest >= s.consumed)
+	unread := min(s.recv_highest - s.consumed, (u64(1) << 62) - 1 - m.recv_max_data)
+	sub_recv_retained(m, s, s.recv_retained)
+	s.consumed = s.recv_highest
+	s.recv_got = s.recv_highest
+
+	if s.recv == .Size_Known {
+		s.recv = .Data_Recvd
+	}
+
+	return s.recv_highest, recovery_receive_grant(m, unread)
+}
+
+recovery_stream_receive_allow :: proc(m: ^Recovery, id: u64, limit: u64) {
+	assert(limit < u64(1) << 62)
+	slot := find_stream(m, id)
+
+	if slot < 0 {
+		return
+	}
+
+	s := stream_at(m, slot)
+	s.recv_max = max(s.recv_max, limit)
+}
+
+recovery_receive_grant :: proc(m: ^Recovery, n: u64) -> (granted: u64) {
+	paid := min(n, m.recv_withheld)
+	m.recv_withheld -= paid
+	m.recv_max_data += n - paid
+
+	return n - paid
+}
+
+recovery_receive_withhold :: proc(m: ^Recovery, n: u64) {
+	m.recv_withheld += n
+}
+
+recovery_receive_lend :: proc(m: ^Recovery, n: u64) {
+	if n > (u64(1) << 62) - 1 - m.recv_max_data {
+		return
+	}
+
+	m.recv_max_data += n
+	m.recv_withheld += n
 }
 
 recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Recovery_Error) {
@@ -1315,10 +1373,10 @@ recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Rec
 		credit = min(s.recv_highest - s.consumed, (u64(1) << 62) - 1 - m.recv_max_data)
 	}
 
-	m.recv_max_data += credit
+	credit = recovery_receive_grant(m, credit)
 	sub_send_retained(m, s, s.send_retained)
 	sub_recv_retained(m, s, s.recv_retained)
 	stream_detach_packets(m, slot)
-	release_stream(m, s)
+	release_stream(m, slot)
 	return credit, .None
 }

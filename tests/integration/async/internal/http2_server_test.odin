@@ -9,7 +9,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-H2S_BODY :: 32 << 20
+H2S_BODY :: 8 << 20
 H2S_CLOSE :: 2900 * time.Millisecond
 H2S_HOLD :: 5 * time.Second
 
@@ -137,9 +137,10 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 					return .Done
 				}
 				config := Server_Config {
-					endpoint  = {net.IP4_Loopback, 0},
-					protocols = {.HTTP2},
-					http2     = {response_timeout = H2S_CLOSE, response_min_rate = -1},
+					endpoint     = {net.IP4_Loopback, 0},
+					protocols    = {.HTTP2},
+					http2        = {response_timeout = H2S_CLOSE, response_min_rate = -1},
+					memory_limit = 32 * H2S_BODY,
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, run)
 				if run.begin != nil {
@@ -428,16 +429,16 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 	h2s_yield_case(t, short)
 }
 
-H2S_MOVED_BODY :: H1_DEFAULT_REQUEST_BYTES + 12345
-H2S_INLINE_BODY :: 1234
+H2S_LONG_BODY :: H1_DEFAULT_REQUEST_BYTES + 12345
+H2S_SMALL_BODY :: 1234
 
-H2S_Moved_End :: enum {
+H2S_Kept_End :: enum {
 	Read,
 	Reset,
 	Close,
 }
 
-H2S_Moved_Run :: struct {
+H2S_Kept_Run :: struct {
 	size:     int,
 	r:        Runtime,
 	s:        Server,
@@ -447,17 +448,10 @@ H2S_Moved_Run :: struct {
 	ready:    sync.Sema,
 	begun:    bool,
 	answered: bool,
-	mutex:    sync.Mutex,
 	bodies:   int,
-	live:     [dynamic]rawptr,
 }
 
-h2s_moved_live :: proc(run: ^H2S_Moved_Run) -> int {
-	sync.guard(&run.mutex)
-	return len(run.live)
-}
-
-h2s_moved_allocator_proc :: proc(
+h2s_kept_allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
 	size, alignment: int,
@@ -468,46 +462,33 @@ h2s_moved_allocator_proc :: proc(
 	[]u8,
 	mem.Allocator_Error,
 ) {
-	run := cast(^H2S_Moved_Run)data
-	result, error := runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
-	sync.guard(&run.mutex)
-	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) &&
-	   error == nil &&
-	   size >= run.size &&
-	   size < run.size + 256 {
-		run.bodies += 1
-		append(&run.live, raw_data(result))
+	run := cast(^H2S_Kept_Run)data
+
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size >= run.size && size < run.size + 256 {
+		intrinsics.atomic_add(&run.bodies, 1)
 	}
-	if mode == .Free {
-		for pointer, i in run.live {
-			if pointer == old_memory {
-				unordered_remove(&run.live, i)
-				break
-			}
-		}
-	}
-	return result, error
+
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
 }
 
 H2S_NO_CREDIT :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
 H2S_RESET :: "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
 
-h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY) {
-	run := new(H2S_Moved_Run)
+h2s_kept_case :: proc(t: ^testing.T, end: H2S_Kept_End, size := H2S_LONG_BODY) {
+	run := new(H2S_Kept_Run)
 	run.size = size
-	inline := size != H2S_MOVED_BODY
+	least := max(size / REQUEST_BLOCK_BYTES, 1)
 	defer free(run)
-	defer delete(run.live)
 	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
 	testing.expect(t, start(&run.r) == nil)
 	run.task = {
 		data = run,
 		resume = proc(data: rawptr) -> Resume_Result {
-			run := cast(^H2S_Moved_Run)data
+			run := cast(^H2S_Kept_Run)data
 			if !run.begun {
 				run.begun = true
 				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
-					run := cast(^H2S_Moved_Run)user
+					run := cast(^H2S_Kept_Run)user
 					body := make([]u8, run.size + 1, runtime.heap_allocator())
 					for &octet, i in body {
 						octet = u8('a' + i % 26)
@@ -523,7 +504,7 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 				config := Server_Config {
 					endpoint  = {net.IP4_Loopback, 0},
 					protocols = {.HTTP2},
-					http2     = {allocator = {h2s_moved_allocator_proc, run}},
+					http2     = {allocator = {h2s_kept_allocator_proc, run}},
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, run)
 				if run.begin != nil {
@@ -536,10 +517,10 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 			return server_resume(&run.s)
 		},
 		on_cancel = proc(data: rawptr) -> Resume_Result {
-			return server_cancel(&(cast(^H2S_Moved_Run)data).s)
+			return server_cancel(&(cast(^H2S_Kept_Run)data).s)
 		},
 		on_done = proc(data: rawptr) {
-			server_destroy(&(cast(^H2S_Moved_Run)data).s)
+			server_destroy(&(cast(^H2S_Kept_Run)data).s)
 		},
 	}
 	testing.expect(t, spawn(&run.r, &run.task) == nil)
@@ -547,7 +528,6 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 		shutdown(&run.r)
 		testing.expect(t, join(&run.r) == nil)
 		testing.expect(t, destroy(&run.r) == nil)
-		testing.expect_value(t, len(run.live), 0)
 	}
 	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
 	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
@@ -588,8 +568,8 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 			}
 		}
 		testing.expect(t, whole, "the body arrived as the handler gave it")
-		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0 if inline else 1)
-		testing.expect_value(t, h2s_moved_held(run, inline, 0), 0)
+		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0)
+		testing.expect_value(t, h2s_kept_blocks(run, 0, 0), 0)
 		return
 	}
 
@@ -608,7 +588,8 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 	testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
 	h2s_read(&c)
 	testing.expect_value(t, c.data, 0)
-	testing.expect_value(t, h2s_moved_held(run, inline, 1), 1)
+	held := h2s_kept_blocks(run, least, least + 2)
+	testing.expectf(t, held >= least && held <= least + 2, "an answer of %d octets holds %d blocks", size, held)
 	if end == .Reset {
 		reset := H2S_RESET
 		_, sent = net.send_tcp(c.socket, transmute([]u8)reset)
@@ -617,28 +598,24 @@ h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End, size := H2S_MOVED_BODY
 		net.close(c.socket)
 		closed = true
 	}
-	for h2s_moved_held(run, inline, 0) > 0 && time.tick_since(began) < 30 * time.Second {
+	for h2s_kept_blocks(run, 0, 0) > 0 && time.tick_since(began) < 30 * time.Second {
 		if !closed {
 			h2s_read(&c)
 		} else {
 			time.sleep(time.Millisecond)
 		}
 	}
-	testing.expect_value(t, h2s_moved_held(run, inline, 0), 0)
-	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0 if inline else 1)
+	testing.expect_value(t, h2s_kept_blocks(run, 0, 0), 0)
+	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 0)
 }
 
-h2s_moved_held :: proc(run: ^H2S_Moved_Run, inline: bool, want: int) -> int {
-	if !inline {
-		return h2s_moved_live(run)
-	}
-
+h2s_kept_blocks :: proc(run: ^H2S_Kept_Run, least, most: int) -> int {
 	began := time.tick_now()
 	for {
 		memory := server_memory(&run.s)
+		assert(memory.pools[SERVER_POOL_REQUEST_LARGE].used == 0, "an answer took a large block")
 		used := memory.pools[SERVER_POOL_REQUEST_BLOCK].used
-		large := memory.pools[SERVER_POOL_REQUEST_LARGE].used
-		if used == want && (want > 0 || large == 0) {
+		if used >= least && used <= most {
 			return used
 		}
 		if time.tick_since(began) > 5 * time.Second {
@@ -649,35 +626,12 @@ h2s_moved_held :: proc(run: ^H2S_Moved_Run, inline: bool, want: int) -> int {
 }
 
 @(test)
-h2_server_sends_a_moved_body_without_a_second_copy :: proc(t: ^testing.T) {
+h2_server_keeps_a_whole_answer_in_the_blocks_of_its_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
-	h2s_moved_case(t, .Read)
-}
 
-@(test)
-h2_server_frees_a_moved_body_on_reset_and_close :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	h2s_moved_case(t, .Reset)
-	h2s_moved_case(t, .Close)
-}
-
-@(test)
-h2_server_sends_a_small_body_from_its_request_block :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	h2s_moved_case(t, .Read, H2S_INLINE_BODY)
-}
-
-@(test)
-h2_server_sends_a_body_past_a_block_from_a_large_request_block :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	h2s_moved_case(t, .Read, 20000)
-	h2s_moved_case(t, .Reset, 20000)
-	h2s_moved_case(t, .Close, 20000)
-}
-
-@(test)
-h2_server_gives_back_a_held_body_block_on_reset_and_close :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	h2s_moved_case(t, .Reset, H2S_INLINE_BODY)
-	h2s_moved_case(t, .Close, H2S_INLINE_BODY)
+	for size in ([3]int{H2S_SMALL_BODY, 20000, H2S_LONG_BODY}) {
+		h2s_kept_case(t, .Read, size)
+		h2s_kept_case(t, .Reset, size)
+		h2s_kept_case(t, .Close, size)
+	}
 }

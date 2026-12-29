@@ -8,15 +8,21 @@ import "core:sync"
 Block_Pool :: struct {
 	block_bytes: int,
 	keep:        int,
+	own:         int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
 	fixed:       bool,
+	serialized:  bool,
 	overflow:    ^Block_Overflow,
 	batch:       int,
 	large:       ^Block_Pool,
 	owner:       uintptr,
 	spare:       ^Block_Link,
 	spares:      int,
+	promised:    int,
+	pledged:     int,
+	idle:        int,
+	idle_due:    i64,
 	returned:    ^Block_Link,
 	out:         int,
 	away:        int,
@@ -38,7 +44,7 @@ Block_Pool_Stats :: struct {
 	fresh, reused: int,
 	given_home, given_away: int,
 	drained, freed: int,
-	stolen, spilled, exhausted: int,
+	stolen, spilled, spilled_idle, exhausted: int,
 }
 
 Block_Link :: struct {
@@ -70,6 +76,7 @@ Block_Overflow :: struct {
 	waiting:     int,
 	ordered:     bool,
 	classes:     [BLOCK_WAIT_CLASSES]int,
+	demand:      Block_Demand,
 }
 
 Block_Pool_Config :: struct {
@@ -77,6 +84,7 @@ Block_Pool_Config :: struct {
 	keep:        int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
+	serialized:  bool,
 }
 
 block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocator_Error {
@@ -91,9 +99,37 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 		keep        = config.keep,
 		backing     = tree_backing(config.backing),
 		gauge       = config.gauge,
+		serialized  = config.serialized,
 	}
 
 	return .None
+}
+
+block_pool_create :: proc(
+	config: Block_Pool_Config,
+	allocator: mem.Allocator,
+) -> (
+	^Block_Pool,
+	Allocator_Error,
+) {
+	pool, refused := new(Block_Pool, tree_backing(allocator))
+
+	if refused != nil do return nil, .Exhausted
+	if error := block_pool_init(pool, config); error != .None {
+		free(pool, tree_backing(allocator))
+		return nil, error
+	}
+
+	return pool, .None
+}
+
+block_pool_release :: proc(owner: ^^Block_Pool, allocator: mem.Allocator) {
+	pool := owner^
+
+	if pool == nil do return
+	owner^ = nil
+	block_pool_destroy(pool)
+	free(pool, tree_backing(allocator))
 }
 
 block_pool_init_fixed :: proc(
@@ -114,12 +150,14 @@ block_pool_init_fixed :: proc(
 	pool^ = {
 		block_bytes  = block_bytes,
 		keep         = keep,
+		own          = count,
 		backing      = tree_backing({}),
 		fixed        = true,
 		overflow     = overflow,
 		batch        = block_pool_batch(keep),
 		spare        = spare,
 		spares       = threaded,
+		idle         = threaded,
 		first_ticket = max(u64),
 		first_woken  = max(u64),
 		least        = max(u64),
@@ -148,6 +186,24 @@ block_overflow_init :: proc(
 		count       = count,
 	}
 
+	return .None
+}
+
+block_overflow_init_on_demand :: proc(
+	overflow: ^Block_Overflow,
+	region: []u8,
+	block_bytes: int,
+	next: []u32,
+	keep: int,
+	gauge: ^i64,
+) -> Allocator_Error {
+	if overflow == nil do return .Invalid_Handle
+	if !block_region_valid(region, block_bytes) || len(region) == 0 do return .Invalid_Argument
+	count := len(region) / block_bytes
+
+	if len(next) != count || keep < 0 do return .Invalid_Argument
+	overflow^ = { block_bytes = block_bytes, spares = count, count = count }
+	block_demand_init(&overflow.demand, region, block_bytes, next, keep, gauge)
 	return .None
 }
 
@@ -188,10 +244,9 @@ block_pool_steal :: proc(pool: ^Block_Pool, want: int, least := 1) -> int {
 	stolen := 0
 
 	for stolen < want {
-		link := overflow.spare
+		link := block_overflow_next(overflow)
 
 		if link == nil do break
-		overflow.spare = link.next
 		link.next = pool.spare
 		pool.spare = link
 		stolen += 1
@@ -205,6 +260,14 @@ block_pool_steal :: proc(pool: ^Block_Pool, want: int, least := 1) -> int {
 	return stolen
 }
 
+block_overflow_next :: proc(overflow: ^Block_Overflow) -> ^Block_Link {
+	link := overflow.spare
+
+	if link == nil do return block_demand_take(&overflow.demand)
+	overflow.spare = link.next
+	return link
+}
+
 block_overflow_put :: proc(
 	overflow: ^Block_Overflow,
 	first, last: ^Block_Link,
@@ -215,8 +278,19 @@ block_overflow_put :: proc(
 	last.next = overflow.spare
 	overflow.spare = first
 	sync.atomic_store(&overflow.spares, overflow.spares + count)
+	if block_demand_on(&overflow.demand) do block_overflow_trim(overflow)
 	sync.mutex_unlock(&overflow.mu)
 	block_overflow_wake(overflow, count)
+}
+
+block_overflow_trim :: proc(overflow: ^Block_Overflow) {
+	demand := &overflow.demand
+
+	for overflow.spares - demand.absents > demand.keep {
+		link := overflow.spare
+		overflow.spare = link.next
+		block_demand_give(demand, link)
+	}
 }
 
 block_overflow_wake :: proc(overflow: ^Block_Overflow, count: int) {
@@ -277,20 +351,55 @@ block_overflow_give :: proc(overflow: ^Block_Overflow, link: ^Block_Link) {
 }
 
 block_pool_spill :: proc(pool: ^Block_Pool) -> int {
-	if pool.spares <= pool.keep do return 0
+	if pool.spares <= max(pool.keep, pool.promised) do return 0
 	assert(pool.overflow != nil)
-	kept := min(pool.keep, pool.batch)
-	count := pool.spares - kept
-	first := pool.spare
-	last := first
+	count := pool.spares - max(block_pool_spill_kept(pool), pool.promised)
+	first, last := block_pool_cut(pool, count)
+	pool.idle = min(pool.idle, pool.spares)
+	pool.stats.spilled += count
+	block_overflow_put(pool.overflow, first, last, count)
+	return count
+}
+
+block_pool_cut :: proc(pool: ^Block_Pool, count: int) -> (first, last: ^Block_Link) {
+	first = pool.spare
+	last = first
 
 	for _ in 1 ..< count {
 		last = last.next
 	}
 
 	pool.spare = last.next
-	pool.spares = kept
-	pool.stats.spilled += count
+	pool.spares -= count
+	return first, last
+}
+
+block_pool_spill_kept :: proc(pool: ^Block_Pool) -> int {
+	if pool.keep > 2 * BLOCK_STEAL_BATCH do return pool.keep - pool.batch
+	return min(pool.keep, pool.batch)
+}
+
+BLOCK_IDLE_PERIOD :: 1_000_000
+
+block_pool_spill_idle :: proc(pool: ^Block_Pool, now_us: i64, vacant: bool) -> int {
+	if !pool.fixed || pool.overflow == nil do return 0
+	block_claim(pool)
+	pool.promised = 0
+	assert(pool.idle >= 0 && pool.idle <= pool.spares)
+	if !vacant && now_us < pool.idle_due do return 0
+	if sync.atomic_load(&pool.returned) != nil do block_pool_drain(pool)
+	unused := pool.spares if vacant else (pool.idle + 1) / 2
+	count := min(unused, pool.spares - pool.batch)
+	pool.idle_due = now_us + BLOCK_IDLE_PERIOD
+
+	if count <= 0 || sync.atomic_load(&pool.waiting) > 0 {
+		pool.idle = pool.spares
+		return 0
+	}
+
+	first, last := block_pool_cut(pool, count)
+	pool.idle = pool.spares
+	pool.stats.spilled_idle += count
 	block_overflow_put(pool.overflow, first, last, count)
 	return count
 }
@@ -306,8 +415,35 @@ block_pool_ready :: proc(pool: ^Block_Pool, need: int) -> bool {
 	return false
 }
 
+block_pool_promise :: proc(pool: ^Block_Pool, need: int) -> bool {
+	assert(need >= 0)
+	pool.promised = 0
+
+	if !block_pool_ready(pool, need) {
+		return false
+	}
+
+	pool.promised = need
+	return true
+}
+
+block_pool_capacity :: proc(pool: ^Block_Pool) -> int {
+	assert(pool.fixed, "only a pool over a region has a capacity")
+
+	if pool.overflow == nil {
+		return pool.own
+	}
+
+	return pool.own + pool.overflow.count
+}
+
 block_pool_has :: proc(pool: ^Block_Pool, need: int) -> bool {
 	return block_pool_gather(pool, need)
+}
+
+block_pool_reach :: proc(pool: ^Block_Pool) -> int {
+	if pool.overflow == nil do return pool.spares
+	return pool.spares + sync.atomic_load(&pool.overflow.spares)
 }
 
 block_pool_gather :: proc(pool: ^Block_Pool, need: int) -> bool {
@@ -423,10 +559,9 @@ block_pool_ticket :: proc(pool: ^Block_Pool, class: u8 = 0) -> u64 {
 	return u64(class) * BLOCK_CLASS_TICKETS + sync.atomic_add(counter, 1) + 1
 }
 
-block_pool_newest :: proc(
+block_pool_shed :: proc(
 	pool: ^Block_Pool,
 	class: u8,
-	skip: proc(waiter: ^Block_Waiter) -> bool,
 	act: proc(waiter: ^Block_Waiter),
 ) -> bool {
 	pools := pool.overflow.pools if pool.overflow != nil else ([^]Block_Pool)(pool)[:1]
@@ -435,34 +570,25 @@ block_pool_newest :: proc(
 		return false
 	}
 
-	for _ in 0 ..< 2 {
-		newest: ^Block_Pool
-		ticket: u64
+	for &other in pools do sync.mutex_lock(&other.wait_mu)
+	defer for &other in pools do sync.mutex_unlock(&other.wait_mu)
 
-		for &other in pools {
-			sync.mutex_lock(&other.wait_mu)
-			for w := other.waiter; w != nil; w = w.next {
-				if block_ticket_class(w.ticket) != class do continue
-				if w.ticket <= ticket || skip(w) do continue
-				newest, ticket = &other, w.ticket
-			}
+	home: ^Block_Pool
+	newest: ^Block_Waiter
 
-			sync.mutex_unlock(&other.wait_mu)
-		}
-
-		if newest == nil do return false
-		sync.mutex_lock(&newest.wait_mu)
-		defer sync.mutex_unlock(&newest.wait_mu)
-
-		for w := newest.waiter; w != nil; w = w.next {
-			if w.ticket == ticket && !skip(w) {
-				act(w)
-				return true
-			}
+	for &other in pools {
+		for w := other.waiter; w != nil; w = w.next {
+			if block_ticket_class(w.ticket) != class do continue
+			if newest != nil && w.ticket < newest.ticket do continue
+			home, newest = &other, w
 		}
 	}
 
-	return false
+	if newest == nil do return false
+	block_pool_unqueue(home, newest)
+	block_pool_publish(home)
+	act(newest)
+	return true
 }
 
 BLOCK_WAIT_CLASSES :: 2
@@ -522,6 +648,12 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 	defer block_pool_publish(pool)
 	if waiter.woken do block_pool_unwoken(pool, waiter)
 	if !waiter.queued do return false
+	block_pool_unqueue(pool, waiter)
+	return true
+}
+
+block_pool_unqueue :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
+	assert(waiter.queued)
 	at := &pool.waiter
 
 	for at^ != waiter {
@@ -532,7 +664,6 @@ block_pool_unwait :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) -> (dequeued
 	at^ = waiter.next
 	waiter.next, waiter.queued = nil, false
 	block_pool_waiting(pool, -1, waiter.ticket)
-	return true
 }
 
 block_pool_wait_end :: proc(pool: ^Block_Pool, waiter: ^Block_Waiter) {
@@ -587,6 +718,7 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 	ensure(block_pool_out(pool) == 0, "budget: a block pool destroyed with blocks out")
 	ensure(sync.atomic_load(&pool.waiting) == 0, "budget: a block pool destroyed with waiters")
 	ensure(pool.woken == nil, "budget: a block pool destroyed with woken waiters")
+	ensure(sync.atomic_load(&pool.pledged) == 0, "budget: a block pool destroyed with pledges")
 	block_pool_drain(pool)
 	for !pool.fixed && pool.spare != nil {
 		link := pool.spare
@@ -603,8 +735,11 @@ block_pool_destroy :: proc(pool: ^Block_Pool) {
 
 block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 	if pool.fixed {
-		if pool.spares > 0 {
+		if pool.spares > pool.idle {
 			block_claim(pool)
+		} else if pool.spares > 0 {
+			block_claim(pool)
+			pool.idle = pool.spares - 1
 		} else if !block_pool_ready(pool, 1) {
 			return nil, Allocator_Error.Exhausted
 		}
@@ -618,6 +753,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, Error) {
 		link := pool.spare
 		pool.spare = link.next
 		pool.spares -= 1
+		pool.promised = max(pool.promised - 1, 0)
 		pool.stats.reused += 1
 		block_out_add(pool, 1)
 		block := cast([^]u8)link
@@ -670,6 +806,7 @@ block_take_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) -> Error {
 	}
 
 	pool.spares -= len(blocks)
+	pool.idle = min(pool.idle, pool.spares)
 	pool.stats.reused += len(blocks)
 	block_out_add(pool, len(blocks))
 	return nil
@@ -690,7 +827,7 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	sanitizer.address_unpoison(block[:size_of(Block_Link)])
 	sanitizer.address_poison(block[size_of(Block_Link):pool.block_bytes])
 
-	if sync.atomic_load(&pool.owner) == block_thread_identity() {
+	if block_pool_home(pool) {
 		pool.stats.given_home += 1
 		block_out_add(pool, -1)
 		block_give_home(pool, link)
@@ -758,6 +895,7 @@ block_give_all :: proc(pool: ^Block_Pool, blocks: [][^]u8) {
 
 block_pool_lend :: proc(pool: ^Block_Pool) -> bool {
 	if !pool.fixed || pool.overflow == nil do return false
+	if block_demand_on(&pool.overflow.demand) do return true
 	if sync.atomic_load(&pool.waiting) > 0 do return false
 	return sync.atomic_load(&pool.overflow.waiting) > 0
 }
@@ -799,7 +937,7 @@ block_held_check :: proc(pool: ^Block_Pool, block: [^]u8, taken: bool) {
 		if taken {
 			ensure(!(key in pool.held), "budget: a block handed out while it is still out")
 			if pool.held == nil {
-				pool.held = make(map[uintptr]bool, pool.backing)
+				pool.held = make(map[uintptr]bool, tree_backing({}))
 			}
 
 			pool.held[key] = true
@@ -819,10 +957,13 @@ block_pool_out :: proc(pool: ^Block_Pool) -> int {
 	return out - sync.atomic_load(&pool.away)
 }
 
-block_claim :: proc(pool: ^Block_Pool) {
-	thread := block_thread_identity()
+block_pool_home :: proc(pool: ^Block_Pool) -> bool {
+	return sync.atomic_load(&pool.owner) == block_thread_identity() || pool.serialized
+}
 
-	if sync.atomic_load(&pool.owner) == thread do return
+block_claim :: proc(pool: ^Block_Pool) {
+	if block_pool_home(pool) do return
+	thread := block_thread_identity()
 	_, claimed := sync.atomic_compare_exchange_strong(&pool.owner, 0, thread)
 
 	ensure(claimed, "budget: a block pool taken from by a second thread")

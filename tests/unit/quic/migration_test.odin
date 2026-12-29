@@ -21,7 +21,7 @@ zero_cid_manager_supports_normal_application_and_nonzero_cid_retirement :: proc(
 			peer_authenticated  = true,
 			handshake_discarded = true,
 		}
-		owner.one_rtt_write = c.hs.zero_rtt_read
+		owner.one_rtt_write = c.hs.zero_rtt
 		owner.one_rtt_write.zero_rtt = false
 		owner.one_rtt_write.one_rtt = true
 		owner.one_rtt_read = owner.one_rtt_write
@@ -101,11 +101,9 @@ two_path_challenges_on_one_path_are_both_queued :: proc(t: ^testing.T) {
 	p.paths[1] = Path_Frame{token = second}
 	p.paths[2] = Path_Frame{response = true, token = third}
 	testing.expect_value(t, migration_receive(c, 0, 1, .One_RTT, 0, &p, nil), Connection_Error.None)
-	path := c.migration.paths[0]
-	testing.expect_value(t, path.response_n, 2)
-	testing.expect(t, path.response_pending)
-	testing.expect_value(t, path.responses[0], first)
-	testing.expect_value(t, path.responses[1], second)
+	testing.expect_value(t, c.path_responses.n, 2)
+	testing.expect_value(t, c.path_responses.items[0], Path_Response{token = first})
+	testing.expect_value(t, c.path_responses.items[1], Path_Response{token = second})
 }
 
 cid_fixture :: proc(c: ^Connection) {
@@ -186,7 +184,7 @@ preferred_address_decline_retires_without_selection_and_remembers_duplicates :: 
 	testing.expect_value(t, decline_preferred_address(&c, id[:], token[:]), .None)
 	testing.expect_value(t, c.peer_cid, before)
 	testing.expect_value(t, c.migration.peer_sequence, u64(0))
-	testing.expect(t, c.migration.declined_preferred.used && peer_was_retired(&c, 1))
+	testing.expect(t, c.migration.declined_preferred.used && peer_was_retired(c.migration.retired_peer, 1))
 	testing.expect_value(t, peer_id_index(&c, 1), -1)
 	for &retired in c.migration.retire {
 		if retired.used && retired.sequence == 1 {
@@ -228,20 +226,85 @@ preferred_address_decline_retires_without_selection_and_remembers_duplicates :: 
 @(test)
 retired_peer_history_merges_holes_and_never_forgets_a_retired_id :: proc(t: ^testing.T) {
 	r: Retired_Peer_Ids
-	for value in ([]u64{2, 4, 1, 0}) {testing.expect_value(t, retired_peer_record(&r, value), .None)}
-	testing.expect_value(t, r.base, u64(3))
-	testing.expect_value(t, r.n, 1)
-	testing.expect_value(t, r.values[0], u64(4))
-	testing.expect_value(t, retired_peer_record(&r, 3), .None)
-	testing.expect_value(t, r.base, u64(5))
-	testing.expect_value(t, r.n, 0)
-	for i in 0 ..< CID_CONTROL_SLOTS {testing.expect_value(t, retired_peer_record(&r, u64(100 + i * 2)), .None)}
-	before := r
-	testing.expect_value(t, retired_peer_record(&r, 1000), .Capacity)
-	testing.expect_value(t, r, before)
+	retired :: proc(r: Retired_Peer_Ids) -> (set: bit_set[0 ..< 128]) {
+		for sequence in 0 ..< 128 {
+			if peer_was_retired(r, u64(sequence)) do set += {sequence}
+		}
+
+		return
+	}
+
+	for value in ([]u64{2, 4, 1, 0}) do retired_peer_record(&r, value)
+	testing.expect_value(t, r.base, 3)
+	testing.expect_value(t, retired(r), bit_set[0 ..< 128]{0, 1, 2, 4})
+	retired_peer_record(&r, 1)
+	retired_peer_record(&r, 3)
+	testing.expect_value(t, r, Retired_Peer_Ids{base = 5})
+	last := 5 + RETIRED_PEER_WINDOW - 1
+	retired_peer_record(&r, u64(last))
+	testing.expect_value(t, retired(r), bit_set[0 ..< 128]{0, 1, 2, 3, 4, last})
+	testing.expect(t, !peer_was_retired(r, u64(last + 1)) && !peer_was_retired(r, max(u64)))
+	retired_peer_advance(&r, 4)
+	testing.expect_value(t, r.base, 5)
+	retired_peer_advance(&r, u64(last - 1))
+	testing.expect_value(t, retired(r), retired({base = u64(last - 1)}) + {last})
+	retired_peer_advance(&r, u64(last))
+	testing.expect_value(t, r, Retired_Peer_Ids{base = u64(last + 1)})
+	retired_peer_record(&r, u64(last + 3))
 	retired_peer_advance(&r, 1000)
-	testing.expect_value(t, r.base, u64(1000))
-	testing.expect_value(t, r.n, 0)
+	testing.expect_value(t, r, Retired_Peer_Ids{base = 1000})
+}
+
+@(test)
+cid_numbered_past_what_a_peer_can_have_issued_is_refused :: proc(t: ^testing.T) {
+	for past in 0 ..= 1 {
+		c: Connection
+		cid_fixture(&c)
+		retired_peer_advance(&c.migration.retired_peer, 7)
+		p := Parsed { new_id_n = 1 }
+		p.new_ids[0] = CID_Frame {
+			sequence = u64(7 + RETIRED_PEER_WINDOW - 1 + past),
+			id       = []u8{9, 9, 9, 9},
+			token    = {0 = 9},
+		}
+		e := migration_receive(&c, 10, 1, .One_RTT, 1, &p, c.local_cid[:8])
+		testing.expect_value(t, e, Connection_Error.None if past == 0 else Connection_Error.Protocol)
+		testing.expect_value(t, c.fail_code, u64(0) if past == 0 else u64(0x9))
+	}
+}
+
+@(test)
+path_answers_stay_with_their_path :: proc(t: ^testing.T) {
+	c: Connection
+	cid_fixture(&c)
+
+	for i in 1 ..< PATH_SLOTS {
+		c.migration.paths[i] = Path {
+			used       = true,
+			validated  = true,
+			endpoint   = {net.IP4_Loopback, 2000 + i},
+			expires_at = 10,
+		}
+	}
+
+	for path, i in ([?]int{2, 1, 2, 3, 2}) {
+		p := Parsed { path_n = 1 }
+		p.paths[0] = Path_Frame{token = {0 = u8(i + 1)}}
+		testing.expect_value(t, migration_receive(&c, 5, u32(path + 1), .One_RTT, u64(i), &p, c.local_cid[:8]), Connection_Error.None)
+	}
+
+	testing.expect_value(t, c.path_responses.n, 5)
+	testing.expect_value(t, candidate_slot(&c), -1)
+	path_response_drop(&c.path_responses, path_response_owed(&c.path_responses, 1))
+	testing.expect_value(t, path_response_owed(&c.path_responses, 1), -1)
+	testing.expect_value(t, candidate_slot(&c), 1)
+	c.migration.paths[2].challenge_pending = true
+	buf: [CONNECTION_MAX_DATAGRAM]u8
+	_, _, _ = pump_to(&c, 11, buf[:])
+	testing.expect(t, !c.migration.paths[2].used)
+	testing.expect_value(t, c.path_responses.n, 1)
+	testing.expect_value(t, c.path_responses.items[0], Path_Response{token = {0 = 4}, path = 3})
+	testing.expect_value(t, c.path_responses.items[1], Path_Response{})
 }
 
 @(test)
@@ -396,7 +459,7 @@ path_response_validates_sent_challenge_origin_on_any_arrival_path :: proc(t: ^te
 	}
 	_ = migration_receive(&c, 12, 3, .One_RTT, 6, &p, c.local_cid[:8])
 	testing.expect(t, m.paths[3].validated && m.paths[3].challenge_pending && !m.paths[3].small_challenge)
-	testing.expect_value(t, m.paths[3].attempts, 0)
+	testing.expect_value(t, m.paths[3].attempts, u8(0))
 	testing.expect_value(t, m.active, 1)
 }
 
@@ -537,7 +600,6 @@ migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 		token = {0 = 3},
 	}
 	testing.expect_value(t, migration_receive(c, 10, 2, .One_RTT, 1, &q, c.local_cid[:8]), Connection_Error.None)
-	testing.expect(t, m.paths[1].response_pending)
-	testing.expect_value(t, m.paths[1].response_n, 1)
-	testing.expect_value(t, m.paths[1].responses[0], [8]u8{0 = 3})
+	testing.expect_value(t, c.path_responses.n, 1)
+	testing.expect_value(t, c.path_responses.items[0], Path_Response{token = {0 = 3}, path = 1})
 }

@@ -42,10 +42,10 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 	defer tls.cert_pool_destroy(&roots)
 
 	for curve in ([?]ecdh.Curve{.SECP256R1, .SECP384R1}) {
-		s := new(Live)
+		s := live_alone()
 		defer free(s)
 		defer live_slots_free(s)
-		s.config = {
+		s.config^ = {
 			endpoint             = {net.IP4_Loopback, 0},
 			get_certificate      = h3_test_get_certificate,
 			get_certificate_user = store,

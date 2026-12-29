@@ -26,10 +26,10 @@ h3_server_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 		family := net.family_from_endpoint(endpoint)
 		testing.expect_value(t, net.udp_fragmentation_policy(listener.socket, family).status, .Configured)
 		testing.expectf(t, udp_close_on_exec(listener.socket), "the listener's %v socket is close-on-exec", family)
-		live := new(Live)
+		live := live_alone()
 		defer free(live)
 		defer live_slots_free(live)
-		live.config = {
+		live.config^ = {
 			endpoint    = endpoint,
 			get_certificate = h3_test_get_certificate,
 			get_certificate_user = store,

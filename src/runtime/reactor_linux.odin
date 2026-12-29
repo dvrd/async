@@ -9,6 +9,7 @@ import "core:time"
 _Platform_Error :: linux.Errno
 
 CLOCK_MONOTONIC_RAW :: posix.Clock(4)
+SIOCOUTQ :: 0x5411
 
 clock_tick :: proc "contextless" () -> time.Tick {
 	t: posix.timespec
@@ -22,6 +23,75 @@ clock_wall :: proc "contextless" () -> time.Time {
 	posix.clock_gettime(.REALTIME, &t)
 
 	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
+
+socket_unconfirmed :: proc(socket: net.TCP_Socket) -> (int, Error) {
+	queued: i32
+	result := int(linux.ioctl(linux.Fd(socket), SIOCOUTQ, uintptr(&queued)))
+
+	if result < 0 {
+		return 0, linux.Errno(-result)
+	}
+
+	return int(queued), {}
+}
+
+socket_limit_unsent :: proc(socket: net.TCP_Socket, octets: int) -> Error {
+	limit := i32(octets)
+	error := linux.setsockopt(linux.Fd(socket), linux.SOL_TCP, .NOTSENT_LOWAT, &limit)
+
+	return error if error != nil else {}
+}
+
+TCP_Info_Start :: struct {
+	state, ca_state, retransmits, probes: u8,
+	backoff, options, scales, flags:      u8,
+	rto, ato, snd_mss, rcv_mss:           u32,
+	unacked, sacked, lost, retrans:       u32,
+	fackets, last_data_sent:              u32,
+	last_ack_sent, last_data_recv:        u32,
+	last_ack_recv:                        u32,
+}
+
+#assert(offset_of(TCP_Info_Start, retransmits) == 2)
+#assert(offset_of(TCP_Info_Start, last_ack_recv) == 56)
+
+socket_give_up :: proc(
+	socket: net.TCP_Socket,
+	farewell: time.Duration,
+) -> (
+	says_farewell: bool,
+	error: Error,
+) {
+	info: TCP_Info_Start
+
+	if _, failed := linux.getsockopt(linux.Fd(socket), linux.SOL_TCP, .INFO, &info); failed != nil {
+		return false, failed
+	}
+
+	peer_answers := info.retransmits == 0
+
+	if peer_answers || farewell == 0 {
+		if failed := net.set_option(socket, .Linger, time.Duration(0)); failed != nil {
+			return false, network_error(failed)
+		}
+
+		return false, {}
+	}
+
+	silent_for_at_most := info.last_ack_recv + u32(farewell / time.Millisecond)
+	failed := linux.setsockopt(
+		linux.Fd(socket),
+		linux.SOL_TCP,
+		.USER_TIMEOUT,
+		&silent_for_at_most,
+	)
+
+	if failed != nil {
+		return false, failed
+	}
+
+	return true, {}
 }
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {

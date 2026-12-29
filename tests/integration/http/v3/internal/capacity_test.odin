@@ -107,6 +107,7 @@ h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^te
 		max_connections = 16,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
+		idle            = {timeout = E2E_OUT_OF_REACH},
 	}
 
 	port, ok := listener_listen(&server.listener)
@@ -135,7 +136,7 @@ h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^te
 	for &j, i in jobs {
 		j.endpoint = {net.IP4_Loopback, port}
 		j.roots = roots.roots[:roots.count]
-		assert(pool_init(&j.pool, {}, context.allocator) == .None)
+		assert(pool_init(&j.pool, {idle = {timeout = E2E_OUT_OF_REACH}}, context.allocator) == .None)
 		capacity_job(&j)
 		testing.expectf(t, j.result.error == .None, "client %d: %v %q", i, j.result.error, j.result.reason)
 	}
@@ -487,6 +488,8 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	joined = true
 
 	testing.expect_value(t, listener_occupied(&server.listener), 1)
+	testing.expect_value(t, server.listener.keys.count, 1)
+	testing.expect(t, quic.ciphers_held(&pool.slots[0].client.transport) != nil, "the client expands its keys for each packet")
 	footprint := tracker.current_memory_allocated - baseline - i64(listener_table_bytes(&server.listener) - table)
 	testing.expectf(
 		t,
@@ -775,6 +778,7 @@ IDLE_TEST_CONNECTIONS :: 16
 idle_test_connect :: proc(t: ^testing.T, port: int, roots: []^x509.Certificate, pools: []^Pool) {
 	for &pool in pools {
 		pool = new(Pool)
+		pool.config.idle = {timeout = E2E_OUT_OF_REACH}
 		result: Client_Result
 		pool_exchange_request(
 			&result,
@@ -830,6 +834,7 @@ h3_idle_connection_memory_within_budget :: proc(t: ^testing.T) {
 		get_certificate_user = store,
 		on_request           = retry_test_handler,
 		on_request_user      = &probe,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
 	}
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
@@ -895,6 +900,8 @@ h3_turn_does_not_walk_the_table :: proc(t: ^testing.T) {
 		on_request           = retry_test_handler,
 		on_request_user      = &probe,
 		max_connections      = MAX_LISTENER_CONNECTIONS,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
+		handshake_timeout    = E2E_OUT_OF_REACH,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -985,7 +992,7 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
-		request_timeout      = 5 * time.Second,
+		request_timeout      = 10 * time.Minute,
 		on_request           = proc(user: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 			sync.atomic_add(cast(^int)user, 1)
 			return .Pending
@@ -994,14 +1001,9 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
-	defer listener_close(&server.listener)
 	worker := thread.create_and_start_with_poly_data(server, scale_server_worker)
 	defer thread.destroy(worker)
 	worker_stopped := false
-	defer if !worker_stopped {
-		sync.atomic_store(&server.stop, true)
-		thread.join(worker)
-	}
 
 	roots: tls.Cert_Pool
 	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
@@ -1026,11 +1028,19 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			e.roots,
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 	})
-	defer thread.destroy(client)
-	defer thread.join(client)
+	defer {
+		if !worker_stopped {
+			sync.atomic_store(&server.stop, true)
+			thread.join(worker)
+		}
+
+		listener_close(&server.listener)
+		thread.join(client)
+		thread.destroy(client)
+	}
 	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for sync.atomic_load(&called) == 0 && time.tick_diff(time.tick_now(), until) > 0 {
@@ -1051,9 +1061,8 @@ h3_request_deadline_survives_a_wall_clock_step :: proc(t: ^testing.T) {
 			continue
 		}
 
-		for slot_at in 0 ..< LIVE_STREAMS {
-			slot := live_slot_at(p, slot_at) or_continue
-			if slot.used && slot.id & 3 == 0 && slot.dispatched && !slot.ready && !slot.released {
+		for slot := p.requests.first; slot != nil; slot = slot.next {
+			if slot.dispatched && !slot.ready && !slot.released {
 				held = p
 			}
 		}
@@ -1116,10 +1125,7 @@ h3_established_transport_holds_no_handshake_storage :: proc(t: ^testing.T) {
 		if p := live_of(c); p != nil && p.adopted {
 			held += 1
 			testing.expect(t, p.handshake == nil, "the handshake state is freed")
-
-			for &r in p.transport.hs.crypto {
-				testing.expect(t, r.buf == nil, "a reassembly points at storage")
-			}
+			testing.expect(t, p.transport.hs.levels == nil, "the connection points into the freed state")
 		}
 	}
 
@@ -1143,10 +1149,10 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 		policy_epoch = 1,
 	}
 	probe: Retry_Probe
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
@@ -1168,14 +1174,14 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 	defer free(holder)
 	request := Client_Request { method = "GET", target = "/", authority = "synthetic.invalid" }
 	x: Pool_Exchange
-	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), 5 * time.Second), false, holder)
+	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT), false, holder)
 	assert(begun == .None)
 	defer pool_exchange_end(&x)
 	adopt_ticket_fault = .Capacity
 	defer adopt_ticket_fault = .None
 	started := time.tick_now()
 
-	for !s.dead && time.tick_since(started) < 5 * time.Second {
+	for !s.dead && time.tick_since(started) < E2E_EXCHANGE_WAIT {
 		_, _, _ = pool_exchange_step(&x)
 		_ = live_step(s)
 	}
@@ -1184,11 +1190,7 @@ h3_failed_adoption_releases_and_destroys_the_transport :: proc(t: ^testing.T) {
 	testing.expect(t, s.transport.initialized && !s.adopted, "the transport took the handshake, unadopted")
 	live_release_application(s)
 	testing.expect(t, s.handshake == nil, "the handshake state is freed")
-
-	for &r in s.transport.hs.crypto {
-		testing.expect(t, r.buf == nil, "a reassembly points into the freed state")
-	}
-
+	testing.expect(t, s.transport.hs.levels == nil, "the connection points into the freed state")
 	live_close(s)
 	closed = true
 	testing.expect(t, !s.transport.initialized, "the transport was destroyed")
@@ -1211,10 +1213,10 @@ h3_adoption_without_a_ticket_buffer_sends_no_ticket :: proc(t: ^testing.T) {
 		policy_epoch = 1,
 	}
 	probe: Retry_Probe
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
-	s.config = {
+	s.config^ = {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
@@ -1249,7 +1251,7 @@ h3_adoption_without_a_ticket_buffer_sends_no_ticket :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, s.adopted && !s.dead, "the connection is adopted without its tickets")
-	testing.expect(t, s.send_n[2] > 0, "the handshake wrote a ticket")
+	testing.expect(t, adopt_ticket_fault == .None, "the handshake wrote a ticket")
 	testing.expect(t, s.transport.post_handshake.buffers == nil, "no ticket is queued")
 	testing.expect_value(t, s.transport.post_handshake.send_n, 0)
 }

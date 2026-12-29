@@ -620,7 +620,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-70 Abortive close
 
-**Today:** `stream_abort` closes the descriptor plainly (`src/transport.odin`); a peer sees RST only if unread input remains.
+**Today:** on Linux `stream_abort` (`src/transport.odin`) resets a peer that has octets left to take and whose machine answers; one on a dead line gets up to 100 s to hear of the end, since a reset is sent once and would be lost (docs/configs.md, "What a client hears when it is cut"). Every other abort closes the descriptor plainly, and the peer sees RST only if unread input remains.
 
 **Decision (2026-12):** "every stream_abort sets SO_LINGER{1,0} so the peer sees RST at once". When built this changes what peers see: ECONNRESET on every cancel, with a migration note.
 

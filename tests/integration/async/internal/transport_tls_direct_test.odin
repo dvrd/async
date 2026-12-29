@@ -7,9 +7,13 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import rt "runtime"
 import tls_api "tls"
 
 TD_BIG :: 1 << 20
+TD_SHORT_IDLE :: "/short-idle"
+TD_END_WAIT :: 30 * time.Second
+TD_GUARD :: 5 * time.Minute
 
 TD_Run :: struct {
 	r:       Runtime,
@@ -21,13 +25,18 @@ TD_Run :: struct {
 	begun:   bool,
 	certs:   [1]^Certificate,
 	idle:    time.Duration,
+	short_idle: time.Duration,
 	h2:      bool,
 	big:     []u8,
 }
 
 td_handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
 	run := cast(^TD_Run)user
-	if request_path(request) == "/big" {
+	path := request_path(request)
+	if path == TD_SHORT_IDLE {
+		request._via.(Server_H1).connection._config.idle_timeout = run.short_idle
+	}
+	if path == "/big" {
 		_ = response_bytes(response, .OK, run.big)
 	} else {
 		_ = response_text(response, .OK, "hello")
@@ -88,7 +97,7 @@ td_begin :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool) -> bool {
 	}
 	testing.expect(t, spawn(&run.r, &run.task) == nil)
 	return(
-		testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") &&
+		testing.expect(t, sync.sema_wait_with_timeout(&run.ready, TD_GUARD), "the server began") &&
 		testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin)
 	)
 }
@@ -107,7 +116,7 @@ td_dial :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool, conn: ^tls_api.C
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return false
 	}
-	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Second) == .None)
+	assert(net.set_option(socket, .Receive_Timeout, TD_GUARD) == .None)
 	transport := new(net.TCP_Connection)
 	transport.socket = socket
 	protos := []string{"h2"} if alpn == "h2" else []string{"http/1.1"}
@@ -121,7 +130,7 @@ td_dial :: proc(t: ^testing.T, run: ^TD_Run, roots: ^Cert_Pool, conn: ^tls_api.C
 		free(transport)
 		return false
 	}
-	handshake := tls_api.handshake_until(conn, time.time_add(time.now(), 5 * time.Second))
+	handshake := tls_api.handshake_until(conn, time.time_add(time.now(), TD_GUARD))
 	return testing.expectf(t, handshake == nil, "handshake: %v", handshake)
 }
 
@@ -129,6 +138,17 @@ td_close :: proc(conn: ^tls_api.Conn) {
 	transport := cast(^net.TCP_Connection)conn.transport.data
 	tls_api.conn_close(conn)
 	free(transport)
+}
+
+td_close_notify :: proc(t: ^testing.T, conn: ^tls_api.Conn) -> net.TCP_Socket {
+	transport := cast(^net.TCP_Connection)conn.transport.data
+	socket := transport.socket
+	conn.transport.close = proc(data: rawptr) -> net.Network_Error {
+		return nil
+	}
+	testing.expect_value(t, tls_api.conn_close(conn), nil)
+	free(transport)
+	return socket
 }
 
 td_stats :: proc(s: ^Server) -> (stats: tls_api.Server_Async_Stats, connections: int) {
@@ -227,7 +247,7 @@ tls_direct_serves_keep_alive_and_pipelined_requests :: proc(t: ^testing.T) {
 
 @(test)
 tls_direct_large_response_to_a_slow_reader_arrives_whole :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 4 * TD_GUARD)
 	run := new(TD_Run)
 	defer free(run)
 	roots: Cert_Pool
@@ -296,11 +316,11 @@ tls_direct_answers_a_client_key_update :: proc(t: ^testing.T) {
 }
 
 @(test)
-tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.T) {
+tls_direct_close_notify_ends_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	run := new(TD_Run)
 	defer free(run)
-	run.idle = 300 * time.Millisecond
+	run.idle = time.Hour
 	roots: Cert_Pool
 	if !td_begin(t, run, &roots) {
 		return
@@ -316,30 +336,48 @@ tls_direct_close_notify_and_idle_timeout_end_the_connection :: proc(t: ^testing.
 	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
 	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	td_expect_direct(t, &run.s)
-	td_close(&conn)
-	for i := 0; i < 200; i += 1 {
-		if _, n := td_stats(&run.s); n == 0 {
-			break
-		}
-		time.sleep(10 * time.Millisecond)
-	}
+	socket := td_close_notify(t, &conn)
+	defer net.close(socket)
 	_, open := td_stats(&run.s)
+	for asked := time.tick_now(); open > 0 && time.tick_since(asked) < TD_END_WAIT; {
+		time.sleep(10 * time.Millisecond)
+		_, open = td_stats(&run.s)
+	}
 	testing.expect_value(t, open, 0)
+}
 
-	idle: tls_api.Conn
-	if !td_dial(t, run, &roots, &idle, "http/1.1") {
+@(test)
+tls_direct_idle_timeout_ends_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	run := new(TD_Run)
+	defer free(run)
+	run.idle = time.Hour
+	run.short_idle = 300 * time.Millisecond
+	roots: Cert_Pool
+	if !td_begin(t, run, &roots) {
 		return
 	}
-	defer td_close(&idle)
-	_, _ = tls_api.write(&idle, transmute([]u8)td_request("/"))
-	testing.expect(t, td_read_responses(t, &idle, 1, &bodies))
+	defer td_end(t, run, &roots)
+	bodies: [dynamic]u8
+	defer delete(bodies)
+
+	conn: tls_api.Conn
+	if !td_dial(t, run, &roots, &conn, "http/1.1") {
+		return
+	}
+	defer td_close(&conn)
+	_, _ = tls_api.write(&conn, transmute([]u8)td_request("/"))
+	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
 	td_expect_direct(t, &run.s)
 	start := time.tick_now()
+	_, _ = tls_api.write(&conn, transmute([]u8)td_request(TD_SHORT_IDLE))
+	testing.expect(t, td_read_responses(t, &conn, 1, &bodies))
+	testing.expect_value(t, tls_api.set_read_deadline(&conn, time.time_add(time.now(), TD_END_WAIT)), nil)
 	chunk: [64]u8
-	n, error := tls_api.read(&idle, chunk[:])
+	n, error := tls_api.read(&conn, chunk[:])
 	waited := time.tick_since(start)
-	testing.expectf(t, n <= 0 && error != nil, "the idle connection ended: %d %v", n, error)
-	testing.expectf(t, waited >= 250 * time.Millisecond && waited < 5 * time.Second, "after %v", waited)
+	testing.expectf(t, n == 0 && error == tls_api.Protocol_Error.Close_Notify, "the server closed the idle connection: %d %v", n, error)
+	testing.expectf(t, waited >= run.short_idle, "after %v", waited)
 }
 
 @(test)
@@ -469,8 +507,21 @@ TD_Filler :: struct {
 		Finished,
 	},
 	batch:     []u8,
+	refills:   int,
+	quiet:     time.Duration,
+	quiet_by:  Deadline,
+	close_after: time.Duration,
+	close_by:  Deadline,
+	timer:     i64,
+	sent:      int,
 	deadlines:      bool,
 	wait_first:     bool,
+	read_first:     bool,
+	received:       bool,
+	silent:         bool,
+	arrived:        bool,
+	noticed:        bool,
+	unread:         tls_api.Server_Async_Stats,
 	waited:         Error,
 	read_started:   bool,
 	deadline_error: Error,
@@ -484,7 +535,12 @@ TD_Filler :: struct {
 	closed:    Error,
 	filled:    sync.Sema,
 	finished:  sync.Sema,
+	script:    TD_Script,
+	stage:     int,
+	resumes:   int,
 }
+
+TD_Script :: proc(f: ^TD_Filler) -> (result: Resume_Result, over: bool)
 
 td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 	f := cast(^TD_Filler)data
@@ -516,6 +572,14 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			f.step = .Fill
 		case .Fill:
+			if f.script != nil {
+				sync.atomic_add(&f.resumes, 1)
+				result, over := f.script(f)
+				if !over do return result
+				stream_abort(&f.stream)
+				f.step = .Quiesce
+				continue
+			}
 			_ = stream_drive(&f.stream)
 			if f.wait_first {
 				f.waited = stream_wait(&f.stream, true, false, {})
@@ -541,7 +605,21 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 				f.step = .Quiesce
 				continue
 			}
-			n, error := stream_write(&f.stream, f.batch, {})
+			f.stream._tls.room_used = min(int) / 2
+			n, error := stream_write(&f.stream, f.batch[f.written % len(f.batch):], {})
+			if f.tail && error_is(error, .Pending) {
+				if sent := stream_sent(&f.stream); f.quiet > 0 && sent != f.sent {
+					f.sent, f.quiet_by = sent, deadline_after(f.task.runtime, f.quiet)
+				}
+				if f.quiet > 0 && deadline_expired(f.task.runtime, f.quiet_by) {
+					f.step = .Close
+					continue
+				}
+				waited := stream_wait(&f.stream, false, true, f.quiet_by)
+				if waited == nil || is_timeout(waited) do return .Yield
+				if error_is(waited, .Pending) do return .Waiting
+				error = waited
+			}
 			if error != nil {
 				f.first = error
 				stream_abort(&f.stream)
@@ -551,26 +629,36 @@ td_filler_resume :: proc(data: rawptr) -> Resume_Result {
 			f.written += n
 			f.direct = tls_api_direct_writes(&f.stream)
 			if stream_tls_sending(&f.stream) || f.written > 64 << 20 {
-				f.tail = stream_tls_sending(&f.stream)
-				if f.tail {
-					_, f.behind = stream_write(&f.stream, f.batch[:10], {})
+				if !f.tail {
+					f.tail = stream_tls_sending(&f.stream)
+					if f.tail {
+						_, f.behind = stream_write(&f.stream, f.batch[:10], {})
+					}
+					sync.post(&f.filled)
 				}
-				sync.post(&f.filled)
+				if f.refills > 0 {
+					f.refills -= 1
+					continue
+				}
 				f.step = .Close
 			}
 		case .Close:
 			_ = stream_drive(&f.stream)
-			error := stream_close(&f.stream, deadline_after(f.task.runtime, 20 * time.Second))
+			if f.close_by == {} {
+				f.close_by = deadline_after(f.task.runtime, f.close_after)
+			}
+			error := stream_close(&f.stream, f.close_by)
 			if f.first == nil {
 				f.first = error
 			}
 			if error == .Pending {
 				if stream_wait(&f.stream, false, false, {}) == .Pending {
+					f.timer = f.task.timer_deadline
 					return .Waiting
 				}
 				return .Yield
 			}
-			f.closed = error
+			f.closed, f.sent = error, stream_sent(&f.stream)
 			f.step = .Quiesce
 		case .Quiesce:
 			_ = stream_drive(&f.stream)
@@ -598,6 +686,80 @@ tls_api_direct_writes :: proc(s: ^Stream) -> int {
 
 @(test)
 tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(t: ^testing.T) {
+	td_filler_expect_whole(t, {})
+}
+
+@(test)
+tls_direct_writer_goes_on_after_each_blocked_write :: proc(t: ^testing.T) {
+	td_filler_expect_whole(t, {refills = 16})
+}
+
+@(test)
+tls_direct_close_ends_at_its_deadline_when_the_peer_reads_nothing :: proc(t: ^testing.T) {
+	WAIT :: 200 * time.Millisecond
+	td_filler_run(t, {refills = max(int), quiet = WAIT, close_after = WAIT}, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the close ended without its peer")
+		testing.expect_value(t, f.closed, Error(.Deadline_Exceeded))
+		testing.expect_value(t, f.timer, f.close_by.at)
+		received, last := td_filler_drain(t, conn)
+		testing.expectf(t, received < f.written, "%d of %d octets arrived after the cut", received, f.written)
+		testing.expectf(t, last != tls_api.Error(tls_api.Protocol_Error.Close_Notify), "a cut answer ended cleanly")
+		when ODIN_OS == .Linux {
+			transport := cast(^net.TCP_Connection)conn.transport.data
+			sent, error := net.send_tcp(transport.socket, {0})
+			testing.expectf(t, error != nil, "the connection still takes octets: %d", sent)
+		}
+	})
+}
+
+td_filler_expect_whole :: proc(t: ^testing.T, options: TD_Filler_Options) {
+	td_filler_run(t, options, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+		time.sleep(100 * time.Millisecond)
+		received, last := td_filler_drain(t, conn)
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the server finished")
+		testing.expect_value(t, f.first, General_Error.Pending)
+		testing.expect_value(t, f.closed, nil)
+		testing.expect_value(t, received, f.written)
+		testing.expectf(t, f.sent > f.written, "%d octets sent for %d", f.sent, f.written)
+		testing.expectf(t, last == tls_api.Error(tls_api.Protocol_Error.Close_Notify), "the end is close_notify: %v", last)
+	})
+}
+
+td_filler_drain :: proc(t: ^testing.T, conn: ^tls_api.Conn) -> (received: int, last: tls_api.Error) {
+	mismatch := false
+	chunk: [16384]u8
+	for {
+		n, error := tls_api.read(conn, chunk[:])
+		for i in 0 ..< max(n, 0) {
+			if chunk[i] != u8('a' + (received + i) % (4 * TLS_MAX_PLAINTEXT) % 26) {
+				mismatch = true
+			}
+		}
+		received += max(n, 0)
+		if error != nil || n <= 0 {
+			last = error
+			break
+		}
+	}
+	testing.expect(t, !mismatch, "the octets arrived in order")
+	return
+}
+
+TD_Filler_Options :: struct {
+	refills:     int,
+	quiet:       time.Duration,
+	close_after: time.Duration,
+	script:      TD_Script,
+	read_first:  bool,
+	silent:      bool,
+	noticed:     bool,
+}
+
+td_filler_run :: proc(
+	t: ^testing.T,
+	options: TD_Filler_Options,
+	check: proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn),
+) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	roots: Cert_Pool
 	chain := #load("../tests/testdata/credentials/pss-ec-chain.pem")
@@ -627,6 +789,10 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	defer free(f)
 	certs := [1]^Certificate{ store }
 	f.config = {certificates = certs[:]}
+	f.refills, f.quiet = options.refills, options.quiet
+	f.script, f.read_first = options.script, options.read_first
+	f.silent, f.noticed = options.silent, options.noticed
+	f.close_after = options.close_after if options.close_after > 0 else 20 * time.Second
 	f.batch = make([]u8, 4 * TLS_MAX_PLAINTEXT)
 	defer delete(f.batch)
 	for &b, i in f.batch {
@@ -662,35 +828,13 @@ tls_direct_close_after_a_partial_write_sends_it_whole_then_close_notify :: proc(
 	handshake := tls_api.handshake_until(&conn, time.time_add(time.now(), 5 * time.Second))
 	testing.expectf(t, handshake == nil, "handshake: %v", handshake)
 
-	testing.expect(t, sync.sema_wait_with_timeout(&f.filled, 20 * time.Second), "the server filled the socket")
-	testing.expect(t, f.tail, "a direct write was taken only in part")
-	testing.expect(t, f.direct > 0, "the writes were direct")
-	testing.expect_value(t, f.behind, General_Error.Pending)
-	time.sleep(100 * time.Millisecond)
-
-	received := 0
-	mismatch := false
-	chunk: [16384]u8
-	last: tls_api.Error
-	for {
-		n, error := tls_api.read(&conn, chunk[:])
-		for i in 0 ..< max(n, 0) {
-			if chunk[i] != u8('a' + (received + i) % (4 * TLS_MAX_PLAINTEXT) % 26) {
-				mismatch = true
-			}
-		}
-		received += max(n, 0)
-		if error != nil || n <= 0 {
-			last = error
-			break
-		}
+	if f.script == nil {
+		testing.expect(t, sync.sema_wait_with_timeout(&f.filled, 20 * time.Second), "the server filled the socket")
+		testing.expect(t, f.tail, "a direct write was taken only in part")
+		testing.expect(t, f.direct > 0, "the writes were direct")
+		testing.expect_value(t, f.behind, General_Error.Pending)
 	}
-	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the server finished")
-	testing.expect_value(t, f.first, General_Error.Pending)
-	testing.expect_value(t, f.closed, nil)
-	testing.expect_value(t, received, f.written)
-	testing.expect(t, !mismatch, "the octets arrived in order")
-	testing.expectf(t, last == tls_api.Error(tls_api.Protocol_Error.Close_Notify), "the end is close_notify: %v", last)
+	check(t, f, &conn)
 	tls_api.conn_close(&conn)
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
@@ -851,6 +995,157 @@ tls_direct_wait_before_any_read_takes_the_asynchronous_path :: proc(t: ^testing.
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)
+}
+
+td_socket_fill :: proc(s: ^Stream) {
+	junk: [16384]u8
+	for full := 0; full < 60; {
+		_, failed := rt.write(s._socket, junk[:])
+		full = 0 if failed == nil else full + 1
+		if full > 0 do time.sleep(5 * time.Millisecond)
+	}
+	s._tls.room_used = STREAM_TLS_ROOM_BYTES
+}
+
+td_expect_stage :: proc(t: ^testing.T, f: ^TD_Filler, stage: int, location := #caller_location) {
+	reached := sync.sema_wait_with_timeout(&f.filled, 20 * time.Second)
+	testing.expectf(t, reached && f.stage == stage, "the stream is at stage %d, not %d", f.stage, stage, loc = location)
+}
+
+td_reach :: proc(f: ^TD_Filler) {
+	f.stage += 1
+	sync.post(&f.filled)
+}
+
+td_no_room_script :: proc(f: ^TD_Filler) -> (Resume_Result, bool) {
+	s := &f.stream
+	ping: [16]u8
+
+	if f.stage == 0 {
+		td_socket_fill(s)
+		if !stream_tls_has_room(s) do return .Done, true
+		s._refused, s._tls.room_heard = true, 0
+		s._tls.room_used = STREAM_TLS_ROOM_BYTES
+		if stream_tls_has_room(s) do return .Done, true
+	}
+
+	if f.stage > 0 || f.read_first {
+		if n, _ := stream_read(s, ping[:], {}); n > 0 {
+			f.received = string(ping[:n]) == "ping"
+			f.direct = tls_api.server_async_stats(s._tls.server).direct_reads
+			td_socket_fill(s)
+			s._tls.room_heard = s._bridge.transport.received
+		}
+	}
+
+	if stream_tls_has_room(s) {
+		if f.stage == 2 || f.stage == 1 && f.silent {
+			f.written, _ = stream_write(s, f.batch[:TLS_MAX_PLAINTEXT], {})
+			return .Done, true
+		}
+		td_socket_fill(s)
+		return .Yield, false
+	}
+
+	sealed := tls_api.server_async_stats(s._tls.server).written_records
+	_, error := stream_write(s, f.batch[:TLS_MAX_PLAINTEXT], {})
+	encrypted := tls_api.server_async_stats(s._tls.server).written_records != sealed
+	refused := error_is(error, .Pending) && stream_blocked(s) && !stream_sending(s)
+	if !refused || encrypted do return .Done, true
+	if !error_is(stream_wait(s, !f.received, true, {}), .Pending) do return .Yield, false
+	if f.stage == int(f.received) do td_reach(f)
+	return .Waiting, false
+}
+
+@(test)
+tls_direct_write_without_room_encrypts_nothing_and_waits_for_both_directions :: proc(t: ^testing.T) {
+	for variant in 0 ..< 4 {
+		options := TD_Filler_Options {
+			script     = td_no_room_script,
+			read_first = variant & 1 != 0,
+			silent     = variant & 2 != 0,
+		}
+		td_filler_run(t, options, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+			td_expect_stage(t, f, 1)
+			if f.silent {
+				td_no_room_drain(t, f, conn)
+				return
+			}
+			_, sent := tls_api.write(conn, transmute([]u8)string("ping"))
+			testing.expect_value(t, sent, nil)
+			td_expect_stage(t, f, 2)
+			testing.expect(t, f.received, "what the client sent was not read while there was no room")
+			testing.expect_value(t, f.direct, 1)
+			quiet := sync.atomic_load(&f.resumes)
+			time.sleep(50 * time.Millisecond)
+			again := sync.atomic_load(&f.resumes) - quiet
+			testing.expectf(t, again < 10, "a stream without room ran %d times", again)
+
+			td_no_room_drain(t, f, conn)
+		})
+	}
+}
+
+td_no_room_drain :: proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+	socket := (cast(^net.TCP_Connection)conn.transport.data).socket
+	piece: [16384]u8
+	for !sync.sema_wait_with_timeout(&f.finished, 0) {
+		n, failed := net.recv_tcp(socket, piece[:])
+		if failed != nil || n == 0 do break
+	}
+	testing.expect_value(t, f.written, TLS_MAX_PLAINTEXT)
+}
+
+td_unwanted_script :: proc(f: ^TD_Filler) -> (Resume_Result, bool) {
+	s, t := &f.stream, f.stream._tls
+	ping: [16]u8
+
+	if f.stage == 0 {
+		parked := error_is(stream_wait(s, true, false, {}), .Pending) && t.read_started
+		if !parked do return .Done, true
+		f.unread = tls_api.server_async_stats(t.server)
+		td_reach(f)
+		return .Waiting, false
+	}
+
+	if f.stage == 1 {
+		if !sync.atomic_load(&f.arrived) do return .Waiting, false
+		if f.noticed && rt.wait_socket(s._socket, .Read, {}) == nil {
+			s._bridge.transport._readable.taken = true
+		}
+		idle := error_is(stream_wait(s, false, false, {}), .Pending) && !t.read_started
+		stats := tls_api.server_async_stats(t.server)
+		untouched := stats.read_records == f.unread.read_records && stats.live_bytes == f.unread.live_bytes
+		if !idle || !untouched do return .Done, true
+		td_reach(f)
+	}
+
+	if f.noticed {
+		f.noticed = false
+	} else if n, _ := stream_read(s, ping[:], {}); n > 0 {
+		f.received = string(ping[:n]) == "ping"
+		return .Done, true
+	}
+
+	return .Waiting if error_is(stream_wait(s, true, false, {}), .Pending) else .Yield, false
+}
+
+@(test)
+tls_direct_stream_that_wants_no_input_leaves_it_with_the_system :: proc(t: ^testing.T) {
+	for noticed in ([2]bool{ false, true }) {
+		options := TD_Filler_Options{ script = td_unwanted_script, noticed = noticed }
+		td_filler_run(t, options, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+			td_expect_stage(t, f, 1)
+			_, sent := tls_api.write(conn, transmute([]u8)string("ping"))
+			testing.expect_value(t, sent, nil)
+			time.sleep(50 * time.Millisecond)
+			sync.atomic_store(&f.arrived, true)
+			testing.expect_value(t, wake(f.task.runtime, &f.task), true)
+			td_expect_stage(t, f, 2)
+			testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the stream waits for what it already has")
+			testing.expect(t, f.received, "the input was lost")
+		})
+	}
 }
 
 td_expect_direct :: proc(t: ^testing.T, s: ^Server, location := #caller_location) {

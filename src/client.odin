@@ -1952,9 +1952,7 @@ client_fail_queued :: proc(c: ^Client, error: Error, tls: TLS_Error = nil) {
 }
 
 client_stale :: proc(conn: ^Client_Connection) -> bool {
-	probe, error := probe_stream(conn.stream._socket)
-
-	return error != nil || probe != .Empty
+	return !stream_idle(&conn.stream)
 }
 
 client_h1_wait :: proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result {

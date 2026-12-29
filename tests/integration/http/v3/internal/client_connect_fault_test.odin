@@ -43,7 +43,7 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 	settings := [4]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(p.config.qpack.table_capacity)},
 		{SETTING_QPACK_BLOCKED_STREAMS, u64(p.config.qpack.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(p.config)},
+		{SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(p.config^)},
 		{SETTING_ENABLE_CONNECT_PROTOCOL, 2},
 	}
 	count := 4 if s.fault == .Invalid_Setting else 3
@@ -58,8 +58,8 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 		}
 	}
 
-	n := copy(p.control.data[:], []u8{u8(STREAM_CONTROL), u8(FRAME_SETTINGS), u8(pn)})
-	n += copy(p.control.data[n:], payload[:pn])
+	n := copy(p.control.small[:], []u8{u8(STREAM_CONTROL), u8(FRAME_SETTINGS), u8(pn)})
+	n += copy(p.control.small[n:], payload[:pn])
 	p.control.n = n
 	s.rewritten += 1
 }

@@ -96,8 +96,7 @@ adopt_early :: proc(
 	if !owner.have_zero_rtt { return .Invalid }
 	if owner.role != cfg.role { return .Invalid }
 	if len(original_destination_id) > CID_CAP { return .Invalid }
-	if cfg.role == .Client && !owner.zero_rtt_write.initialized { return .Invalid }
-	if cfg.role == .Server && !owner.zero_rtt_read.initialized { return .Invalid }
+	if !owner.zero_rtt.initialized { return .Invalid }
 
 	provisional := Handshake {
 		role                = cfg.role,
@@ -105,8 +104,7 @@ adopt_early :: proc(
 		handshake_complete  = true,
 		peer_authenticated  = true,
 		have_zero_rtt       = true,
-		zero_rtt_write      = owner.zero_rtt_write,
-		zero_rtt_read       = owner.zero_rtt_read,
+		zero_rtt            = owner.zero_rtt,
 		handshake_discarded = true,
 	}
 
@@ -169,6 +167,16 @@ confirm_early :: proc(
 		return .Invalid
 	}
 
+	unfinished := c.role == .Client && !owner.handshake_discarded
+
+	if unfinished {
+		if !spaces_take(c, context.allocator) {
+			return .Allocation
+		}
+
+		c.model.packets[int(Space.Handshake)] = c.spaces.handshake_pkts[:]
+	}
+
 	if !accepted {
 		c.early_state.rejected_end = c.model.spaces[2].next_send
 		_ = recovery_reject_early_packets(&c.model)
@@ -176,13 +184,14 @@ confirm_early :: proc(
 		retransmit_unacknowledged(c)
 	}
 
-	early_read := c.hs.zero_rtt_read
+	early_read := c.hs.zero_rtt
 	handshake_fail(&c.hs)
 	c.hs = owner^
-	one_rtt_ciphers_key(&c.ciphers, &c.hs)
+	if c.role == .Server do handshake_server_confirm(&c.hs)
+	ciphers_renew(c)
 	owner^ = {}
 	if accepted && c.role == .Server {
-		c.hs.zero_rtt_read = early_read
+		c.hs.zero_rtt = early_read
 		c.hs.have_zero_rtt = true
 	} else {
 		crypto.zero_explicit(&early_read, size_of(early_read))
@@ -224,7 +233,7 @@ confirm_early :: proc(
 		c.hs.have_largest[2] = true
 	}
 
-	if c.role == .Client && !c.hs.handshake_discarded {
+	if unfinished {
 		c.model.handshake_armed = true
 		c.model.spaces[1].discarded = false
 		c.model.spaces[1].next_send = cfg.next_handshake_send_pn
@@ -524,21 +533,19 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	duplicate := already_received(sp, full)
-	recv_blocks := 0
-	streams_walk: Parsed_Walk = ---
-	walk_start(&streams_walk, &parsed)
 
-	for stream in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, stream, &recv_blocks)
+	if streams_beyond_credit(c, &parsed) {
+		fail(c, "early stream flow control", 0x3)
+		return .Flow_Control
+	}
 
-		if beyond_credit {
-			fail(c, "early stream flow control", 0x3)
-			return .Flow_Control
-		}
+	if e := streams_deliver(c, &parsed); e != .None {
+		return e
+	}
 
-		if !fits {
-			return .Capacity
-		}
+	if !streams_fit(c, &parsed) {
+		credit_refuse(c)
+		return .Discarded
 	}
 
 	req := shadow_from_parsed(parsed)
@@ -638,7 +645,7 @@ accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
 	if !c.initialized { return false }
 	if c.role != .Server { return false }
 	if !c.hs.have_zero_rtt { return false }
-	if !c.hs.zero_rtt_read.initialized { return false }
+	if !c.hs.zero_rtt.initialized { return false }
 	if !c.early_state.active { return false }
 	if c.early_state.confirmed && !c.early_state.accepted { return false }
 
@@ -740,51 +747,38 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 	for at < state.control_n {
 		item := &state.controls.items[at]
 
-		if item.kind == .Challenge && !c.migration.enabled {
-			if c.local_cid_len != 0 && c.peer_cid_len != 0 {
-				at += 1
-				continue
-			}
+		if item.kind == .Challenge {
+			index := 0
 
-			if state.endpoint.address == nil { return .Protocol }
-			if item.origin.address != nil && item.origin != state.endpoint { return .Protocol }
+			if c.migration.enabled {
+				origin := item.origin
 
-			token: [8]u8
-			copy(token[:], item.token[:8])
-			if !path_response_push(&c.path_response_queue, &c.path_response_n, token) {
-				at += 1
-				continue
-			}
+				if origin.address == nil {
+					origin = c.migration.paths[c.migration.active].endpoint
+				}
 
-			c.path_response_pending = true
-			c.path_response_token = c.path_response_queue[0]
-		} else if item.kind == .Challenge {
-			origin := item.origin
+				index = path_index(c, origin)
+				if index != c.migration.active { return .Protocol }
+				if !c.migration.paths[index].validated { return .Protocol }
 
-			if origin.address == nil {
-				origin = c.migration.paths[c.migration.active].endpoint
-			}
+			} else {
+				if c.local_cid_len != 0 && c.peer_cid_len != 0 {
+					at += 1
+					continue
+				}
 
-			index := path_index(c, origin)
-
-			if index != c.migration.active || index < 0 {
-				return .Protocol
-			}
-
-			path := &c.migration.paths[index]
-
-			if !path.validated {
-				return .Protocol
+				if state.endpoint.address == nil { return .Protocol }
+				if item.origin.address != nil && item.origin != state.endpoint { return .Protocol }
 			}
 
 			token: [8]u8
 			copy(token[:], item.token[:8])
-			if !path_response_push(&path.responses, &path.response_n, token) {
+
+			if !path_response_push(&c.path_responses, index, token) {
 				at += 1
 				continue
 			}
 
-			path.response_pending = true
 		} else {
 			if !c.migration.enabled {
 				at += 1

@@ -37,7 +37,7 @@ TLS_Record_Source :: struct {
 	worker: int,
 	unit:      [TLS_UNIT_RECORDS][^]u8,
 	unit_home: int,
-	unit_held: bool,
+	unit_size: int,
 	exhausted: bool,
 	waiter:    Budget_Block_Waiter,
 	wait_pool: ^budget.Block_Pool,
@@ -144,7 +144,8 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 		return .Refused
 	}
 
-	assert(!source.unit_held)
+	missing := TLS_UNIT_RECORDS - source.unit_size
+	assert(source.unit_home == 0 && missing > 0)
 	pool := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
 
 	if source.wait_pool != nil && source.wait_pool != pool {
@@ -169,7 +170,7 @@ tls_record_wait :: proc(user: rawptr, size, count: int) -> TLS_Record_Wait {
 	source.waiter.wake, source.waiter.user = tls_record_source_wake, source
 	sync.atomic_store(&source.wait_woken, false)
 
-	if !budget.block_pool_wait(pool, &source.waiter, TLS_UNIT_RECORDS, ordered = true) {
+	if !budget.block_pool_wait(pool, &source.waiter, missing, ordered = true) {
 		return .Retry
 	}
 
@@ -210,10 +211,8 @@ tls_record_wait_end :: proc(source: ^TLS_Record_Source) {
 
 tls_record_source_end :: proc(source: ^TLS_Record_Source) {
 	tls_record_wait_end(source)
-	if source.unit_held {
-		assert(source.unit_home == TLS_UNIT_RECORDS)
-		tls_record_unit_give(source)
-	}
+	assert(source.unit_home == source.unit_size)
+	tls_record_unit_give(source)
 }
 
 tls_record_shard :: proc(pool: ^TLS_Record_Pool, worker, size: int) -> ^budget.Block_Pool {
@@ -274,12 +273,11 @@ tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 		return buffer
 	}
 
-	if !source.unit_held && !tls_record_unit_take(source) {
+	if source.unit_home == 0 && !tls_record_unit_take(source) {
 		source.exhausted = true
 		return nil
 	}
 
-	assert(source.unit_home > 0)
 	source.unit_home -= 1
 	buffer := source.unit[source.unit_home]
 	source.unit[source.unit_home] = nil
@@ -289,32 +287,35 @@ tls_record_grant :: proc(source: ^TLS_Record_Source, size: int) -> [^]u8 {
 }
 
 tls_record_unit_take :: proc(source: ^TLS_Record_Source) -> bool {
-	assert(!source.unit_held)
 	assert(source.unit_home == 0)
+	missing := TLS_UNIT_RECORDS - source.unit_size
+	assert(missing > 0, "a connection uses no more records at once than a unit has")
 	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
 
 	if !budget.block_pool_turn(shard, &source.waiter) {
 		return false
 	}
 
-	if budget.block_take_all(shard, source.unit[:]) != nil {
+	if budget.block_take_all(shard, source.unit[:missing]) != nil {
 		return false
 	}
 
-	source.unit_home, source.unit_held = TLS_UNIT_RECORDS, true
+	source.unit_home, source.unit_size = missing, TLS_UNIT_RECORDS
 	tls_record_wait_end(source)
 	return true
 }
 
 tls_record_unit_give :: proc(source: ^TLS_Record_Source) {
-	assert(source.unit_held)
-	assert(source.unit_home == TLS_UNIT_RECORDS)
+	if source.unit_home == 0 {
+		return
+	}
+
 	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
-
-	budget.block_give_all(shard, source.unit[:])
-	source.unit = {}
-
-	source.unit_home, source.unit_held = 0, false
+	home := source.unit[:source.unit_home]
+	budget.block_give_all(shard, home)
+	mem.zero_slice(home)
+	source.unit_size -= source.unit_home
+	source.unit_home = 0
 }
 
 tls_record_gauge :: proc(source: ^TLS_Record_Source) {
@@ -353,20 +354,33 @@ tls_record_shelve :: proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int) 
 		return
 	}
 
-	assert(source.unit_held)
-	assert(source.unit_home < TLS_UNIT_RECORDS)
+	assert(source.unit_home < source.unit_size)
 	source.unit[source.unit_home] = buffer
 	source.unit_home += 1
 
-	if source.unit_home == TLS_UNIT_RECORDS && !source.settles {
+	stays := source.settles && source.unit_size == TLS_UNIT_RECORDS
+
+	if source.unit_home == source.unit_size && !stays {
 		tls_record_unit_give(source)
 	}
 }
 
-tls_record_source_settle :: proc(source: ^TLS_Record_Source) {
-	if source.unit_held && source.unit_home == TLS_UNIT_RECORDS {
+tls_record_source_settle :: proc(source: ^TLS_Record_Source, sends_one: bool, waits := false) {
+	out := source.unit_size - source.unit_home
+
+	if out == 0 || out == 1 && sends_one || waits {
 		tls_record_unit_give(source)
 	}
+}
+
+tls_records_ample :: proc(source: ^TLS_Record_Source) -> bool {
+	if source.pool.storage == nil || source.worker == 0 {
+		return true
+	}
+
+	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
+
+	return 4 * budget.block_pool_reach(shard) >= budget.block_pool_capacity(shard)
 }
 
 tls_record_charge :: proc(source: ^TLS_Record_Source, charged: int) -> bool {

@@ -29,6 +29,7 @@ grammar_test_client :: proc() -> ^Client {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -46,7 +47,7 @@ grammar_test_client :: proc() -> ^Client {
 	return c
 }
 grammar_test_live :: proc() -> ^Live {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -56,6 +57,7 @@ grammar_test_live :: proc() -> ^Live {
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],

@@ -146,6 +146,35 @@ reset_packet_after_a_backward_clock_step_does_not_refill_the_peer_bucket :: proc
 }
 
 @(test)
+reset_packet_limits_an_ipv6_prefix_as_one_peer :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {peer_burst = 1, peer_per_second = 1}, 1000) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	assert(reset_cid_random(&s, cid[:], 2000) == .None)
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	first := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}, 77}
+	second := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 5, 6, 7, 8}, 78}
+	elsewhere := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}, 77}
+	_, e := reset_packet(&s, out[:], trigger[:], first, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], second, 2000)
+	testing.expect_value(t, e, .Limited)
+	_, e = reset_packet(&s, out[:], trigger[:], elsewhere, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 1}, 77}, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 2}, 77}, 2000)
+	testing.expect_value(t, e, .None)
+	_, e = reset_packet(&s, out[:], trigger[:], {net.IP4_Address{10, 0, 0, 1}, 78}, 2000)
+	testing.expect_value(t, e, .Limited)
+}
+
+@(test)
 retry_tokens_reject_invalid_input_without_writing :: proc(t: ^testing.T) {
 	store: Retry_Tokens
 	secret: [32]u8
@@ -444,4 +473,59 @@ reset_cid_issue_marks_the_shard_and_keeps_its_token :: proc(t: ^testing.T) {
 	n, re := reset_packet(&s, out[:], trigger[:], {net.IP4_Loopback, 1234}, 1)
 	testing.expect_value(t, re, .None)
 	testing.expect(t, bytes.equal(out[n - 16:n], lease.token[:]))
+}
+
+@(test)
+reset_leases_follow_what_listeners_reserve :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 4, {}, 0) == .None)
+	testing.expect_value(t, reset_secrets_reserve(&s, 0), .Invalid)
+	testing.expect_value(t, reset_secrets_reserve(&s, RESET_RESERVE_MAX + 1), .Invalid)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1), .Invalid)
+	cid: [16]u8
+	first: [RESET_LEASES]Reset_CID_Lease
+
+	for &lease in first {
+		e: Reset_Error
+		lease, e = reset_cid_issue(&s, cid[:], 0)
+		assert(e == .None)
+	}
+
+	testing.expect_value(t, reset_secrets_reserve(&s, 1000), .None)
+	testing.expect_value(t, reset_secrets_reserve(&s, 500), .None)
+	more := make([]Reset_CID_Lease, 1500)
+	defer delete(more)
+
+	for &lease in more {
+		e: Reset_Error
+		lease, e = reset_cid_issue(&s, cid[:], 0)
+		testing.expect_value(t, e, .None)
+	}
+
+	_, full := reset_cid_issue(&s, cid[:], 0)
+	testing.expect_value(t, full, .Capacity)
+	copied := first[7]
+	testing.expect_value(t, reset_cid_release(&s, &first[7], 0), .None)
+	testing.expect_value(t, reset_cid_release(&s, &copied, 0), .Invalid)
+	again, reissued := reset_cid_issue(&s, cid[:], 0)
+	testing.expect_value(t, reissued, .None)
+	testing.expect_value(t, again.slot, copied.slot)
+	testing.expect_value(t, reset_cid_release(&s, &copied, 0), .Invalid)
+	testing.expect_value(t, reset_cid_release(&s, &again, 0), .None)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1500), .None)
+	testing.expect_value(t, reset_secrets_unreserve(&s, 1), .Invalid)
+	testing.expect_value(t, reset_secrets_destroy(&s), .Busy)
+
+	for &lease, i in first {
+		if i != 7 {
+			testing.expect_value(t, reset_cid_release(&s, &lease, 0), .None)
+		}
+	}
+
+	for &lease in more {
+		testing.expect_value(t, reset_cid_release(&s, &lease, 0), .None)
+	}
+
+	testing.expect_value(t, reset_secrets_destroy(&s), .None)
 }

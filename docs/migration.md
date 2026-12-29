@@ -2,6 +2,587 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## v0.17.0
+
+The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe. A host that drives `shared:async/http/v3` itself must change its code for the first one.
+
+### An HTTP/3 handler starts at the headers and reads the body as it arrives (breaking in `shared:async/http/v3`)
+
+The HTTP/3 server kept every request body whole on the heap and called the handler after the last octet. Only the body limit bounded that memory: with 4 MiB bodies allowed, 64 connections took a server with a `memory_limit` of 256 MiB to 2.2 GiB. The handler now starts once the headers are decoded, as over HTTP/1.1 and HTTP/2. The body stays in the blocks of its stream, which the server plans at startup, until the handler reads it, and the client waits for credit while nobody reads.
+
+**Through `server_begin` and `h3_server_begin`**, what a handler written for HTTP/1.1 and HTTP/2 expects now holds over HTTP/3 too:
+
+- `request_body_read` answers `.Pending` while no octets wait, and the handler runs again when some arrive. `request_trailers` is empty before `.EOF`.
+- The default limit is 8 MiB (`HTTP_DEFAULT_MAX_BODY_SIZE`), as over the other protocols; it was 64 KiB. Set `http3.max_request_body_bytes` to keep the old one. A declared length over the limit is answered 413 before the handler runs, as before. A body that passes the limit while it is read gives `.Capacity`: the server answers 413, or resets the request when its answer had begun.
+- A body slower than 500 octets a second is reset once it is 20 seconds behind. Only the time the handler waits for octets counts. `http3.body_min_rate` and `http3.body_rate_grace` set it for the server and `request_body_min_rate`, which did nothing over HTTP/3, for one request.
+- `http3.request_timeout` starts again whenever the handler takes octets, so it no longer bounds a whole upload.
+- 100 (Continue) goes out with the first read that has to wait. A handler that answers without reading sends none.
+- A handler may answer before the body ended. The client is told to stop (STOP_SENDING with H3_NO_ERROR) once the answer was sent, and the connection goes on.
+
+**A host that drives `shared:async/http/v3` itself (Saba) must change:**
+
+- `Server_Request.body` is gone. `request_body_read(request, destination)` returns octets with `.Chunk`, or `.Pending`, `.Done` (`request.trailers` is set from then on), `.Refused` (answer `request.refusal`, 413 or 431) or `.Failed` (return `.Failed`; the server ends the request or the connection once `on_request` returned).
+- `on_request` is called at the headers. A handler that wants the whole body reads until `.Done` and returns `.Pending` before that; it is polled again when octets arrive. Where the body is kept is now the host's choice: Saba can charge it to the request's budget while it reads, and answer 503 or 413 as soon as it does not fit. Octets nobody reads are bounded by the connection's window: 4 MiB, on the heap, for a listener without the pools of `server_begin`.
+- `on_request_release` may follow an `on_request` that never saw the end of the body: the client reset it, fell silent or broke the framing.
+- `on_request` is polled only until it answered. A host that goes on reading after its answer began sets `Live_Config.on_request_body`, which is called for each arrival. The octets may have come with none after them, so it reads until `.Pending`.
+- A read outside `on_request` needs a `request_mark(request)` after it, so that the credit goes back to the client.
+- A `Server_Request` that a test builds itself came from no connection (`live` is nil) and cannot be read: `request_body_read` asserts it. A handler that such tests call checks `live` first, or the test sends its body through a listener.
+- `Server_Request.deadline` moves with the reads. A `Live_Config.max_request_body` of zero is 8 MiB; it was 64 KiB. `Live_Config.body_min_rate` and `body_rate_grace` are new.
+
+### HTTP/3 limits grow with what a client sends, and no connection can empty the stream store
+
+Every HTTP/3 connection was allowed 4 MiB, 256 KiB on a stream and 100 + 16 streams from its first packet. It owned five stream blocks and took the rest from a store that all connections share, so a few dozen peers that sent one octet per block inside these limits emptied the store for everybody else.
+
+A server begun with `server_begin` now allows a new connection 64 KiB, 96 KiB on a request and 9 + 4 streams. These limits grow while octets arrive, up to 1 MiB, 288 KiB and `max_request_streams` + 4. A client's unidirectional streams are allowed 8,320 octets each and never more: gaps in them could hold 384 KiB of blocks for as long as the connection lived, and what they carry is small. A connection holds at most a sixteenth of the blocks its listener can reach, to receive and again to send, and owns one block to send from. `docs/configs.md` section 4 has the rules and what an attack got in a measurement. A host checks four things before it moves its pin:
+
+- **Memory.** Nothing to raise with HTTP/3 alone: each planned connection takes 24.4 KB of `memory_limit` where it took 64.1. 1,000 connections at four workers need at least 34,989,984 octets (77,646,496 before), 20,000 need 0.49 GB (1.30) and 100,000 need 2.44 GB (6.43). With HTTP/1.1 or HTTP/2 beside it, see "A memory plan with HTTP/3 leaves the heap its part of `memory_limit`" below.
+- **Speed.** Uploads take about as long as before. Over a path with a 50 ms round trip, the first upload of a connection took 268 ms for 64 KiB (274 with v0.16.2), 531 ms for 1 MiB (545) and 1.12 s for 4 MiB (1.19). On a connection that has already carried uploads, 100 to 256 KiB take up to half a round trip more (125 ms for 256 KiB, 102 before), because a stream now starts at 96 KiB. A client that opens more than 9 requests at once waits for the server to allow more: 31 GETs of 2 KiB at once took 401 ms (372 before) and 100 took 502 ms (494).
+- **`http3.max_window_bytes`** is new and is the only setting: the most octets a connection may have on their way or unread. Zero is 1 MiB; it takes 1,024 octets to 1 GiB. Raise it for clients that upload several large bodies at once over a long path.
+- **0-RTT.** A session ticket issued by v0.16 remembers the old limits: its early data is refused once, the handshake goes on, and the new ticket carries the new limits.
+
+A packet whose octets find no block is dropped, and the client sends it again. `H3_Server_Stats.packets_unstored` (new) counts these packets: a count that grows on a healthy server asks for a larger `memory_limit`.
+
+For a host that uses more of the root than `server_begin`:
+
+- The pool of ring groups is gone, and with it `SERVER_POOL_QUIC_RING`, `SERVER_QUIC_RING_SHARE_PERCENT`, `SERVER_MIN_QUIC_RINGS_PER_SHARE`, `QUIC_STREAM_FLOOR_BLOCKS`, `H3_Request_Pools.rings` and `QUIC_Stream_Store.rings`. The number of every pool after `SERVER_POOL_QUIC_STREAM` is one lower. `QUIC_STREAM_STORE_SHARE` is new.
+- `h3_request_pools_init` takes no `rings`, `ring_stride`, `requests` and `stride`, and the number of listeners in place of the number of workers; `h3_request_pool_of` takes a listener's index from 0. The pools were split over every worker, so off Linux, where a server has one listener, it could reach only two parts of `workers + 1`.
+- `h3_server_begin` on its own has no store. It allows `max_window_bytes`, or 4 MiB for zero, and 100 request streams from the start, as before, and 4 unidirectional streams (16 before).
+
+For a host that drives `shared:async/quic` itself:
+
+- `Adopt_Config.recv_streams` and `Connection_Config.recv_streams` set the limits of the two kinds of peer streams, in place of writing `Connection.recv_streams` after the setup. `most` gives the limits that may grow and `local_uni_streams` the unidirectional streams the connection opens itself.
+- A window over a shared store is at most 319 KiB (`STREAM_STORE_WINDOW_MAX`), `Stream_Windows.own` is a block of its own to send from, and a connection with a store needs a reader (`Adopt_Config.reader`), which takes the octets that arrive in order; without one a full store can hold every connection up.
+- `connection_pool` blocks are `http3.live_slot_bytes()` octets.
+
+### An HTTP/3 request that is over holds no memory
+
+`request_timeout` ran from the first octet of a request, so a stream whose first octet never came had no time limit at all. Octets that had arrived out of order kept their blocks for as long as the connection lived: on such a stream, and on one whose request was answered, timed out or was given up by its client before its body was whole. 199 connections held 94,800 blocks that way, all of the store of a 1 GiB server, for as long as they stayed.
+
+The time now runs from the opening of the stream and starts again at the first octet. A request that ends gives back all its stream holds, and what its client still sends is counted against the limits and thrown away.
+
+- **Hosts check:** nothing in code. A client that opens a stream and sends nothing on it for `request_timeout` (30 s) has it reset with H3_REQUEST_CANCELLED, and the connection goes on.
+- A client whose request has arrived whole is no longer told to stop (STOP_SENDING).
+- The memory a request works in goes back when the answer was sent or the request was reset. It was a block of 48 KB and waited until the client had acknowledged that, so a client that never did kept up to 100 blocks for as long as it stayed, and honest clients kept theirs a round trip too long: of 24,000 requests that 200 clients made over a path with a 50 ms round trip, 30 at a time each, a 1 GiB server with v0.16.2 refused 4,434 for want of a block. It now refuses none for that.
+- For a host that drives `shared:async/quic` itself: `stop_sending_with_error` gives up what waits on the stream and lets the peer send as much on the others. `read` returns no more octets of it. The stream is gone once its size is known and what was sent on it is acknowledged; it was gone only once every octet had come.
+
+### An HTTP/3 connection holds a record for a request only while the request is open
+
+Every HTTP/3 connection carried tables for 16 streams for as long as it lived, whatever its client had open, and gave its client's unidirectional streams buffers as large as a request's. A connection that waits for the next request has no request open at all.
+
+A request now takes a record of 1,024 octets when its stream opens and gives it back when the stream is gone. The connection itself holds four small records for its client's unidirectional streams, and their buffers (8,320 octets each) only while something in them waits.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool of these records `h3.stream`; it was `h3.slot_page`. It takes 3% of what `memory_limit` leaves for the shared pools (`SERVER_H3_RECORD_SHARE_PERCENT`), and a request that finds it empty [waits](#an-http3-request-that-finds-no-memory-waits-for-it).
+- A client may have 4 unidirectional streams open at once on every listener. HTTP/3 has a use for three; a listener begun on its own with `h3_server_begin` allowed 16.
+- Root: `SERVER_POOL_H3_PAGE` is `SERVER_POOL_H3_STREAM`, `H3_Request_Pools.pages` is `records` and `H3_Live_Config.page_pool` is `record_pool`.
+- For a host that drives `shared:async/http/v3` itself: a block of `Live_Config.record_pool` is `STREAM_RECORD_BYTES` octets, and without a pool the records come from the listener's allocator. `Live.uni_streams` and `Live.requests` take the place of the slot tables, `PEER_UNI_STREAMS` is 4, and `START_UNI_STREAMS`, `LIVE_STREAMS`, `LIVE_SLOT_PAGE`, `Live_Slot_Page` and `SLOT_PAGE_BYTES` are gone.
+
+### An HTTP/3 request takes its memory in blocks of 4 KB
+
+An HTTP/3 request took a block of 48,192 octets with its first octet: room for the largest header section and the largest answer it may have. A usual request fills less than 2 KB. A 1 GiB server for 1,000 connections had 1,879 of these blocks, and 20 clients with 100 open requests each held them all.
+
+A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 requests, and another 4 KB when the first is full. The header section a browser sends and the head of the answer fit in one; the server's own record of the request takes a second. The same server has 57,693 of these blocks, enough for 28,846 requests at once. A header section of more than 4,000 octets waits in a block of `request.large` until it is whole. A single value of that size stays in one as long as the request lives.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has no `h3.request` any more. Its share went to `request.block`, `request.large` and `h3.stream`, so watch `request.block` where you watched `h3.request`.
+- A request that finds no block to begin with [waits](#an-http3-request-that-finds-no-memory-waits-for-it). One that finds none for a longer header section is reset with `H3_REQUEST_REJECTED`, as before, and its connection goes on. One that finds none for its answer is reset with `H3_INTERNAL_ERROR`.
+- Root: `SERVER_POOL_H3_REQUEST`, `SERVER_H3_STREAMS_PER_REQUEST`, `Server_Memory_Shape.h3_block_bytes`, `h3_request_block_bytes` and `server_h3_request_bytes` are gone, and the number of every pool after `SERVER_POOL_REQUEST_LARGE` is one lower. `SERVER_H3_SHARE_PERCENT` is `SERVER_H3_REQUEST_SHARE_PERCENT` and `SERVER_H3_RECORD_SHARE_PERCENT`, `SERVER_MIN_H3_PER_SHARE` is `SERVER_MIN_H3_RECORDS_PER_SHARE`, `H3_Held_Block` is `H3_Held_Memory` and `h3_record_pool` is `h3_block_pool`.
+- For a host that drives `shared:async/http/v3` itself: `Live_Config.request_pool` has blocks of 4,096 octets or more. Over a fixed region it also needs a `large` pool, with blocks of `request_large_bytes(config)`. Without a pool every connection has one of its own over its allocator. `request_block_bytes` and `Request_Block_Layout` are gone, `held_block_take` and `held_block_give` are `held_memory_take` and `held_memory_give`.
+- `Block_Pool_Config.serialized` is new in `shared:async/budget`: a pool whose users take turns, from whatever thread each turn runs on.
+
+### One connection cannot take the request memory of all others
+
+All requests share `request.block` and `request.large`, and nothing said how much of them one connection may hold. 100 HTTP/2 clients that each asked for 100 pages of 30 KB and read none of them stopped a server with a `memory_limit` of 1 GiB for everybody. v0.16.2 has the same hole.
+
+A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits. It has a second to finish some of them first.
+
+An HTTP/3 request also holds a record of `h3.stream`, until its client has confirmed the answer. Both rules hold for records too, from the tenth request of a connection on. A connection that holds more records than are left loses only requests that no handler has seen, and the records of requests that are answered already.
+
+- **Hosts check:** nothing in code. While a server is short of memory, a client with many requests open can see the newest ones reset: with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` when no handler saw them, so the client may send them again, and with `CANCEL` or `H3_REQUEST_CANCELLED` otherwise. An HTTP/1.1 connection has one request at a time and is closed after that second.
+- For a host that keeps blocks of its own: `arena_init` takes a `Block_Tally`, which counts what several arenas hold together. `block_tally_admits` and `block_tally_excess` are the two rules.
+
+### A whole answer stays in the memory of its request
+
+`response_bytes` and `response_text` copied a body that did not fit to ordinary memory, which `memory_limit` does not count: over HTTP/1.1 every answer past 1 KB, over HTTP/2 every body past `request_bytes`, and any body while no block was free. Clients that never read their answers could hold as much of it as they liked.
+
+The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HTTP/3, and counts for the rule above. One connection alone can get about a third of the blocks its worker reaches. Measured on an idle server that speaks HTTP/1.1:
+
+| `memory_limit` | Workers | Largest whole answer |
+| --- | --- | --- |
+| 64 MiB | 2 | 2.3 MB |
+| 256 MiB | 2 | 9.4 MB |
+| 256 MiB | 4 | 5.6 MB |
+| 1 GiB | 4 | 22.6 MB |
+| 1 GiB | 8 | 12.5 MB |
+| 3 GiB | 4 | 67.9 MB |
+
+- **Hosts check:** a handler that gives `response_bytes` more than that, or more than the server has left, gets `.Capacity`. It can then send a shorter answer, such as a 503. A large body should be streamed (`response_exchange_init`), or the server needs a larger `memory_limit`. A server with 256 MB has room for about 190 whole answers of 200 KB at a time: when 500 HTTP/1.1 clients ask for one at the same moment, one in five gets `.Capacity`. Streamed, the same answers all reach 3,000 clients.
+- Over HTTP/2, trailers set with `response_trailers` before `response_bytes` are now sent. They were dropped. `h2_respond` after `h2_respond_bytes` on the same request gives `.Wrong_Phase`; it was taken as a second answer.
+- An HTTP/2 DATA frame can now carry a body that lies in several pieces, so frames stay as large as before.
+- Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.
+- For a host that drives `shared:async/http/v2` itself: `connection_send_data` takes a `rest`, the pieces that follow `data`, as its last parameter. Without it nothing changes.
+
+### A streamed answer stays in the memory of its request too
+
+An exchange kept up to 64 KB of its answer (`max_retained_bytes`) in ordinary memory, which `memory_limit` does not count. A client could ask for 100 streamed answers over HTTP/2 and read none: 100 such clients took a server with a `memory_limit` of 1 GiB to 1,447 MB and 400 took it to 2,101, while it counted less than 900. Over HTTP/3 it worked as well. v0.16.2 has the same hole.
+
+Once an exchange answers a request it copies each chunk to 4 KB blocks of the request's memory and gives the chunk back at once. A block goes back when its octets left. All of it counts for the rule above. The same clients now take the server from 761 MB to 768 and 786.
+
+- **Hosts check:** `exchange_submit` can say `.Backpressure` while the exchange holds nothing: the server has no block left. A handler that returns `.Waiting` then, as for any `.Backpressure`, is called again when there is memory.
+- `.Limit_Exceeded` now also means that a chunk is larger than one connection could ever hold on this server, about the largest whole answer of the table above. It takes a `max_retained_bytes` of megabytes to get there.
+- A chunk's release callback runs inside `exchange_submit`, once its octets are copied. It ran when they had been sent. Many answers that share one storage each hold their own copy of what waits.
+- An exchange with a `scope` is charged for the blocks its octets take, not for the storage of its chunks. Those it had before it became an answer are charged twice for a moment.
+- `response_send` can fail with `.Capacity` when there is no block for the octets the exchange already has. The exchange stays as it was. One that already answers a request gets `.Wrong_Phase`.
+- An exchange that is not given to a server of this library works as before. Saba's own loops use it that way.
+- The notify of `exchange_notify_set` is also called when a chunk finds no memory.
+- Root: `exchange_body_chunk`, `exchange_take_body` and `exchange_return_body` are gone. `Exchange_Store` and the `exchange_store_*` procedures are new. `h2_server_answer` takes the store, and `h2_server_body_movable` is gone.
+
+### An upload over HTTP/2 stays in the memory of requests
+
+Every HTTP/2 connection could send 1 MiB that no handler had read, and the server kept it in ordinary memory, which `memory_limit` does not count. 400 clients that each left 20 uploads unread took a server with a `memory_limit` of 1 GiB to 1,311 MB, and every request of others failed, over HTTP/3 too. v0.16.2 has this hole.
+
+These octets now lie in the 4 KB blocks of requests and count for the rule above. The same clients take the server to 828 MB, and nothing fails. A connection may send 65,535 octets at first, as the protocol has it. When an upload opens that may send more, the server allows what all open uploads of the connection may send and room for the next one, up to 1 MiB as before. All connections together are allowed half of what is left of the blocks, so on a server short of memory an upload waits more often for the server to read.
+
+- **Hosts check:** nothing in code. An upload whose octets find no block is reset with `CANCEL`, or with `REFUSED_STREAM` when no handler saw it, and its connection goes on. So is a WebSocket over HTTP/2 whose message finds none. Before, the connection asked for the same memory again and again.
+- Uploads take as long as before: over a path with a 50 ms round trip 170 ms for 64 KiB (165 before) and 560 ms for 1 MiB (560).
+- The HTTP/2 client has the same fix: a response whose body finds no memory fails its exchange with `.Out_Of_Memory`, and the others go on.
+- Root: `H2_Driver_Hooks.unstored`, `h2_server_unstored` and `h2_client_unstored` are new, and `h2_excess_less` takes the server first. New in `shared:async/budget`: `block_pledge` and `block_unpledge`.
+- For a host that drives `shared:async/http/v2` itself: nothing changes unless it asks. `Engine_Options.window` is a procedure that decides how much the connection may send, between what it needs and what it could use; without one it may send `receive_window_bytes` from the start. `connection_window_refused` tells that it got less than its uploads could use, and `connection_window_ask` makes the engine ask again.
+- When `connection_feed` returns an allocation error, `connection_receive_stream` names the stream whose octets found no memory, if it was one, and `connection_refuse_data` resets it alone. A host that calls neither gets the same error from every feed until there is memory, as before.
+- A header block takes memory for its encoded size, not for the largest it could have; `encoder_draft` is new in `shared:async/http/hpack` for that. `RECEIVE_CHUNK_MIN` and `RECEIVE_CHUNK_MAX` are 952 and 3,976, so that a chunk fills a block.
+
+### The server lets go of an exchange its handler is done with
+
+A handler that returns `.Done` may free its exchange. In two cases the server used it once more. Every release since v0.14.0 has both.
+
+- Over HTTP/3, when the handler gave up a streamed answer after the client had taken all of it so far, the server read the exchange to see whether there was more.
+- Over HTTP/1.1, when the exchange was cancelled or failed before its head could leave and the handler answered that end with `.Done`, the connection kept the exchange until it closed.
+
+**Hosts check:** nothing in code.
+
+### Memory from `request_allocator` goes with its request over every protocol (breaking)
+
+`request_allocator(r)` promises that nothing it gave has to be freed: it is gone when the request ends. Only HTTP/1.1 did that. Over HTTP/2 and HTTP/3 the memory came from the heap, and what a handler did not free stayed until the process ended. A handler that trusted the promise lost memory with every request, and a client could send as many as it liked. Every release since v0.14.0 has this. In a test 24 requests over HTTP/2 whose handler took 1 MiB each left 25 MB behind. The memory now comes from the blocks that hold the request itself and goes back with them.
+
+- It has an end, as over HTTP/1.1: one allocation is at most `request_bytes` (64 KiB by default, a header of the block included), and a request holds at most `request_bytes` and 8 KiB over HTTP/2 and 256 KiB over HTTP/3, its own headers included. Past that an allocation is `.Out_Of_Memory`.
+- Only the task of the request may use it; another thread stops the program. `free_all` is refused.
+- A chunk of a streamed answer cannot be made from it, because the exchange may outlive the request. `request_storage_allocator(r)` gives memory that stays until it is freed.
+- **Hosts check:** a handler that keeps such memory past its request over HTTP/2 or HTTP/3, or takes more of it, uses its own allocator. Saba and surf call neither procedure.
+
+### Nothing of a request is left in memory that another connection gets
+
+The server overwrites the memory of a request or a connection with zeros before it hands the memory to the next one, so that a defect that reads too far cannot show one client what another sent. Two places were missed: over HTTP/1.1 the request's arena (what `request_allocator` gives, so whatever a handler put there), and over HTTP/2 the memory of the connection, whose header tables hold cookies. Both are wiped now, as far as they were used. No way to read such memory is known.
+
+- For a host that keeps an arena of its own (`shared:async/budget`): an arena wipes every block it gives back, up to the furthest octet it ever handed out of it. `arena_wipe` is gone; a call to it before `arena_destroy` or `arena_clear` can be dropped.
+- `arena_alloc_rest` takes the most octets the caller has a use for.
+
+### An HTTP/1.1 client that reads nothing is disconnected
+
+`write_timeout` (5 s) ends a connection whose client takes nothing of its answer. Over TLS it did not. The server saw the timeout pass and closed the connection politely, which waits until the socket takes what is left, and that wait had no limit. A client that asked for more than its socket holds and never read it kept its connection and all it held for as long as it wanted. Every server begun with `server_begin` since v0.14.0 has this hole. In a measurement 20 of 20 such connections were still open after 60 s. Now none is after 10 s.
+
+- `stream_close` keeps the deadline it was given, whatever the task waits for afterwards. New: `stream_sending` and `stream_blocked` say whether octets still wait for the client, `stream_sent` and `stream_moved` count those the socket moved.
+- On Linux a client that is cut while octets of its answer wait, and whose machine still answers, is reset. The system kept those octets for such a client: 339 KB for each closed connection, for all of the 120 s that a measurement lasted. A client on a dead line would never hear of a reset, which is sent once, so for it the system goes on trying for up to 100 s, as before, but for no more clients at a time than the server has had connections. Elsewhere every cut connection is closed as before.
+- **Hosts check:** nothing in code. A client that is cut can see a reset where it saw the end of the connection.
+
+### An HTTP/1.0 answer that failed halfway no longer looks whole
+
+An HTTP/1.0 client has no chunked coding. When the length of an answer is unknown, only the end of the connection ends it. A handler that failed in the middle, a request deadline and a stopped server ended the connection as politely as a finished answer does, over TLS with a close_notify, and the client took what it had for the whole. nginx speaks HTTP/1.0 to the servers behind it unless `proxy_http_version` says otherwise, and it stores such an answer in its cache if caching is on. v0.16.2 and earlier releases have this.
+
+- Such a connection is now reset, over TLS too: nginx and Python's `ssl` take a TLS connection that ends without close_notify for a good end. Outside Linux a TLS connection ends without close_notify only, because macOS loses a reset that follows closely on other octets.
+- New: `stream_reset` ends a stream so that its peer sees a failure.
+- Answers with a length, chunked answers and HTTP/2 and HTTP/3 always showed it and are unchanged.
+- **Hosts check:** nothing in code. Behind nginx, `proxy_http_version 1.1` keeps the connection open and gives such answers a proper end.
+
+### A client on a slow line gets its whole answer
+
+The time limits of an answer (`write_timeout` and `min_transfer_rate` over HTTP/1.1, `response_timeout` and `response_min_rate` over HTTP/2, `write_timeout` of a WebSocket) looked at what the server could hand over. The system takes the next octets in large steps, and on a slow line there are more than 5 s between two of them. The client received without a pause and was cut all the same.
+
+Once a second, while an answer waits, the server now asks the system how much the client's machine has confirmed, and counts that. Linux and macOS can say it; elsewhere octets count as before. An answer of 586 KB over a round trip of 300 ms:
+
+| Line | v0.16.2 | Now |
+| --- | --- | --- |
+| 512 kbit/s | whole, 10 s | whole, 10 s |
+| 256 kbit/s | ends after 432 KB | whole, 20 s |
+| 128 kbit/s | ends after 416 KB | whole, 40 s |
+| 64 kbit/s | ends after 416 KB | whole, 79 s |
+| 32 kbit/s | ends after 416 KB | whole, 158 s |
+
+- A program that reads slowly is something else: its machine confirms nothing while its buffer is full. One that read 10 to 40 KB a second lost an answer of 3 MB after 0.6 to 1.9 MB and now gets all of it. One that reads less than about 10 KB a second makes room so rarely that 5 s pass in between. It is cut after 110 KB or more, where it was cut after 430 KB. A host with such clients raises `http1.write_timeout` and `http2.response_timeout`.
+- A request over HTTP/1.1 ends, and a connection becomes idle, once the last octet of the answer left. That was when TLS had taken it, up to 64 KB earlier, so a slow client could be closed as idle in the middle of an answer.
+- Root: `h2_driver_stall_end` is gone. New: `stream_confirmed`, the octets of a stream that the client's machine confirmed, and in `shared:async/runtime` `unconfirmed`, the octets a socket still holds for its peer (Linux and macOS).
+
+### A stream goes on as soon as its blocked TLS write is done
+
+The last octets of a blocked record could go out while the stream was getting ready to wait. It did not take that for progress. It slept although it could write again, until the client sent something, a timer ran or a deadline passed. A server begun with `server_begin` looks at its connections once a second, so an answer that filled the buffer of its socket (about 213 KB with the usual system settings) could lose most of a second each time. Every release since v0.14.0 has this. Measured through a round trip of 50 ms:
+
+| HTTP/1.1 client | v0.16.2 | Now |
+| --- | --- | --- |
+| 10 whole answers of 1 MiB, one after the other | 13.7 s | 2.2 s |
+| 2,000 answers of 2 KB, asked for at once | 11.4 s | 1.2 s |
+
+`stream_wait` now answers that the stream can go on. **Hosts check:** nothing in code. A host that runs its own loop over `stream_write` and `stream_wait` may have no such timer: its connection could sleep until its deadline. Saba's WebSocket loop waits this way.
+
+### An HTTP/2 client that stays silent keeps no worker busy
+
+A worker served a connection again and again without a pause although nothing could happen on it before its client read or acknowledged something. Two kinds of clients did that to a server:
+
+- One that read no answer until 64 frames waited for it, and then sent more: requests, uploads, resets or SETTINGS.
+- One whose requests the server reset, the newest first, and that acknowledged nothing. 20 requests and a faulty frame of 13 octets for each are enough.
+
+Four such clients kept every core of a server with v0.16.2 busy. Such a connection now waits. Of 33 ways to stay silent, none takes more than 1% of one core with 4 clients, or 10% with 60.
+
+**Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba)** sees more exact answers:
+
+- `connection_lifecycle` goes on until a whole round over the closing streams moved nothing. It stopped at the first one that had to wait. `.Yield` means that another call moves on. `.Backpressure` with `.Control` means that a stream waits for an acknowledgement or for room in the output queue: call again after input or a write. It answered `.Yield` for as long as a closing stream was unfinished.
+- `work_used` counts what moved, and the closed streams that wait for `connection_reap`. An attempt that failed no longer counts, so it can tell whether another call is worth it.
+- A faulty frame no longer waits for one of the few PING and SETTINGS places (`pending_pings`, `pending_settings`) that its reset needs. The acknowledgement that frees a place can lie behind that frame in the same input, and a host with a small work budget then stood still.
+- New: `connection_frame_refused` tells whether heads and other frames would be answered with `Limit_Exceeded` now. It turns false once the queued output is written, or once a reset on its way is queued.
+
+### A crowd over HTTP/2 gets its answers instead of losing its connections
+
+A browser asks for a page and its 30 files in one packet. When thousands of clients do that at the same moment, the server needs more memory for an instant than it has. A connection held six TLS records (100 KB) while its requests were taken in several turns, the others waited in line for records, and the server closes the newest connections when that line gets long. A request that found no memory was refused at once. Clients with one such burst each, 50 ms away from a server with four workers:
+
+| Server | Clients × requests | Answered by v0.16.2 | Answered now |
+| --- | --- | --- | --- |
+| 1 GiB | 1,500 × 100 | 137,400 of 150,000 | 149,990 |
+| 1 GiB | 3,000 × 31 | 59,900 of 93,000, 1,049 connections closed | all |
+| 1 GiB | 6,000 × 31 | 26,900 of 186,000, 5,123 closed | all |
+| 1 GiB | 10,000 × 31 | 28,300 of 310,000, 9,079 closed | 274,400, 1,149 turned away with a GOAWAY |
+| 256 MB | 1,000 × 31 | 6,900 of 31,000, 775 closed | 25,800, 237 closed |
+| 256 MB | 2,500 × 31 | 11,500 of 77,500, 2,127 closed | all |
+
+Each figure is the worst of two or three runs. In two of the three runs behind the fifth line all but a few requests got their answer.
+
+- A connection takes what its client sent in one go and gives the records back. It answers after every 32 requests, so that its queue has room for the answers.
+- A request that finds no memory waits, for up to 5 s, as long as one over HTTP/1.1 does by default. Then it is taken with what is left, or refused with REFUSED_STREAM as before. A request finds memory when 48 KB are left for it, and for every other request of its connection that no handler has seen yet. That is room for the request and for an answer of 30 KB.
+- A waiting request holds its own octets and what came behind them, at most 4 KB, and neither a TLS record nor a frame buffer. It does not wait while another request of its connection waits for the client: for the rest of an upload, or for window. Nor does it when these octets find no place while less than a quarter of the TLS records are free.
+- A connection reads nothing while its request waits. It learns that its client has left when the wait is over.
+- An answer that its handler gives later can still find no memory, and `response_bytes` then returns `.Capacity` as before. With every answer 50 ms late, that was at most about one request in a hundred of these crowds.
+
+**Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba):**
+
+- `connection_feed` ended with `.Yield` after a request that its host refused, with input left. It now goes on until the input or the work budget is used up.
+- New, and off unless a host sets it: `Engine_Options.stream_gate`. The engine asks `admits` before it opens a stream for a request. After a `false`, `connection_feed` answers `.Backpressure` with the reason `.Streams` and keeps the request. The host feeds again when it has room, and the engine asks again. No timer runs for such a request, so the host has to end the wait.
+
+### An HTTP/2 connection that finds no TLS record for its answer ends at once
+
+When all TLS records are held and too many connections wait for one, the server refuses a record to the next. An HTTP/2 connection that needed it for an answer then said nothing and stayed open for 5 s. The connection now ends at once, and the client can come back. Every release since v0.14.0 has this. **Hosts check:** nothing in code.
+
+### A closing HTTP/2 connection still sends its answers
+
+A server that shuts an HTTP/2 connection down sends a GOAWAY and then a PING, to learn when the client has seen it. It lets at most eight of its PINGs and SETTINGS wait for an answer, and each request it resets uses one too. When all eight were waiting, the connection sent no answer and no reset until its client answered one of them: a round trip with most clients, up to 10 s with one that never answers. It sends them now. The same happened without a shutdown when the server reset a request between the two halves of its trailers. Every release so far has this. **Hosts check:** nothing in code.
+
+### A client that reads no answer holds one TLS record, not six
+
+A TLS connection takes its records from the pool as a unit of six, 100 KB. It kept all six while it waited for its client to read. 638 clients that asked for a streamed answer and did not read it held every record of a 1 GiB server with four workers, and no other client was served over HTTP/1.1. The rule that closes the slowest holders spared them: it divided everything a connection had moved by the time it had waited, and what the system's own buffers took at the start counted as progress for minutes.
+
+- A connection that waits for its client to take a record keeps that one and gives the others back. The text of a streamed chunk goes back as soon as it is encrypted.
+- While other connections wait for records, the server closes connections that hold some and make no progress, the longest stalled first, and only until enough come back. A connection has one second. Every octet its client confirms earns more time, at `record_min_rate`, up to half of `record_wait_timeout` (5 s by default).
+
+Measured on that server with attackers that come back as soon as they are cut, while other clients send single requests, pages of 31 requests and uploads. With 800 attackers every request over HTTP/1.1 failed. Now all are served, as fast as without them. With 5,000, of which 2,550 are connected and hold every record all the time, all are still served, and an upload of 1 MiB now and then takes 1 to 1.8 s instead of 0.6.
+
+- **Hosts check:** nothing in code. While connections wait for records, a client that stops reading for more than `record_wait_timeout / 2` can be closed, however much it read before.
+- Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one` and `waits`. `server_connection_moved` is `stream_moved`.
+- `Server_Async_Stats.moved_bytes` and `server_async_moved` in `shared:async/tls` are gone.
+
+### A TLS handshake that waits for its client holds no record
+
+A TLS connection took a unit of six records, 100 KB, with the first octets of its client, and kept it until the handshake was over, so also while it waited for the client to answer. A 256 MiB server for 4,000 connections has 103 units and lets 128 handshakes run at once. 200 clients that sent their first message and nothing more held all units, and clients that were already connected got 9 answers in eight seconds instead of 600. v0.16.2 has this too.
+
+A handshake now gives its records back whenever it waits for its client, and takes a unit again when the next message has begun. The same 200 clients, or 1,000, change nothing for connected clients. A crowd gains as well: of 500 clients that connect at the same moment and fetch 200 KB five times over HTTP/2, all get all answers. Before, 6 to 40% of the answers were lost with connections that the server closed because too many waited for records.
+
+- **Hosts check:** nothing in code. A handshake waits in line for records once for each message of its client, not only for the first.
+
+### A TLS connection holds a record only while it works
+
+A connection encrypted the next part of an answer before it knew whether the system would take it, and held that part, one record of 17 KB, while its client was slow. The system now keeps little of an unread answer (see the next section), so nearly every client on a slow line would hold one, and a small server has fewer records than such clients.
+
+- A connection asks the system for room after every 32 KB, and encrypts only when there is some. A client that has sent something since the last question is not asked about, so small answers cost nothing.
+- A connection reads what its client sends only when it wants it. An HTTP/1.1 connection that was sending an answer took in the next request as soon as it came. When there was no memory for that request, it waited with six records.
+- A handshake does all it can in one turn, and a connection that lets others go first keeps only the record it is sending.
+
+A server with a `memory_limit` of 256 MB, room for 4,000 connections and four workers. 3,000 clients, each with a line of 1 Mbit/s and 50 ms away, download 200 KB twice:
+
+| Protocol | Records at most in use | Downloads that arrive |
+| --- | --- | --- |
+| HTTP/1.1 | 65 of 930 | all 6,000 |
+| HTTP/2 | 578 of 618 | 5,977 of 6,000 |
+
+Each figure is the worst of two runs.
+
+- **Hosts check:** nothing in code. `stream_write` over TLS can return `.Pending` for want of room before it encrypted anything. `stream_blocked` is true then, as it is over plain TCP, and `stream_sending` is false.
+
+### An unread answer leaves 22 KB in the kernel, not 417 (Linux)
+
+The system keeps what a server wrote until the client takes it. An accepted socket asked for a buffer of 512 KB, and every client that stopped reading made Linux keep 417 KB with the usual settings. No limit of the server counts that memory. Linux gives all TCP connections together about 9% of the memory of the machine and slows them all down from two thirds of that on. 3,000 clients that read nothing took 1.2 GB of a machine with 16 GB, and an upload of 1 MiB by somebody else took 9.9 s instead of 0.6.
+
+The server now sets `TCP_NOTSENT_LOWAT` to 16 KB (`SERVER_UNSENT_BYTES`): Linux takes more only when little of what it has is still to be sent. Such a client now leaves 22 KB. Downloads were as fast as before, and took the same CPU time, for whole and streamed answers of 1 MiB and pages of 30 KB, over 0.1, 1 and 50 ms.
+
+- **Hosts check:** nothing. A host that accepts sockets itself can call `server_limit_send_buffer`. A handler that streams sees `.Backpressure` earlier, since the system no longer swallows the first 400 KB.
+
+### A QUIC connection takes the records past its first sixteen streams eight at a time
+
+A connection holds the QUIC records of 16 streams. With the 17th it took a block of 46 KB with the records of 136 more. A 1 GiB server for 1,000 connections had 440 of these blocks, so no more than 440 clients could have more streams open at the same time.
+
+It now takes a page of eight records, 2,880 octets, when it needs one, and gives back the last page once nothing on it is open and its peer may not open streams that need it. The same server has 2,480 pages. A client with 31 requests open takes seven while they are open. Its connection keeps three after them, for the requests the client may open next.
+
+There are only as many pages as the server has memory for requests, less the first nine requests of every connection. Whatever other clients open, a connection finds a record for its first nine requests, as long as `h3.stream` has nine for every HTTP/3 connection that the server accepts. A 1 GiB server has that many for up to 2,900 connections. A client that finds no page left for its connection may open nine requests at once, and more when some go back.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` calls the pool `quic.stream_page`; it was `quic.stream_extension`.
+- Root: `SERVER_POOL_QUIC_EXTENSION` is `SERVER_POOL_QUIC_PAGE`, `SERVER_QUIC_EXTENSION_SHARE_PERCENT` is `SERVER_QUIC_PAGE_SHARE_PERCENT`, `SERVER_MIN_QUIC_EXTENSIONS_PER_SHARE` (1) is `SERVER_MIN_QUIC_PAGES_PER_SHARE`, `server_quic_extension_bytes` is `server_quic_page_bytes`, and `H3_Request_Pools.extensions` is `stream_pages`.
+- For a host that drives `shared:async/quic` itself: `Stream_Store.extensions` is `pages`, a pool whose blocks hold `stream_page_bytes()`; `stream_extension_bytes`, `Stream_Extension` and `Connection.extension` are gone. `release_stream` takes the number of the record.
+
+### A quiet QUIC connection holds no expanded keys
+
+AES expands a key of 16 octets into a table before it encrypts with it. Every QUIC connection held the tables of its current, next and previous keys, 7,136 octets, for as long as it lived. One that waits for the next request encrypts nothing.
+
+The tables now wait in slots of the listener. There is one for each connection, as far as 1% of what `memory_limit` leaves for the shared pools reaches (`SERVER_QUIC_KEY_SHARE_PERCENT`). A connection takes a slot with its first packet. When none is left it gets the one filled longest ago, and the connection that had it expands its keys again with its next packet. A GET costs the server what it did while the connections that are busy at the same time find a slot each. When every request had to expand its keys again, it cost 17.4 us of CPU instead of 14.5.
+
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has one more pool, `quic.key_slot` (`SERVER_POOL_QUIC_KEY`), which shares its 2% of the pools with `quic.stream_page`; `SERVER_MIN_QUIC_PAGES_PER_SHARE` is 8.
+- For a host that drives `shared:async/quic` itself: `Connection.ciphers` is gone. `Adopt_Config.keys` and `Connection_Config.keys` name the `Key_Cache` a connection takes its slot from (`key_cache_init`, and `key_cache_destroy` once its connections have ended). A connection without one expands its keys for every packet, 0.7 us each time.
+
+### A QUIC connection keeps nothing of its handshake
+
+A connection carried the whole record of its handshake for as long as it lived: the keys of the Initial and Handshake packets, the handshake secret and the maps of three CRYPTO buffers, 2.7 KB, wiped but still there. A server's connection now takes what it needs from the handshake (its 1-RTT keys, its key for late 0-RTT packets and a few marks), and the rest goes with the handshake.
+
+- **Hosts check:** nothing in code through `server_begin`.
+- For a host that drives `shared:async/quic` itself: `handshake_init` takes a `^Handshake_Levels` after the `Handshake`. The keys of both levels, the secret and the CRYPTO buffers are in it; `h.initial`, `h.handshake_read` and the other names still reach them. A client's connection goes on using it after `adopt_established`, so it has to live as long as the connection; a server's connection does not (`c.hs.levels` is nil). `handshake_save` and `handshake_copy` copy a handshake with its levels. `Handshake.zero_rtt` takes the place of `zero_rtt_write` and `zero_rtt_read`: a client only writes with it, a server only reads. `connection_release_crypto` is gone.
+- The CONNECTION_CLOSE a closed connection repeats was kept in 1,200 octets of every connection. Only an Initial packet is that long, and a connection that sends one still has its handshake: the packet is kept there, and `Connection.closing_packet` holds the 79 octets any other close can take (`CLOSING_PACKET_MAX`, in place of `CLOSING_DATAGRAM_MAX`).
+
+### An HTTP/3 connection holds its control messages only while they wait
+
+Three streams of every HTTP/3 connection carry settings, GOAWAY and the instructions of header compression. Each had a buffer of 1 KB for what its QUIC stream cannot take yet, and a quiet connection has nothing there. A connection now has 64 octets for each, room for its settings and a GOAWAY. Where more has to wait, which takes a dynamic header table (`H3_Server_Config.qpack`), a block of 1 KB comes from the heap and goes back when it is sent.
+
+- **Hosts check:** nothing in code. `Out_Stream` has `small` and `block` in place of `data` (`out_waiting` gives the octets that wait), and `LIVE_OUT` is `OUT_MOST`. `qpack_out_room` takes the `Qpack_Transport` first.
+
+### A QUIC connection keeps one queue of path answers
+
+A connection had room for 16 answers to a peer's PATH_CHALLENGE on each of its four paths, and one more queue for a connection without migration. It now has one queue of 16 for all of them (`Connection.path_responses`, each answer with the number of its path). An answer owed before `migration_enable` is sent after it, where it used to stay behind.
+
+- **Hosts check:** nothing for HTTP/3. `CID_Entry` is `CID_Local` for the connection's own IDs and `CID_Peer` for the peer's. `Path.response_pending`, `Path.responses` and `Connection.path_response_*` are gone: `path_response_owed` finds an answer. `Reset_CID_Lease.slot` is a `u32`.
+- **Hosts check:** a peer numbers its connection IDs one after another. An ID 64 or more past the oldest one that is not retired closes the connection with CONNECTION_ID_LIMIT_ERROR. Such an ID was taken before, up to 16 of them.
+
+### A QUIC connection lists its streams in masks
+
+The records in use and those waiting to be released were lists of 152 octets, four of them. They are two masks now (`Connection.used_mask` and `reap_mask`). A connection past its handshake holds no packet records for it, and the order of its own 40 journal entries has 40 places, not 80.
+
+What a connection needs only for a handshake of its own (`Connection.material`, `shared`, `expected_finished` and the offsets of its messages) is in `Handshake_Spaces`, which a connection adopted after its handshake does not have.
+
+The same holds for a server's `http3.Live`: `early_policy`, `ticket_policy`, `early_profile`, `recv_n`, `fed`, `send_n`, `send_at`, `flight_at`, `flight_pto`, `ack_win`, `ack_dirty` and `next_pn` are in `Live_Handshake`, which is there until the connection is adopted (`Live.handshake` is nil afterwards). `extra_cid` and `extra_token`, which nothing used, are gone.
+
+`http3.Live.config` is a pointer to the settings of the server (`http3.Server.config`), which it does not copy any more, and `http3.live_prepare` takes the keys for a Retry as an argument. Settings that a host changes in a server that already listens hold for its open connections too.
+
+- **Hosts check:** nothing for HTTP/3. `quic.used_records` walks the records itself: `walk: quic.Used_Walk; for b in quic.used_records(c, &walk)` gives each `^Buf` in use. `recovery_init` takes no records for a space that is over.
+
+### A memory plan with HTTP/3 leaves the heap its part of `memory_limit`
+
+HTTP/3 took its unfinished handshakes and its request bodies from the heap, beside the pools the server plans at startup, and the plan left no room for them. With all three protocols it could hold 99.8% of `memory_limit`, and a server admits nobody at 98% and closes two idle connections at every accept from 95%. A server whose `max_connections` was left at zero, on a runtime with more tasks than the memory fits, refused every client from its first second (measured at 256 MiB, 512 MiB and 1 GiB; v0.16.2 does the same). So did a server given the limit `server_memory_required` returned.
+
+A plan with HTTP/3 now holds at most `SERVER_H3_PLAN_PERCENT` (88%) of the limit: its shared pools divide less when they would pass that. The rest is for the unfinished handshakes and for what handlers allocate; request bodies now wait in planned blocks (above). Root: `server_memory_shares`, `server_connections_record_bytes`.
+
+- **Nothing changes** for a server without HTTP/3, whose plan never passes 91.1%, nor for one with HTTP/3 whose plan was under 88%.
+- **Hosts check:** with HTTP/3 and a plan above 88%, the pools shrink to fit, a derived `max_connections` is lower (10,180 instead of 11,432 at 1 GiB with 1,000 HTTP/3 connections, where a server that held them all let no new client in), and `server_memory_required` returns up to 14% more for the same pools. A `memory_limit` written down from the old figure is refused with `.Invalid_Config`: compute it again.
+
+### A connection's memory is taken when it comes and given back when it leaves
+
+`server_begin` took the memory of every connection it allows before the first one came. On a 4 GiB machine, with the default `memory_limit`, all three protocols and room for 1,000 HTTP/3 connections, a server took 3.2 GB at the start; it now takes 0.84 GB. The server still plans for every connection within `memory_limit` and reserves their addresses, but a slot of `server.connection` or `h3.connection` has memory only while a connection holds it. What connections share (request blocks, TLS records, stream blocks, WebSocket sessions) is still taken at the start: 21% of the limit with HTTP/1.1 and HTTP/2, 26% with HTTP/3 too, 32% with HTTP/1.1 alone.
+
+- `memory_limit` stays the most the pools take. A limit that cannot hold every `max_connections` is refused as before, and `server_memory_required` answers the same.
+- Sixteen free slots of each kind (`SERVER_CONNECTIONS_KEPT`) stay ready, so a few connections that come and go make no system call. An HTTP/3 connection that opens, asks once and leaves, 128 at a time, costs the server 432 us of CPU; it cost 532 us in v0.16.2. Over TCP, 1,500 at once showed no difference.
+- An idle HTTP/3 connection takes 22 KB of real memory (800 of them measured).
+- `Server_Memory.prefaulted_bytes` is what the server took at the start, `reserved_bytes` what its pools may take, and `used_bytes` follows the connections that are open.
+- The lines for TCP clients, 95% and 98% of `memory_limit`, judge what is held. The lines for HTTP/3 handshakes, 91% and 94%, also count the connections that have not come (`server_committed_bytes`), so a flood of handshakes stops where it did and leaves connections the memory planned for them.
+- **Hosts check:** nothing in code. A machine that cannot give what `memory_limit` promises no longer fails at the start for its connections' part, but when they come. Keep `memory_limit` within what the machine or its container can give; the default, three quarters of it, does.
+- `shared:async/budget`: `Pool_Spec.on_demand`, `Block_Demand`, `block_overflow_init_on_demand`, `sharded_pool_init_on_demand`. A region holds at most `REGION_MAX_POOLS` pools; `region_reserve` refuses more.
+
+### A TCP connection takes HTTP/2's memory only when it speaks HTTP/2
+
+With HTTP/2 enabled every TCP connection held 62,272 octets: its record, its TLS state and all that an HTTP/2 connection can need, even when it spoke HTTP/1.1. It now holds 9,536, and one that speaks HTTP/2 takes 20,032 more from a pool of its own, `h2.connection`, once its protocol is known. Real memory of a quiet connection on Linux, 800 of them measured: 9.6 KB over HTTP/1.1 and 29.1 KB over HTTP/2.
+
+An HTTP/2 connection held the most it could ever need. It now starts small and grows with what is open: an open stream has one record of 720 octets, made as it opens and freed as it ends, where all that is kept per stream used to double and stay until the connection was quiet; the encoder has one header table, not a second one to undo a failed block, and takes its memory with the first answer; a chunk of a body that waits to be sent has no record of its own; the lists of requests start at four entries; frames wait in segments of two, given back as they are sent; the head of an answer is put together on the stack. A small GET over HTTP/2 costs the server 16% fewer instructions, a small upload 12% fewer, a page of 30 KB 1% more.
+
+What a connection needs past its slot comes in blocks of `request.block`, 4 KB at a time, and counts with the memory of its requests: one rule says what a connection may hold. It came from a pool of its own, `h2.extension`, in pieces of 32 KB, and there were few of them. At 1 GiB and four workers, 500 clients that each asked for 31 things at the same moment had 1,080 of their 15,500 requests refused (`REFUSED_STREAM`; 287 with v0.16.2) while most of the memory was free. Now none is, nor are any of 46,500 from 1,500 clients.
+
+The rest of the saving is in every TLS connection. The state of a handshake (1,776 octets) goes when the handshake is over, and the expanded keys are held once: a second copy of them took 2,608.
+
+- A zero `max_connections` derives more connections from the same `memory_limit`. At four workers and 1 GiB: 46,383 with HTTP/1.1 alone (33,422 before) and 24,843 with HTTP/2 too (12,160). The plan still counts every connection as one that may speak HTTP/2, so none of them can be left without its slot.
+- **Hosts check:** nothing in code through `server_begin`. `server_memory(s).pools` has a new pool, `h2.connection` (`SERVER_POOL_H2_CONNECTION`), whose `used` is the number of open HTTP/2 connections over TCP. `h2.extension` is gone, and its 3% went to `request.block` and `request.large`. Name a pool by its constant: the numbers after 16 moved. `server_memory_required` answers less.
+- Root: `Server_Connection._heap` is `Server_H2_Slot.heap`. `server_connection_record_bytes` takes `tls` alone, `server_connection_heap_bytes` is `server_h2_slot_bytes`, and `server_connection_heap`, `server_connection_allocator`, `server_connection_orphan_give` and `Server._h2_heap_bytes` are gone. `H1_Server._own_blocks`, `H1_Server._own_buffers` and `H2_Server._own_blocks` are pointers, set when the host brings no pool. `H2_Driver.reap` holds the numbers of streams, not their handles, and the driver has no `fields` and `names`: a client keeps its own, a server puts an answer's head together in an `H2_Head`.
+- `shared:async/tls`: `Server_Async_Conn._engine` is a pointer, set while the handshake runs. `Server_Async_Keys` holds `client_secret` and `server_secret` in place of `application`, and `server_async_application_secret` is gone. Whoever drives `Server_Async_Conn` through its procedures sees no difference.
+- `shared:async/budget`: `block_pool_create` and `block_pool_release` make and free a pool with its record. `Slot_Heap.region` is a `Slot_Region`: its octets and the first of its free pieces, which are linked in address order. A heap extended by a pool takes a piece larger than `slot_heap_most(pool)` as a block of its own from `pool.large`; `slot_heap_most` replaces `slot_heap_extension_bytes`. `slot_heap_join_tally` counts what a heap holds in a `Block_Tally`, and `slot_heap_leave_tally` ends that. The heap may give a block back on any thread, so its owner reads such a tally with `block_tally_read`.
+- `shared:async/http/hpack`: `encoder_reserve` is gone. An encoder that gets no memory for its table still encodes; it only compresses less. It writes a field that its table cannot keep, one of more than 3,840 octets (`ENCODER_MAX_OCTETS`) or larger than the table, without indexing it; before, such a field emptied the table. `table_find` takes how many of the newest entries to look at.
+- `shared:async/http/v2`: `Owned_Buffer` has a third field, `_grant`, so name the fields of a literal. `Send_Record` is `Send_Grant`; `connection_send_stats` answers as before. `connection_stream_find` gives the handle of an open stream by its number. `Connection_Stats.output_capacity` is the frames the queue has room for now, and `Engine_Options.reserve_tables` takes the decoder's table alone at the start. `connection_reserve_streams` makes room for the numbers of streams; the record of a stream is made as it opens, except the first `initial_stream_capacity`, which stay. So `connection_feed` can answer `.Backpressure` with `.Metadata` while `Connection_Stats.metadata_free` is above zero: a number is free, but its record got no memory. Reserving more does not help then. Reap what is closed, or call `connection_refuse_growth`, which refuses that one stream.
+
+### An HTTP/3 listener hands back the stream blocks it leaves unused
+
+`quic.stream_block` is cut into one private part per listener, `count / (listeners + 1)` blocks each (80% of the store at four listeners), and a shared rest. Nothing moved a block out of a part that stayed within its size: at 1 GiB and four workers one listener refused new connections for want of 5 blocks while 8,571 were free on another. A listener now hands the shared rest what it left unused: half of the fewest spare blocks it had in the last second, once a second, and all but one batch of 16 at once while it holds no connection. A loaded listener reaches every block of the store but 16 for each idle one.
+
+**Hosts check:** nothing to change, and a loaded server pays nothing for it: over six loads (16-octet answers with one, four and eight workers, 30 KiB pages, uploads of 64 KiB and 1 MiB) the pool and its lock took between 0.8% less and 0.2% more of the server's CPU. `server_memory(s).pools[SERVER_POOL_QUIC_STREAM]` reads as before, but `used` comes closer to `count` before a connection is refused for want of a block, because the connections of one listener can take nearly the whole store. What each other connection keeps is the block it owns to send from.
+
+### An unfinished HTTP/3 handshake holds 56 KB, and stops short of the memory TCP needs
+
+One Initial packet of 1,200 octets, from an address nobody had checked, made the server hold 444 KB until that handshake finished or timed out: six buffers of 65 KiB, whatever the client sent. On a 256 MiB server 78 such packets took `memory_limit` to 98%, where every new client is refused, over TCP too, for as long as someone kept sending them.
+
+A handshake now holds 56,416 octets, 112,864 when the server asks for client certificates (`live_handshake_bytes`): 16 KiB for what the client sends at each level, 65 KiB for its certificates, and its output grows with what the server sends. HTTP/3 also stops taking new handshakes at 94% of `memory_limit` (`SERVER_LOAD_H3_STOP`), below the 95% where a TCP client costs an idle one its connection and the 98% where it is refused, and an Initial no longer closes idle connections.
+
+- **Behaviour.** A ClientHello over 16 KiB ends an HTTP/3 connection with `CRYPTO_BUFFER_EXCEEDED`; the limit was 64 KiB. RFC 9000 asks for 4 KiB, and this library's client already stopped at 16 KiB. TCP keeps 64 KiB.
+- **`shared:async/http/v3`.** `Live_Handshake` no longer carries its buffers: `crypto.recv` and `crypto_in` have the two levels a client sends on, and `crypto.send` is three dynamic arrays.
+
+### HTTP/3 asks a new client to prove its address once half of the handshake table is held
+
+A listener without `retry` answers new Initials with a Retry when handshakes that never proved their address hold more than half of its connection slots. Since HTTP/3 shares `max_handshakes` (128) with TCP, a listener of more than 256 connections could not get there: the table was full first. Its slots then went to whoever sent Initials fastest, from any address. 200 packets a second (2 Mbit/s) kept 7 of 8 new HTTP/3 clients out; at 2,000 a second none got in, and a TCP client waited up to 2 s for a slot.
+
+The listener now also asks the server, which says yes from half of `max_handshakes`, and from 91% of `memory_limit` (`SERVER_LOAD_H3_RETRY`). Forged addresses hold at most half of the table, and a client that answers the Retry finds a slot. This applies below a host's own `http3.retry_above` too; a negative `retry_above` still turns the automatic Retry off.
+
+- **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
+- **Behaviour.** A client that proved its address and finds the table full waits for a place (next section). It was refused with `CONNECTION_REFUSED`, for good, although a place is free again within a round trip. A listener with `retry` refused such clients in every release. From 94% of `memory_limit` a client is refused as before.
+- **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
+
+### New HTTP/3 clients wait in line for a handshake place
+
+At most `max_handshakes` (128) clients do their handshake at a time. A TCP client that finds no place waits in the kernel's listen queue. An HTTP/3 client heard nothing, sent its packet again 1, 3 and 7 s later, and was then refused with `INVALID_TOKEN`, because the proof of its address was good for only 10 s. Clients that all came in the same moment, 50 ms away from a 1 GiB server with four workers:
+
+| Clients | Connected with v0.16.2 | Connected now | After, on average | After, the last one |
+| --- | --- | --- | --- | --- |
+| 800 | 530 | all | 0.3 s | 1.5 s |
+| 1,500 | 530 | all | 0.4 s | 1.6 s |
+| 3,000 | 747 | all | 0.7 s | 2.3 s |
+| 6,000 | 1,125 | 5,996 | 2.1 s | 7.4 s |
+
+Each figure is the worst of three runs. The last client to connect to v0.16.2 waited 15 s.
+
+- A client that proved its address and finds no place now waits in a line of its worker, first come, first served, for at most 5 s (`quic.LISTENER_LINE_WAIT`). The line holds at most 1,024 packets (`quic.LISTENER_LINE`) and at most two for each connection the worker has free. They count against `memory_limit`. A client that finds the line full gets no answer, as before.
+- The proof of an address is good for 30 s (`LISTENER_RETRY_MAX_AGE`).
+- A client that connects only after a second or more lost a packet: the socket's receive buffer was full. **Hosts check** on Linux: the kernel gives a socket no more than `net.core.rmem_max`, by default room for about 180 such packets. `server_h3_stats` tells the size that the listener asked for and the size that it got.
+
+### An HTTP/3 request that finds no memory waits for it
+
+A request that found no memory was reset with `H3_REQUEST_REJECTED` the moment it arrived. In a crowd that memory comes back within a few round trips. 1,000 clients, 50 ms away from a 256 MB server with four workers, that ask for one thing first and 4 s later for a page and its files, all in the same moment:
+
+| Requests | Answered by v0.16.2 | Answered now | The slowest answer now |
+| --- | --- | --- | --- |
+| 32,000 | 1,245 | all | 1.5 s |
+| 101,000 | 1,287 | all | 1.5 s |
+| 101,000, each answer 50 ms late | 1,249 | all | 2.2 s |
+
+Each figure is the worst of three runs. Most of the clients never got a connection to v0.16.2.
+
+- A request begins when there is a record for it and 48 KB (`http3.REQUEST_BLOCKS`) are left for it and for every other request of its connection that no handler has seen yet: room for the request and for an answer of 30 KB. Until then it stays in the receive buffer of its connection, for at most 2 s (`http3.REQUEST_WAIT`). After that it begins with what is left, or is reset with `H3_REQUEST_REJECTED` as before: nothing of it was done, and its client may send it again.
+- The requests of a connection begin in the order in which their streams were opened. The time a request may take starts when it begins.
+- A connection looks for memory every 100 ms while a request of it waits, and at once when it gave some back itself. When more than 1,000 connections of a worker wait, each looks less often, so that a crowd of hostile clients keeps no worker busy.
+- A connection that is shutting down refuses new requests at once, as before.
+- **Hosts check:** nothing in code through `server_begin`. For a host that drives `shared:async/http/v3` itself: a fixed `Live_Config.request_pool` needs at least 12 blocks, and a listener refuses a smaller one as an invalid configuration.
+
+### The HTTP/3 minimum rate credits a reader for every octet it took
+
+`http3.response_min_rate` counted only the octets that left after a response first had to wait. A client that took the whole first window (256 KiB) and paused there had no credit for it: its response was reset with H3_REQUEST_CANCELLED after 20 seconds (`response_rate_grace`), although the rule promises up to one grace of credit. The rule now counts what the client acknowledged, from the first octet of the response. **Hosts check:** nothing; a client that takes 10,000 octets and then stops reading holds its HTTP/3 response for 40 seconds by default, no longer 20.
+
+### A stream's limit is announced less often (`shared:async/quic`)
+
+A receiver sent MAX_STREAM_DATA after every read. ngtcp2 counts such a frame when it arrives after the end of the stream and closes the connection after 1,000 of them, so curl and h2load were cut off after about 1,000 uploads of 64 KiB on one connection. A limit is now announced at fixed marks, and an HTTP/3 server announces none once the limit covers the rest of a body whose length the request declared (`docs/configs.md` section 4). One h2load connection now finishes 5,000 uploads of 18 to 100 KiB, 4,000 of 256 KiB and 2,500 of 1 MiB. **Hosts check:** nothing.
+
+### The HTTP/2 encoder no longer sends an older header for a new one
+
+With its dynamic table exactly full, an HPACK encoder that had to encode a header block a second time (a block over 247 octets) restored the entry records of its table without their octets, and later sent the index of an old entry for a new field of the same sizes. Servers and clients are both affected; there is nothing for a host to change.
+
+### An HTTP/1.1 response whose exchange failed mid-chunk ends at once
+
+A handler that called `exchange_fail`, `exchange_cancel` or `exchange_destroy` while a chunk was partly written, and then yielded, had the rest of that chunk written from released storage. The connection now ends with `Host_Cancelled` as soon as the exchange stops serving. **Hosts check:** nothing; a custom chunk's release procedure may now run before the peer read the whole chunk, as it already could on HTTP/2 and HTTP/3.
+
+### `tls.Server_Handshake_Config.max_client_certificate_bytes` (`shared:async/tls`)
+
+The server handshake bounds the client Certificate message by this field (default `MAX_CERTIFICATE_MESSAGE_SIZE`, 1 MiB; 8 to 1 MiB). `Server_Async_Config.handshake` takes the default for a zero. The HTTP/3 server sets it to what QUIC can deliver at the Handshake level. **Hosts check:** a positional `Server_Handshake_Config` literal needs the seventh value, and a config for `server_handshake_init` built field by field sets it or starts from `SERVER_HANDSHAKE_DEFAULT_CONFIG`.
+
+### The blocking TLS client has a handshake deadline and answers a KeyUpdate at its next write (`shared:async/tls`)
+
+- `tls.client_handshake` on a `tls.Socket` now fails with `Timeout` when the handshake takes longer than ten seconds; the new trailing `handshake_timeout` parameter sets another bound. The caller's own socket timeouts are kept during the handshake and restored after it.
+- A blocking `Conn` no longer writes from inside `read` when the peer asks for a key update: the answer goes out before the next application write (RFC 8446 section 4.6.3). A host that only reads never answers.
+
+### Reset leases are reserved per listener (`shared:async/quic`)
+
+`Reset_Secrets` held 256 leases for the whole server, which a few dozen connections could exhaust. An HTTP/3 listener now reserves `max_connections * (CID_SLOTS + 1)` leases when it starts listening (`reset_secrets_reserve`) and returns them when it closes (`reset_secrets_unreserve`). `Reset_CID_Lease` carries its slot. **Hosts check:** a host that drives `quic.Listener` without `http3.listener_listen` calls `reset_secrets_reserve` itself; `reset_secrets_destroy` frees the reserved table.
+
+### A QUIC connection whose peer never acknowledges expires (`shared:async/quic`)
+
+A connection expires, as an idle one does, when its oldest ack-eliciting 1-RTT packet has gone unacknowledged for the idle period, even if the peer keeps sending. Its reason is `"no acknowledgment"`. A stream for which the store has no room now waits (`write` returns `.Capacity`, a received packet is discarded and sent again) instead of failing the connection.
+
+### A QUIC connection that cannot send data still acknowledges (`shared:async/quic`)
+
+When a 1-RTT send fails with `.Capacity` (no `Connection_Flight` in the shared pool, or no packet record left) and an acknowledgment is owed, `pump` now writes a packet that carries only the ACK frame and returns `.None`; the next `pump` returns `.Capacity` as before. Such a packet takes a packet number and nothing else: no flight, no packet record, no congestion or pacing charge, no RTT sample. At most one is sent for each ack-eliciting packet received, and never one for a packet that is not ack-eliciting; the anti-amplification limit still applies. Data, PING, HANDSHAKE_DONE and the other ack-eliciting frames still wait for a packet record (each connection has ten of its own, see below). The steps of an established connection moved from `pump_next` into `pump_established`.
+
+The same holds for a send refused with `.Congestion`, by a full congestion window or by the pacer: the acknowledgment goes out at the first `pump` after the packet arrived instead of when the window opens, `pump` returns `.None`, and the next `pump` returns `.Congestion`. The congestion window, the bytes in flight, the pacer and the pacing timer are as they were. Two endpoints that both send and both have a full window no longer hold each other's acknowledgments until a probe timeout. `pump_to` does the same when the PATH_CHALLENGE or PATH_RESPONSE it sends first is refused with `.Congestion` or `.Capacity`: it returns the acknowledgment for the active path, and the wait with the refused path at the next call. A send refused with `.Anti_Amplification` or `.Not_Ready` still writes nothing. **Hosts check:** a host that drives `quic.Connection` itself gets one packet and `.None` from a `pump` or `pump_to` that returned `.Congestion` before; it sends the packet and calls again to see the wait, as after any packet. `output_ack_eliciting` is false for that packet and `connection_timer` is not changed by it. A test that fills the window and expects `.Congestion` from the next `pump` takes the ACK-only packet first when the connection owes an acknowledgment.
+
+### A QUIC connection sends its first ten packets from records of its own (`shared:async/quic`)
+
+Sent-packet state (the packet records and the retention journal) came only from a `Connection_Flight` of the pool every connection of a listener shares, one flight for each 16 connections. A connection that found the pool empty sent nothing that needs an acknowledgment: no HANDSHAKE_DONE, no SETTINGS, no response.
+
+- Every `quic.Connection` now holds a floor of its own, `Connection_Floor`: 10 packet records (`FLOOR_PACKETS`, the initial congestion window) and 40 journal entries. It sends from the floor first, so a handshake, the HTTP/3 control streams and a response inside the initial window (about 11 KB) never touch the pool, and a connection that finds the pool empty goes on at ten packets in flight.
+- A connection takes a pool flight when its floor is full and gives it back when a `pump` finds nothing to send while nothing is in flight. It used to give it back as soon as nothing was in flight, so a download lost its flight each time the server came back after a round trip and found everything acknowledged at once; with the pool empty another connection took it, and the download went on from its floor. Its records keep their indices when they move into the flight. A connection that closes itself gives the flight back with the packet that carries its CONNECTION_CLOSE, and no longer keeps it until it is destroyed.
+- A flight is earned: only a connection whose peer has acknowledged an ack-eliciting 1-RTT packet may take one (`flight_earned`). A peer that completes the handshake and never acknowledges stays on its floor however much is written to it, so such peers no longer empty the pool; they still expire with "no acknowledgment" after the idle period.
+- A flight is returned: at the third consecutive probe timeout (the persistent-congestion threshold of RFC 9002 section 7.6) a connection that holds a flight retires every 1-RTT packet in flight, queues their frames again, sets its congestion window to the minimum, gives the flight back and goes on from its floor. It may take a flight again only when the peer acknowledges a packet sent after that timeout; an acknowledgment of an older packet does not count. The connection is not closed, the RTT estimate and the probe backoff are kept, and the "no acknowledgment" deadline still runs from the oldest packet that was unacknowledged.
+- The floor takes 2,720 B of every `quic.Connection`. The `h3.connection` stride still goes from 46,976 B to 18,944 B with all changes of this release. The flight pool is unchanged.
+- `Connection.flight` is a plain field (it was `using`): the flight's packet records are `c.flight.app_pkts`, and the journal is reached through the slices `c.tx`, `c.tx_order_pn` and `c.tx_order_slot`, which point at the floor or at the flight. `idle_packets` is gone. `journal_room` and the new `journal_reserve` take a flight when the floor's journal is full and the congestion window has room for a datagram (a probe does not wait for the window); `journal_free` counts the entries free where the journal is now.
+- A sender reserves its journal entries before it seals a packet, so a full journal is a wait and never a failure: the connection errors "retention journal full" and "stop retention" are gone (they could not occur; they are assertions now), and `limits_sent` returns nothing.
+- `exchange_udp` goes on to receive when `pump` returns `.Capacity` and reports `.Capacity` after the receive; it returned before reading the socket.
+- **Hosts check:** a host that drives `quic.Connection` itself sees `.Capacity` from `pump` when ten packets are unacknowledged and no flight is to be had; it is a wait, like `.Congestion`. A test that expects a connection to hold more than ten packets in flight must let the peer acknowledge one first.
+
+### Per-address limits count an IPv6 /64 as one address
+
+`max_connections_per_address` on the TCP and the HTTP/3 side, and the per-peer stateless reset and refusal budgets, key an IPv6 address on its first 64 bits (`runtime.address_limit_key`). IPv4 and IPv4-mapped addresses are unchanged. **Hosts check:** a limit sized for single IPv6 hosts now applies to a whole prefix.
+
+### An HTTP/3 lane belongs to its dial host and asks the address policy before each reuse
+
+Two users of one `H3_Pool` with the same server name, port, roots and client certificate shared a lane even when their `Dial_Config.host` differed or one of them set `address_policy`: the second request went to the first user's address, unresolved and unchecked. A lane is now also keyed by `Dial_Config.host` (users whose host and server name are both equal still share one; in `shared:async/http/v3` an empty `Lane_Route.host` means the server name), and `address_policy` is called with the lane's one address before a request or tunnel rides it. A lane the policy refuses is left to its other users and the request dials as a first one does: it resolves, the policy sees the fresh addresses, and it fails with `Policy_Refused` or opens a lane of its own. `http3.Client_Request.route` (`http3.Lane_Route`) carries the host and the policy to `pool_pick`, and `http3.Pool_Slot.host_identity` holds the host's digest (`http3.lane_route_identity`: zero when the host is the server name). **Hosts check:** an `address_policy` given to `h3_exchange_begin`, `h3_tunnel_open` or the unified client now runs once per reused lane as well as once per resolution, on the calling task with the pool locked, so it must not call into the same `H3_Pool`; a test that counts its calls sees more. A host that fills `http3.Pool_Slot` by hand for a dial host other than the server name sets `host_identity` beside `origin`.
+
+### `Server_Early_Data_Config.no_anti_replay`: 0-RTT without the anti-replay table (`shared:async/tls`)
+
+Each accepted early-data resumption holds one entry of the `Anti_Replay` table until its ticket's `max_age` has passed, so one client with as many tickets as the table has entries (1,024 by default) keeps every other client's early data out; those clients fall back to 1-RTT and nothing is replayed. The default is unchanged: the table is on, a ticket carries early data once, and a full table refuses. Two things are new:
+
+- **The sizing rule.** A host that keeps the table gives `anti_replay_init` a capacity of at least its early-data resumptions per second times (`max_age` in seconds + 11).
+- **`no_anti_replay`.** Set to true, with `replay` nil, the server keeps no table (no allocation, no lock on the 0-RTT path), as BoringSSL, Go, picotls, nginx and HAProxy do. The 10 s ticket-age check still applies. A recorded early flight can then be replayed for about 10 s and each copy reaches `Server_Config.http3.early`, so the at-most-once of RFC 8446 section 8 becomes the host's job: approve only requests that are safe to repeat (RFC 8470). The HTTP/3 server refuses `no_anti_replay` without that policy (`.Invalid_Config`).
+
+`docs/configs.md` ("The 0-RTT anti-replay table") has both in full. **Hosts check:** nothing for a host that leaves the field false; a positional `Server_Early_Data_Config` literal needs the new second value.
+
+### The TLS handshake timeout shrinks as the handshake table fills
+
+A handshake that sent its ClientHello and then stalled kept its slot for the whole `tls.handshake_timeout` (10 s by default), so with the default `max_handshakes` of 128 about 13 such connections a second (128 / 10 s) held every slot and kept every TLS and HTTP/3 client out; the 1 s rule for silent handshakes does not see them. The time a handshake may wait on its client now depends on how full the table is, as Envoy's scaled timers do with their overload pressure (here the pressure is the table's occupancy). With `n` of `N` slots held:
+
+- up to half of `max_handshakes` (`SERVER_HANDSHAKE_SCALE_FROM`, 50%): the full `handshake_timeout`;
+- above it: linear down to `Server_Config.min_handshake_timeout` at a full table, `min + (timeout - min) * (N - n) / (N - N/2)`. With the defaults (128 slots, 10 s, 2 s) that is 10 s at 64 held, 6 s at 96 (75%), 3.6 s at 115 (90%) and 2 s at 128.
+
+Running handshakes are measured again as the table fills, not only new ones: when a connection asks for a slot (a TCP accept, the accept task's retry every 100 ms at a full table, or an HTTP/3 Initial) and the table is above half, the server ends every TCP handshake whose waits on its client add up to the current scaled timeout, whatever it has sent, at most once per `SERVER_HANDSHAKE_SWEEP` (100 ms). Only waits on the client are counted, those in which the TLS engine has a read or a write outstanding on the socket: a connection that has not run yet, one that was woken and waits behind busy workers, and one that waits for the server's own record pool are not ended, and the time before a connection's first run or spent waiting for the record pool is not counted. A wait is measured until the connection's task next runs, so the delay between a client's octets arriving and a busy worker taking them is part of that wait if the handshake later waits on its client again. The armed `handshake_timeout` deadline is unchanged and still ends a handshake at a quiet table, and the 1 s rule for a silent handshake at a full table (`SERVER_HANDSHAKE_EVICT_QUIET`) stays. An HTTP/3 handshake belongs to its listener's worker and is not re-measured: its deadline is scaled once, when it is armed, from `http3.handshake_timeout` (30 s) by the same curve (16 s at 75%, 2 s at a full table). `server_memory(s).handshake_cuts` counts the handshakes ended this way.
+
+New: `Server_Config.min_handshake_timeout` (zero is `SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT`, 2 s; negative is `.Invalid_Config`; at or above `handshake_timeout` there is no scaling, which is the old behaviour), `Server_Memory.handshake_cuts`, and the hook `H3_Server_Config.handshake_limit`, which the server sets and `server_begin` refuses from a host, as it does `handshake_admit`.
+
+What it does not close: 64 stalled handshakes a second (128 / 2 s) still fill a 128-slot table, five times the old 13. The rate grows linearly with `max_handshakes`, and `max_connections_per_address` is what separates a single source. A 2 s minimum lets a TLS 1.3 handshake with one lost flight (a 1 s retransmission) finish at up to about 500 ms of round-trip time, 400 ms with a HelloRetryRequest; it applies only at a full table.
+
+**Hosts check:** a host whose clients take seconds between flights, because they sign with a hardware token or ask the user to pick a certificate, raises `min_handshake_timeout` to the time such a client needs; at or above `tls.handshake_timeout` it restores the old behaviour. A host with a small `max_handshakes` reaches the minimum sooner: at a cap of 1 or 2 every full table uses it. Other hosts have nothing to change.
+
+### An HTTP/2 response that flow control holds under `response_min_rate` is reset after `response_idle_timeout`
+
+`response_min_rate` counted only the time the socket refused writes, and every queued frame restarted `response_idle_timeout`. A client that set its stream window to zero and granted 1,024 octets just under every five minutes held a 1 MiB response for about 85 hours, on each of its streams. A response that waited for flow-control credit now restarts its idle deadline only once enough DATA octets left to cover that wait at `response_min_rate`: its own octets for the time it was parked for its own window, the connection's octets for all the time it waited for either window. Otherwise the deadline stands and the request is reset alone (CANCEL, `Deadline_Exceeded`), the connection staying open, as nghttpx bounds a write by `octets / rate`. Time the handler produces nothing is not counted, a request that sent everything its handler produced restarts the deadline, and a negative `response_min_rate` (`H2_Server_Config`, or `response_min_rate` on one response) keeps the plain idle timer. `http2.Stream_Output` gains `connection_data_sent`, the DATA octets the connection cut into frames (`shared:async/http/v2`). **Hosts check:** a download the client pauses or reads through flow control at under `response_min_rate` (500 octets a second) is reset `response_idle_timeout` (5 minutes) after it last kept the rate, where any octet used to keep it for another 5 minutes; a handler that serves such clients calls `response_min_rate` with a negative rate, or a lower positive one, on that response. A positive rate passed to `h2_response_min_rate` used to change nothing and now is that response's rate for this rule.
+
+### A connection shed from the record wait queue leaves it at once
+
+Once `record_wait_shed` times the pool's units of connections wait for a TLS record unit, a step of an established connection (one that completed a request, or is in the middle of one) is let into the queue and the newest new connection waiting is closed for it. The closed connection stayed in the queue, and in the count compared with that line, until its own worker ran its task. While that worker was busy with something else (a handshake's signature, a long handler) every further record of the established connection closed another new connection, and once all of them were closed and none had run, the established connection was closed itself in the middle of its exchange, with nothing but closed new connections in the queue. A connection shed this way now leaves the queue when it is shed (`budget.block_pool_shed`, which replaces `block_pool_newest` and takes no `skip` procedure), so the count holds only connections that still wait, an established connection sheds a new one only while the queue really is at the line, and it is refused only when no new connection is queued. **Hosts check:** nothing.
+
+### A server keeps tending its TLS record pool when a worker falls behind
+
+While connections wait for a TLS record unit, the accept task tends the pool every 50 ms: it closes the waits older than `record_wait_timeout` and connections that hold records and make no progress. It asked the runtime for its next turn and ignored the answer. When its worker lost the processor for 50 ms or more at that point, the runtime answered that the time had already passed and armed no timer, and the pool went untended, with no eviction and no wait timeout, until something else woke the accept task, such as a new connection. On a quiet listener nothing did, and the waiting connections stayed queued behind holders that nobody closed. The accept task now runs again at once when its next turn has already passed (`server_records_tend` answers `.Yield`). **Hosts check:** nothing.
+
+### Smaller changes
+
+- An HTTP/3 listener tries at most two Initial packets of a datagram before any admission control, and refuses one too short to carry a header protection sample.
+- The unified client does not reuse a pooled TLS connection that holds bytes past its response.
+- An HTTP/3 pool closes a lane that has been draining for `POOL_DRAIN_PATIENCE`, whatever it still retains, and a lane drops its client certificate pointers once authenticated (`tls.Quic_Session_Scope` can carry a precomputed client identity).
+- An HTTP/2 tunnel released from inside a tunnel step is freed when the pass ends.
+- `quic.stream_send_room` counts the blocks the shared part of a sharded stream store holds, not only what its worker holds (`budget.block_pool_reach`, new): it reported the worker's own blocks, or the one batch of 16 it fetches once those are used, however much the shared part held.
+- An HTTP/3 server connection closed while a datagram the socket had refused still waited kept that datagram's length without its buffer, and a later flush copied from a nil pointer and ended the process (since v0.14.0; seen when a connection's idle timer expired between two passes). `http3.pending_release` now leaves no datagram waiting, and `http3.pending_settle` loses its `always` parameter.
+- An HTTP/3 server ends the requests of a connection whose idle timer has expired as the idle timeout it is, whichever pass finds the expiry: they are released with `Deadline` (`Deadline_Exceeded` in the root). A pass that had just read a datagram released them with `Connection`: one that held the idle timers, after a control write failed on the expired connection, and one that only looked at the transport timers, because the transport was closed.
+- An HTTP/3 listener is due at once when reading its timers finds a connection's idle timer expired. That read reported no due time for the connection, so the listener could wait up to `LISTENER_MAX_WAIT` (one second) before the pass that retires it, and the connection kept its place in the table for that long.
+- A fixed pool that ends a give above a private part of more than 32 blocks hands the shared part of its store what is above the part less one batch of 16, which is 17 blocks when a single give crosses the part (`budget.block_pool_spill_kept`, new). It handed back all but 16 blocks: a worker told to keep 5,099 request blocks that reached 5,100 gave 5,084 away and fetched them again 16 at a time under the store's lock. A part of 32 blocks or fewer, and a pool that keeps nothing, spill as before.
+- `budget.block_pool_spill_idle(pool, now_us, vacant)` (new) hands the shared part of a store what a worker's part left unused: half of the fewest spare blocks the pool had since its last return (`Block_Pool.idle`), at most once a second (`BLOCK_IDLE_PERIOD`), or all but one batch of 16 at once when `vacant`. The thread that owns the pool calls it. A pool nobody calls it on takes and gives as before. `Block_Pool_Stats.spilled_idle` counts what it handed back.
+- An HTTP/3 connection that was closed gives its stream blocks and stream extension back in the pass that finds it closing, not when its closing period ends (`quic.connection_release_streams`, new). The period is three probe timeouts and counts the peer's own `max_ack_delay`, so a peer could keep a closed connection's storage out of the shared pools for 49 seconds. Late datagrams are still answered with the close.
+- `h3_server_stats`, `server_h3_stats` and `server_memory` may be called from any thread, as `h1_server_stats` can (`docs/errors.md`, section 4): a call that races the server's end reports zeros. `packets_unstored` is read from the table of listeners, which the server frees itself when its HTTP/3 part ends.
+
 ## v0.16.0
 
 ### Every status is an `HTTP_Status` and a request's method an `HTTP_Method` (breaking)
@@ -50,9 +631,9 @@ At 95% of `memory_limit` every admission closed every idle TCP connection, scann
 
 Every HTTP/3 connection takes five stream blocks (its receive floor) and one ring group at adoption and is refused without them, but the memory plan sized `quic.stream_block` and `quic.stream_ring` from 10% and 2% of `memory_limit` alone. A `Server` held about one HTTP/3 connection per 820 KB of limit (3,813 at the limit `server_memory_required` gave for 100,000 connections), whatever `http3.max_connections` said.
 
-- The plan now reserves both per connection: `quic.stream_block` and `quic.stream_ring` hold `http3.max_connections` (32 when zero) times the listener count more, 22,848 B a connection, and the shares are taken from what is left. `server_memory_required(shape)` grows by that much.
+- The plan now reserves both per connection: `quic.stream_block` and `quic.stream_ring` hold `http3.max_connections` (32 when zero) times the listener count more, 14,656 B a connection (five blocks of 1,280 B and one ring group of 8,256 B), and the shares are taken from what is left. `server_memory_required(shape)` grows by that much.
 - Root: `Server_Memory_Shape.h3_connections` (set by `server_memory_shape`), `server_h3_connections`, `server_h3_floor_bytes`, `server_memory_rest`, `h3_listeners_for`.
-- **Hosts check:** Saba and surf: nothing to change. A host that serves HTTP/3 with a `memory_limit` near `server_memory_required` needs 22,848 B more per HTTP/3 connection it allows.
+- **Hosts check:** Saba and surf: nothing to change. A host that serves HTTP/3 with a `memory_limit` near `server_memory_required` needs 14,656 B more per HTTP/3 connection it allows.
 
 ### Shared HTTP types: every method, `http.Response` and `http.Received_Request` (`shared:async/http`)
 
@@ -247,7 +828,7 @@ A lane of an `H3_Pool` that no exchange or tunnel held was driven by nobody unti
 
 ### A TLS connection past `max_handshakes` waits in the listen queue instead of being closed
 
-At a full `Server_Config.max_handshakes` the server accepted the next TCP connection and closed it at once, so a burst of TLS clients larger than the cap failed: 256 wrk connections against one worker at the default cap of 128 saw 440 to 860 failed connects in 8 s, though the server would have served each a moment later. The accept loop now takes no connection while the cap is full and no handshake can be evicted: newcomers wait in the kernel's listen queue (`backlog`), and the first slot given back, TCP or HTTP/3, wakes the accept task; it also looks for an evictable handshake again every `SERVER_ACCEPT_RETRY` (100 ms). actix holds its accept loop the same way at its TLS cap. The cap still bounds handshakes in progress, and eviction (`SERVER_HANDSHAKE_EVICT_QUIET`) is unchanged. A client that sent a complete TLS record and then stalls is never evicted: with the cap full of such clients, the accept is held until their `tls.handshake_timeout` (10 s by default, counted from when the server starts the connection, after any wait in the listen queue or parked) ends them, where the old code refused every newcomer for that time; lowering `handshake_timeout` bounds it. A socket accepted just as the cap filled (an HTTP/3 handshake on another worker took the last slot, or the handshake that could have been evicted woke) is held open and admitted first once a slot is given back, not closed. Past the listen queue the kernel refuses connections as it does for any full queue. A new HTTP/3 Initial past the cap is still refused. **Hosts check:** a server behind a slow handshake path keeps up to `backlog` connections queued at the cap; size `backlog` for the bursts it should absorb (the default is 128).
+At a full `Server_Config.max_handshakes` the server accepted the next TCP connection and closed it at once, so a burst of TLS clients larger than the cap failed: 256 wrk connections against one worker at the default cap of 128 saw 440 to 860 failed connects in 8 s, though the server would have served each a moment later. The accept loop now takes no connection while the cap is full and no handshake can be evicted: newcomers wait in the kernel's listen queue (`backlog`), and the first slot given back, TCP or HTTP/3, wakes the accept task; it also looks for an evictable handshake again every `SERVER_ACCEPT_RETRY` (100 ms). actix holds its accept loop the same way at its TLS cap. The cap still bounds handshakes in progress, and eviction (`SERVER_HANDSHAKE_EVICT_QUIET`) is unchanged. A client that sent a complete TLS record and then stalls is not evicted by that rule, but since "The TLS handshake timeout shrinks as the handshake table fills" (below `## v0.16.3`) it no longer keeps its slot for the whole `tls.handshake_timeout` at a busy table: above half of `max_handshakes` the time a handshake may wait on its client shrinks, to 6 s at 75%, 3.6 s at 90% and `min_handshake_timeout` (2 s) at a full table, so with the cap full of such clients the accept is held for about 2 s, not 10 s. A host that sets `min_handshake_timeout` at or above `handshake_timeout` keeps the old behaviour: the accept is held until `tls.handshake_timeout` (10 s by default, counted from when the server starts the connection, after any wait in the listen queue or parked) ends them. A socket accepted just as the cap filled (an HTTP/3 handshake on another worker took the last slot, or the handshake that could have been evicted woke) is held open and admitted first once a slot is given back, not closed. Past the listen queue the kernel refuses connections as it does for any full queue. A new HTTP/3 Initial past the cap is still refused. **Hosts check:** a server behind a slow handshake path keeps up to `backlog` connections queued at the cap; size `backlog` for the bursts it should absorb (the default is 128).
 
 ### One rule sends a request from HTTP/3 to TCP: surf's, or not processed and replayable
 
@@ -524,7 +1105,7 @@ A request whose body went over `Live_Config.max_request_body` (`H3_Server_Config
 
 ### A full handshake cap gives up a silent TCP handshake
 
-At a full `Server_Config.max_handshakes` a new TCP connection was closed at accept and a new HTTP/3 Initial refused, while a connection that sent nothing held its slot until `handshake_timeout` (10 s by default). About 13 silent connections a second from one host kept every TLS and HTTP/3 client out. Now a newcomer at the full cap takes the slot of the TCP handshake that has waited longest on its client, once it has waited `SERVER_HANDSHAKE_EVICT_QUIET` (1 s) from its first wait with no complete TLS record read and is still waiting, and that connection is closed. A client whose ClientHello arrived is never chosen, nor an HTTP/3 handshake, nor a connection that has not run yet or was woken and waits behind busy workers: that delay is the server's. The cap, its default (`SERVER_DEFAULT_HANDSHAKES`, 128), `max_connections_per_address` (off by default) and the `memory_limit` refusal, which still comes first, are unchanged. **Hosts check:** nothing to change; a host behind no proxy still sets `max_connections_per_address` to bound one address.
+At a full `Server_Config.max_handshakes` a new TCP connection was closed at accept and a new HTTP/3 Initial refused, while a connection that sent nothing held its slot until `handshake_timeout` (10 s by default). About 13 silent connections a second from one host kept every TLS and HTTP/3 client out. Now a newcomer at the full cap takes the slot of the TCP handshake that has waited longest on its client, once it has waited `SERVER_HANDSHAKE_EVICT_QUIET` (1 s) from its first wait with no complete TLS record read and is still waiting, and that connection is closed. This rule never chooses a client whose ClientHello arrived, nor an HTTP/3 handshake, nor a connection that has not run yet or was woken and waits behind busy workers: that delay is the server's. A client whose ClientHello arrived is bounded by another rule since "The TLS handshake timeout shrinks as the handshake table fills" (below `## v0.16.3`): above half of `max_handshakes` any handshake, whatever it sent, ends once its waits on its client add up to the scaled timeout (6 s at 75%, 3.6 s at 90%, 2 s at a full table). The cap, its default (`SERVER_DEFAULT_HANDSHAKES`, 128), `max_connections_per_address` (off by default) and the `memory_limit` refusal, which still comes first, are unchanged. **Hosts check:** nothing to change; a host behind no proxy still sets `max_connections_per_address` to bound one address.
 
 ### The root API has a stable tier
 

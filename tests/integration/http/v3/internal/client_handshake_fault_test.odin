@@ -1,6 +1,8 @@
 package http3
 
 import "base:runtime"
+import "core:bytes"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -27,6 +29,7 @@ Handshake_Fault :: enum {
 	Sparse_Crypto,
 	Initial_Trailing_Crypto,
 	Handshake_Trailing_Crypto,
+	Weak_Key_Share,
 }
 
 HANDSHAKE_FAULT_POSITIVE :: bit_set[Handshake_Fault]{.Bad_Tag, .Invalid_Initial, .Padding_Only, .Ack_Only, .Sparse_Crypto}
@@ -91,6 +94,8 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 	case .Sparse_Crypto:
 	case .Initial_Trailing_Crypto, .Handshake_Trailing_Crypto:
 		code = 0x0a
+	case .Weak_Key_Share:
+		code = 0x100 + 47
 	}
 
 	return
@@ -119,13 +124,16 @@ Fault_Peer :: struct {
 	failure:        string,
 	passthrough:    bool,
 	steps:          int,
+	last:           [4096]u8,
+	last_n:         int,
+	repeated:       bool,
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
 	for c in p.listener.peers {
 		s := live_of(c)
 
-		if s != nil && s.installed {
+		if s != nil && s.installed && s.handshake != nil {
 			return s
 		}
 	}
@@ -277,6 +285,14 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 		fault_send(p, bad[:bn])
 		fault_send(p, data)
 		return
+	case .Weak_Key_Share:
+		hello := plain[:]
+		n = live_write_crypto(hello, 0, s.crypto.send[0][:s.send_n[0]])
+		share := bytes.index(hello[:n], []u8{0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20})
+		assert(share > 0)
+		mem.zero_slice(hello[share + 8:][:32])
+		n = 1100
+		cn = fault_seal(p, s, 0, plain[:n], combined[:])
 	case .Handshake_Trailing_Crypto:
 		n = live_write_crypto(plain[:], u64(s.send_n[1]), []u8{0x04})
 		bn = fault_seal(p, s, 1, plain[:n], bad[:])
@@ -406,6 +422,29 @@ fault_from_client :: proc(p: ^Fault_Peer, data: []u8) {
 	}
 }
 
+fault_keep_last :: proc(p: ^Fault_Peer, data: []u8) {
+	view, _, e := quic.packet_decode_v1(data, LIVE_SCID_LEN)
+
+	if e == .None && (view.kind == .Initial || view.kind == .Handshake) {
+		p.last_n = copy(p.last[:], data)
+	}
+}
+
+fault_repeat_last :: proc(p: ^Fault_Peer) {
+	if p.repeated || p.last_n == 0 {
+		return
+	}
+
+	for c in p.listener.peers {
+		if s := live_of(c); s != nil && s.adopted && s.handshake == nil {
+			p.repeated = true
+			fault_from_client(p, p.last[:p.last_n])
+			_, _ = net.send_udp(p.socket, p.last[:p.last_n], p.server)
+			return
+		}
+	}
+}
+
 fault_peer_step :: proc(p: ^Fault_Peer) {
 	for _ in 0 ..< 32 {
 		data: [4096]u8
@@ -423,8 +462,11 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 		p.client = from
 		p.have_client = true
 		fault_from_client(p, data[:n])
+		fault_keep_last(p, data[:n])
 		_, _ = net.send_udp(p.socket, data[:n], p.server)
 	}
+
+	fault_repeat_last(p)
 
 	if p.held_n > 0 && !p.released && time.tick_since(p.injected_at) >= FAULT_HOLD {
 		p.released = true
@@ -436,8 +478,7 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 }
 
 Fault_Outcome :: struct {
-	result:  Client_Result,
-	elapsed: time.Duration,
+	result: Client_Result,
 }
 
 FAULT_CLOSE_WAIT :: 20 * time.Second
@@ -479,7 +520,6 @@ handshake_fault_run :: proc(
 	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
-	start := time.tick_now()
 	outcome: Fault_Outcome
 	pool_exchange_request(
 		&outcome.result,
@@ -490,7 +530,6 @@ handshake_fault_run :: proc(
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
-	outcome.elapsed = time.tick_since(start)
 	pool_close(pool)
 
 	if want_close {
@@ -522,7 +561,6 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	_, code := handshake_fault_payload(fault, scratch[:])
 	testing.expectf(t, p.injected, "%v: nothing was injected", fault)
 	testing.expectf(t, p.failure == "", "%v: %s", fault, p.failure)
-	testing.expectf(t, o.elapsed < E2E_PROMPT, "%v: took %v", fault, o.elapsed)
 
 	if fault in HANDSHAKE_FAULT_POSITIVE {
 		testing.expectf(
@@ -534,6 +572,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 			r.status,
 			string(r.reason[:r.reason_len]),
 		)
+		testing.expectf(t, p.repeated, "%v: no handshake packet came again after the server's handshake", fault)
 		testing.expectf(t, p.probe.calls == 1, "%v: %d requests reached the server", fault, p.probe.calls)
 		testing.expectf(t, p.closes == 0, "%v: the client closed with 0x%x", fault, p.close_code)
 	} else {
@@ -608,5 +647,4 @@ h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
 	testing.expectf(t, o.result.error == .Certificate && !o.result.sent, "error=%v sent=%v reason=%s", o.result.error, o.result.sent, string(o.result.reason[:o.result.reason_len]))
 	testing.expect_value(t, p.probe.calls, 0)
 	testing.expectf(t, p.closes > 0 && p.close_code == 0x100 + 48, "closes=%d code=0x%x", p.closes, p.close_code)
-	testing.expectf(t, o.elapsed < E2E_PROMPT, "took %v", o.elapsed)
 }

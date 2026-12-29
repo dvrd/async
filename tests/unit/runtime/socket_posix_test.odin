@@ -4,6 +4,7 @@ package async_runtime
 import "core:net"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 @(test)
 invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) {
@@ -13,6 +14,14 @@ invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) 
 	state, probe_error := socket_probe_once(net.TCP_Socket(-1))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error, Platform_Error.EBADF)
+	queued, queue_error := socket_unconfirmed(net.TCP_Socket(-1))
+	testing.expect_value(t, queued, 0)
+	testing.expect(t, queue_error == Platform_Error.EBADF || queue_error == .Unsupported_Operation)
+	limit_error := socket_limit_unsent(net.TCP_Socket(-1), 4096)
+	testing.expect(t, limit_error == Platform_Error.EBADF || limit_error == .Unsupported_Operation)
+	farewell, give_up_error := socket_give_up(net.TCP_Socket(-1), time.Second)
+	testing.expect(t, !farewell)
+	testing.expect(t, give_up_error == Platform_Error.EBADF || give_up_error == .Unsupported_Operation)
 }
 
 test_pipe :: proc() -> [2]posix.FD {
@@ -20,6 +29,31 @@ test_pipe :: proc() -> [2]posix.FD {
 	assert(posix.pipe(&fds) == .OK)
 
 	return fds
+}
+
+@(test)
+socket_has_room_until_its_buffer_is_full :: proc(t: ^testing.T) {
+	fds := test_pipe()
+	defer posix.close(fds[0])
+	defer posix.close(fds[1])
+	assert(posix.fcntl(fds[1], .SETFL, posix.O_Flags{.NONBLOCK}) != -1)
+	testing.expect(t, socket_has_room(net.TCP_Socket(fds[1])), "an empty buffer has room")
+
+	chunk: [4096]u8
+	held := 0
+	for {
+		count := posix.write(fds[1], raw_data(chunk[:]), len(chunk))
+		if count <= 0 do break
+		held += int(count)
+	}
+	testing.expectf(t, held > 0 && !socket_has_room(net.TCP_Socket(fds[1])), "a buffer with %d octets has room", held)
+
+	for held > 0 {
+		count := posix.read(fds[0], raw_data(chunk[:]), uint(min(held, len(chunk))))
+		if !testing.expect(t, count > 0) do return
+		held -= int(count)
+	}
+	testing.expect(t, socket_has_room(net.TCP_Socket(fds[1])), "a buffer that was read has room again")
 }
 
 @(test)

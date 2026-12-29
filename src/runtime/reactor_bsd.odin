@@ -43,6 +43,32 @@ when ODIN_OS == .Darwin {
 	}
 }
 
+DARWIN_SO_NWRITE :: 0x1024
+
+socket_unconfirmed :: proc(socket: net.TCP_Socket) -> (int, Error) {
+	when ODIN_OS == .Darwin {
+		queued: c.int
+		size := posix.socklen_t(size_of(queued))
+		option := posix.Sock_Option(DARWIN_SO_NWRITE)
+
+		if posix.getsockopt(posix.FD(socket), posix.SOL_SOCKET, option, &queued, &size) != .OK {
+			return 0, posix.errno()
+		}
+
+		return int(queued), {}
+	} else {
+		return 0, .Unsupported_Operation
+	}
+}
+
+socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
+	return .Unsupported_Operation
+}
+
+socket_give_up :: proc(_: net.TCP_Socket, _: time.Duration) -> (bool, Error) {
+	return false, .Unsupported_Operation
+}
+
 reactor_kevent :: proc(
 	r: ^Reactor,
 	changes: []kq.KEvent,

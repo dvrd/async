@@ -6,6 +6,7 @@ import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
+import "shared:async/budget"
 import "shared:async/quic"
 import "shared:async/tls"
 
@@ -24,8 +25,8 @@ h3_client_sends_no_early_data_after_a_hello_retry_request :: proc(t: ^testing.T)
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
 	first, second: [256]u8
-	a := live_transport_parameters(first[:], []u8{1, 2}, []u8{3, 4})
-	b := live_transport_parameters(second[:], []u8{8, 9, 10}, []u8{4, 5, 6, 7})
+	a := live_transport_parameters(first[:], []u8{1, 2}, []u8{3, 4}, 30000, live_credit({}).start)
+	b := live_transport_parameters(second[:], []u8{8, 9, 10}, []u8{4, 5, 6, 7}, 30000, live_credit({}).start)
 	token: [16]u8
 	live_put_param_int(second[:], &b, 0x0a, 9)
 	live_put_param(second[:], &b, 0x02, token[:])
@@ -75,7 +76,7 @@ early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^t
 @(test)
 early_profile_reduction_names_its_layer :: proc(t: ^testing.T) {
 	parameters: [256]u8
-	n := live_transport_parameters(parameters[:], []u8{1, 2}, []u8{3, 4})
+	n := live_transport_parameters(parameters[:], []u8{1, 2}, []u8{3, 4}, 30000, live_credit({}).start)
 	settings := Peer_Settings {
 		qpack_max_table       = 4096,
 		qpack_blocked_streams = 4,
@@ -384,6 +385,63 @@ handshake_protected_sparse_crypto_accepts_minimum_and_preview_is_independent :: 
 	}
 }
 
+handshake_test_crypto_error :: proc(input: ^quic.Crypto_Reassembly, level: int, offset: int) -> u64 {
+	plain: [32]u8
+	at := 1
+	plain[0] = 6
+	grammar_test_var(plain[:], &at, u64(offset))
+	grammar_test_var(plain[:], &at, 1)
+	plain[at] = 65
+	return handshake_frames_validate(plain[:at + 1], level, 0, input).error_code
+}
+
+@(test)
+live_handshake_block_holds_what_a_client_may_send :: proc(t: ^testing.T) {
+	CRYPTO_BUFFER_EXCEEDED :: 0x0d
+	policy: tls.Client_Auth_Config
+	plain, asking := Live_Config{}, Live_Config{client_auth = &policy}
+	testing.expect_value(t, live_handshake_caps(plain), [2]int{16 * 1024, 16 * 1024})
+	testing.expect_value(t, live_handshake_caps(asking), [2]int{16 * 1024, LIVE_CAP})
+	testing.expectf(t, live_handshake_bytes(plain) < 64 * 1024, "%d octets", live_handshake_bytes(plain))
+	testing.expectf(t, live_handshake_bytes(asking) < 128 * 1024, "%d octets", live_handshake_bytes(asking))
+
+	for config in ([]Live_Config{plain, asking}) {
+		s := live_alone()
+		defer free(s)
+		s.config^ = config
+		assert(live_handshake_claim(s))
+		defer live_handshake_free(s)
+		testing.expect_value(t, len(s.handshake_block), live_handshake_bytes(config))
+
+		for size, level in live_handshake_caps(config) {
+			input := &s.crypto_in[level]
+			testing.expect_value(t, len(s.crypto.recv[level]), size)
+			testing.expect_value(t, handshake_test_crypto_error(input, level, size - 1), u64(0))
+			testing.expect_value(t, handshake_test_crypto_error(input, level, size), u64(CRYPTO_BUFFER_EXCEEDED))
+		}
+	}
+}
+
+@(test)
+live_handshake_output_grows_to_its_cap_and_is_given_back :: proc(t: ^testing.T) {
+	s := live_alone()
+	defer free(s)
+	assert(live_handshake_claim(s))
+	octets: [LIVE_CAP]u8
+	octets = 7
+	testing.expect_value(t, cap(s.crypto.send[1]), 0)
+	testing.expect(t, live_queue_send(s, .Handshake, octets[:900]))
+	testing.expect_value(t, cap(s.crypto.send[1]), 900)
+	testing.expect(t, live_queue_send(s, .Handshake, octets[900:]))
+	testing.expect_value(t, s.send_n[1], LIVE_CAP)
+	testing.expect(t, string(s.crypto.send[1][:]) == string(octets[:]), "a certificate chain up to the cap")
+	testing.expect(t, !live_queue_send(s, .Handshake, octets[:1]), "past the cap")
+	testing.expect(t, s.dead, "the connection ends")
+	testing.expect_value(t, s.send_n[1], LIVE_CAP)
+	live_handshake_free(s)
+	testing.expect(t, s.handshake == nil)
+}
+
 @(test)
 h3_idle_parameters_are_truthful_and_config_is_explicit :: proc(t: ^testing.T) {
 	testing.expect(
@@ -452,7 +510,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x0a, 5)
 	testing.expect(t, client_check_peer_params(c, parameters[:n]) && !c.dead)
 	testing.expect_value(t, c.peer_ack_delay_exponent, 5)
@@ -461,7 +519,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
 	testing.expect_value(t, quic.ack_delay_micros(1000, c.transport.model.peer_ack_delay_exponent), i64(32000))
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.peer_ack_delay_ms = 25
@@ -493,7 +551,7 @@ h3_timing_adopt_keeps_last_activity_in_microseconds :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.idle.last_activity, activity)
 	testing.expect_value(t, c.transport.idle.units_per_ms, quic.MICROS)
 
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	_ = quic.idle_configure(&s.idle, 30_000, 30_000, 4_000)
@@ -572,6 +630,7 @@ early_choose_offers_a_copy_the_cache_cannot_change :: proc(t: ^testing.T) {
 	c.session_cache = &cache
 	c.name = "example.test"
 	c.peer = {net.IP4_Loopback, 443}
+	c.client_identity_valid = true
 	testing.expect(t, client_early_choose(&c))
 	testing.expect(t, c.have_session)
 
@@ -607,9 +666,59 @@ early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.offered_session.ticket_len, 0)
 }
 
+Handshake_Limit_Probe :: struct {
+	calls: int,
+	asked: time.Duration,
+	gives: time.Duration,
+}
+
+handshake_limit_probe :: proc(user: rawptr, timeout: time.Duration) -> time.Duration {
+	probe := cast(^Handshake_Limit_Probe)user
+	probe.calls += 1
+	probe.asked = timeout
+	return probe.gives
+}
+
+@(test)
+live_timing_start_arms_the_handshake_deadline_the_limit_hook_gives :: proc(t: ^testing.T) {
+	NOW :: i64(70_000)
+	plain := live_alone()
+	defer free(plain)
+	defer live_slots_free(plain)
+	plain.config.handshake_timeout = 30 * time.Second
+	live_timing_start(plain, NOW)
+	testing.expect_value(t, plain.handshake_deadline, NOW + 30_000)
+
+	probe := Handshake_Limit_Probe{gives = 3625 * time.Millisecond}
+	scaled := live_alone()
+	defer free(scaled)
+	defer live_slots_free(scaled)
+	scaled.config.handshake_timeout = 30 * time.Second
+	scaled.config.handshake_limit = handshake_limit_probe
+	scaled.config.handshake_user = &probe
+	live_timing_start(scaled, NOW)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.asked, 30 * time.Second)
+	testing.expect_value(t, scaled.handshake_deadline, NOW + 3625)
+
+	probe.gives = 30 * time.Second
+	live_timing_start(scaled, NOW + 5000)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, scaled.handshake_deadline, NOW + 3625)
+
+	unset := live_alone()
+	defer free(unset)
+	defer live_slots_free(unset)
+	unset.config.handshake_limit = handshake_limit_probe
+	unset.config.handshake_user = &probe
+	live_timing_start(unset, NOW)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, unset.handshake_deadline, NOW + 30_000)
+}
+
 @(test)
 live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.adopted = true
@@ -669,6 +778,7 @@ client_skips_a_ticket_it_cannot_keep :: proc(t: ^testing.T) {
 	c.early_settings_ready = true
 	c.name = "example.test"
 	c.peer = {net.IP4_Loopback, 443}
+	c.client_identity_valid = true
 	c.transport.initialized = true
 	c.transport.hs.peer_authenticated = true
 	c.transport.hs.have_resumption_master = true
@@ -760,6 +870,118 @@ h3_pending_holds_a_large_datagram_in_a_buffer_taken_when_needed :: proc(t: ^test
 }
 
 @(test)
+h3_pending_release_leaves_no_datagram_waiting :: proc(t: ^testing.T) {
+	small: [54]u8
+	large: [PENDING_INLINE + 100]u8
+
+	for refused in ([2][]u8{small[:], large[:]}) {
+		pending := Pending_Datagram {
+			n         = len(refused),
+			allocator = context.allocator,
+		}
+		udp_keep_pending(&pending, refused)
+		testing.expect_value(t, len(pending_datagram(&pending)), len(refused))
+
+		pending_release(&pending)
+		testing.expect(t, pending.bytes == nil && pending.large == nil, "the buffer is given back")
+
+		if !testing.expect_value(t, pending.n, 0) {
+			continue
+		}
+
+		testing.expect(t, udp_flush(net.UDP_Socket(-1), &pending), "nothing is left to send")
+	}
+}
+
+REFUSED_LIVE_IDLE :: 3_000
+
+refused_datagram_live_open :: proc(t: ^testing.T, s: ^Server) -> ^Live {
+	p := scheduled_live_open(s, REFUSED_LIVE_IDLE)
+	p.installed = true
+	p.release_reason = .Connection
+	p.pending_output.allocator = context.allocator
+	assert(qpack_transport_init(&p.qpack, &p.enc, &p.dec, {}) == nil)
+	refused: [54]u8
+
+	turn_at(100 * quic.MICROS)
+	send_fault, send_fault_sends = .Would_Block, max(int) / 2
+	submitted := udp_submit_as(p.socket, &p.pending_output, refused[:], p.peer, .Not_ECT, nil, false, false)
+	testing.expect(t, submitted, "a refused datagram waits")
+	testing.expect_value(t, p.pending_output.n, len(refused))
+
+	return p
+}
+
+idle_expiry_between_passes :: proc(t: ^testing.T, s: ^Server, p: ^Live) {
+	turn_at(REFUSED_LIVE_IDLE * quic.MICROS)
+	s.have_socket = true
+	_, _, _ = listener_next_due(s)
+	s.have_socket = false
+	testing.expect(t, p.transport.idle_expired, "reading the timers between passes expires the connection")
+	testing.expect(t, !p.dead, "a pass retires the connection")
+}
+
+@(test)
+h3_held_pass_sends_no_datagram_of_a_connection_expired_between_passes :: proc(t: ^testing.T) {
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	defer send_fault_sends = 0
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	p := refused_datagram_live_open(t, s)
+	idle_expiry_between_passes(t, s, p)
+
+	server_received(s, true)
+	server_service(&s.ln, true)
+	testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+}
+
+Expired_Release :: struct {
+	count:  int,
+	reason: Release_Reason,
+}
+
+expired_release_note :: proc(user: rawptr, r: ^Server_Request) {
+	note := cast(^Expired_Release)user
+	note.count += 1
+	note.reason = r.release_reason
+}
+
+@(test)
+h3_pass_ends_the_requests_of_a_connection_expired_between_passes_as_its_idle_timeout :: proc(
+	t: ^testing.T,
+) {
+	for held in ([2]bool{false, true}) {
+		tick, wall := quic.turn_begin()
+		defer quic.turn_end(tick, wall)
+		defer send_fault_sends = 0
+		s := scheduled_server_open(1)
+		defer scheduled_server_close(s)
+		p := refused_datagram_live_open(t, s)
+		released: Expired_Release
+		p.on_request_release = expired_release_note
+		p.on_request_user = &released
+		request := live_in_stream(p, 0)
+		request.opened = true
+		request.dispatched = true
+		request.deadline_us = duration_us(time.Hour)
+		idle_expiry_between_passes(t, s, p)
+
+		server_received(s, held)
+		server_service(&s.ln, true)
+		testing.expect(t, s.peers[0] == nil, "the pass retires the expired connection")
+		testing.expect_value(t, released.count, 1)
+		testing.expectf(
+			t,
+			released.reason == .Deadline,
+			"a pass that holds the idle timers (%v) released the request as %v",
+			held,
+			released.reason,
+		)
+	}
+}
+
+@(test)
 h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	datagram: [2000]u8
 	transport := new(quic.Connection)
@@ -804,4 +1026,51 @@ h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused.n, 0)
 	testing.expect_value(t, transport.pmtu.high, len(datagram))
 	testing.expect_value(t, transport.pmtu.probe, 0)
+}
+
+@(test)
+early_profile_of_a_smaller_start_refuses_a_ticket_that_remembers_more :: proc(t: ^testing.T) {
+	settings := Peer_Settings {
+		qpack_max_table       = 4096,
+		qpack_blocked_streams = 4,
+		max_field_section     = u64(8192),
+	}
+	profile :: proc(config: Live_Config, settings: Peer_Settings) -> [EARLY_PROFILE_SIZE]u8 {
+		credit := live_credit(config)
+		parameters: [256]u8
+		n := live_transport_parameters(parameters[:], nil, nil, 30000, credit.start)
+		context_bytes: [EARLY_PROFILE_SIZE]u8
+		_, ok := early_profile_context(parameters[:n], settings, context_bytes[:])
+		assert(ok)
+		return context_bytes
+	}
+
+	pool := budget.Block_Pool {
+		block_bytes = quic.STREAM_STORE_STRIDE,
+	}
+	store := quic.Stream_Store {
+		pool = &pool,
+	}
+	fixed := profile({}, settings)
+	small := profile(
+		{stream_store = store, max_window_bytes = 4 * 1024, max_request_streams = 1},
+		settings,
+	)
+	medium := profile({stream_store = store}, settings)
+	largest := profile({stream_store = store, max_window_bytes = 4 << 20}, settings)
+	testing.expect_value(t, early_get64(fixed[3 * 8:]), u64(RECEIVE_CONNECTION_WINDOW))
+	testing.expect_value(t, early_get64(medium[3 * 8:]), u64(WINDOW_START))
+	testing.expect_value(t, early_get64(medium[7 * 8:]), u64(START_REQUEST_STREAMS))
+	testing.expect_value(t, early_get64(small[3 * 8:]), u64(4 * 1024))
+	testing.expect_value(t, early_get64(small[7 * 8:]), u64(1))
+	testing.expect_value(t, early_get64(small[8 * 8:]), u64(PEER_UNI_STREAMS))
+	testing.expect(t, medium == largest, "a ticket remembers how far a window may grow")
+	testing.expect(t, !early_profile_compatible(fixed[:], small[:]), "a ticket of fixed limits")
+	testing.expect(t, !early_profile_transport_compatible(fixed[:], small[:]))
+	testing.expect(t, early_profile_settings_compatible(fixed[:], small[:]))
+	testing.expect(t, !early_profile_compatible(fixed[:], medium[:]))
+	testing.expect(t, !early_profile_compatible(medium[:], small[:]), "a ticket of a larger start")
+	testing.expect(t, early_profile_compatible(small[:], medium[:]), "a ticket of a smaller start")
+	testing.expect(t, early_profile_compatible(small[:], fixed[:]), "a ticket that remembers less")
+	testing.expect(t, early_profile_compatible(small[:], small[:]))
 }

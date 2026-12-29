@@ -103,6 +103,72 @@ send_reports_progress_then_pending_when_the_peer_stops_reading :: proc(t: ^testi
 	testing.expect(t, pending)
 }
 
+unconfirmed_settles :: proc(socket: net.TCP_Socket, most: int) -> (queued: int, error: Error) {
+	for _ in 0 ..< 1000 {
+		queued = socket_unconfirmed(socket) or_return
+
+		if queued <= most {
+			return
+		}
+
+		time.sleep(5 * time.Millisecond)
+	}
+
+	return
+}
+
+@(test)
+unconfirmed_counts_what_the_peer_has_not_taken :: proc(t: ^testing.T) {
+	client, peer, valid := posix_pair(t)
+
+	if !valid {
+		return
+	}
+
+	defer net.close(client)
+	defer net.close(peer)
+	queued, error := socket_unconfirmed(client)
+
+	if error == .Unsupported_Operation {
+		testing.expect_value(t, queued, 0)
+		return
+	}
+
+	testing.expect(t, queued == 0 && error == nil)
+	chunk := make([]u8, 64 << 10)
+	defer delete(chunk)
+	sent := 0
+
+	for {
+		n, failed := socket_send_once(client, chunk)
+		sent += n
+
+		if failed != nil {
+			testing.expect_value(t, failed, General_Error.Pending)
+			break
+		}
+	}
+
+	queued, error = socket_unconfirmed(client)
+	testing.expect_value(t, error, nil)
+	testing.expectf(t, queued > 0 && queued <= sent, "%d of %d octets unconfirmed", queued, sent)
+	stalled := queued
+
+	for got := 0; got < sent; {
+		n, failed := net.recv_tcp(peer, chunk)
+
+		if !testing.expect(t, failed == nil && n > 0) {
+			return
+		}
+
+		got += n
+	}
+
+	queued, error = unconfirmed_settles(client, 0)
+	testing.expect_value(t, error, nil)
+	testing.expectf(t, queued == 0, "%d of %d octets still unconfirmed", queued, stalled)
+}
+
 @(test)
 send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	client, peer, valid := posix_pair(t)

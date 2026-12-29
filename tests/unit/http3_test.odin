@@ -6,7 +6,9 @@ import "budget"
 import "core:mem"
 import "core:net"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import http "http"
 import http3 "http/v3"
@@ -30,7 +32,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, H3_DEFAULT_TIMEOUT, want.request_timeout)
 	testing.expect_value(t, live.max_connections, H3_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, live.max_request_body, H3_DEFAULT_REQUEST_BODY_BYTES)
-	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, 64 * 1024)
+	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, http.DEFAULT_MAX_BODY_SIZE)
 	testing.expect_value(t, live.receive_buffer_bytes, 0)
 	testing.expect_value(t, http3.listener_receive_buffer(live), H3_DEFAULT_RECEIVE_BUFFER_BYTES)
 	testing.expect_value(t, H3_DEFAULT_RECEIVE_BUFFER_BYTES, 4 * 1024 * 1024)
@@ -58,14 +60,19 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			request_idle_timeout = 7 * time.Second,
 			response_min_rate = 2048,
 			response_rate_grace = 3 * time.Second,
+			body_min_rate = 4096,
+			body_rate_grace = 5 * time.Second,
 		},
 	)
 	testing.expect(t, valid)
 	testing.expect_value(t, live.receive_buffer_bytes, 1 << 20)
 	testing.expect_value(t, live.request_idle_timeout, 7 * time.Second)
 	testing.expect(t, live.response_min_rate == 2048 && live.response_rate_grace == 3 * time.Second)
+	testing.expect(t, live.body_min_rate == 4096 && live.body_rate_grace == 5 * time.Second)
 	testing.expect_value(t, H3_DEFAULT_RESPONSE_MIN_RATE, 500)
 	testing.expect_value(t, H3_DEFAULT_RESPONSE_RATE_GRACE, 20 * time.Second)
+	testing.expect_value(t, H3_DEFAULT_BODY_MIN_RATE, 500)
+	testing.expect_value(t, H3_DEFAULT_BODY_RATE_GRACE, 20 * time.Second)
 	testing.expect(t, live.idle.timeout == 5 * time.Second && live.handshake_timeout == 2 * time.Second && live.request_timeout == 3 * time.Second)
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
@@ -94,6 +101,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = -2},
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
+			{endpoint = endpoint, certificates = certs, body_rate_grace = -time.Second},
 			{endpoint = endpoint, certificates = certs, max_connection_duration = -time.Second},
 			{endpoint = endpoint, certificates = certs, max_request_streams = -1},
 			{endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS + 1},
@@ -495,6 +503,7 @@ h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H
 
 h3_bare_listener_free :: proc(l: ^H3_Server) {
 	for len(l._records) > 0 {
+		h3_record_closed(l._records[0], true)
 		h3_record_free(l, l._records[0])
 	}
 	delete(l._records)
@@ -806,6 +815,7 @@ H3_MARK_CONNECTION :: 7
 
 h3_mark_probe_open :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) {
 	m.live = new(http3.Live)
+	m.live.config = &l._live.config
 	m.live.serial = H3_MARK_CONNECTION
 	m.peers[0] = &m.live.conn
 	l._live.peers = m.peers[:]
@@ -857,6 +867,8 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, !h3_marked(l, &m), "a handler polled in the capsule's look marks nothing")
 
+		testing.expect_value(t, h3_request_body_min_rate(l, rec.request.id, -1), nil)
+		testing.expect_value(t, r.body_min_rate, -1)
 		testing.expect_value(t, h3_response_min_rate(l, rec.request.id, -1), nil)
 		testing.expect(t, h3_marked(l, &m), "a response rate")
 
@@ -885,6 +897,162 @@ h3_answers_mark_their_connection :: proc(t: ^testing.T) {
 		view: H3_Server_Tunnel
 		testing.expect_value(t, h3_tunnel_accept(l, accepted.request.id, .OK, nil, &view), nil)
 		testing.expect(t, h3_marked(l, &m), "a tunnel accepted")
+	})
+}
+
+H3_Body_Probe :: struct {
+	mark:    H3_Mark_Probe,
+	slot:    http3.In_Stream,
+	octets:  [64]u8,
+	x:       Exchange_Body,
+	answers: bool,
+	respond: Error,
+	read:    Error,
+	taken:   int,
+}
+
+h3_body_probe_open :: proc(l: ^H3_Server, b: ^H3_Body_Probe, body: string) -> ^H3_Record {
+	h3_mark_probe_open(l, &b.mark)
+	slot := &b.slot
+	slot.id = 4
+	slot.dispatched = true
+	slot.buf = b.octets[:]
+	slot.request.live = b.mark.live
+	slot.request_body.length = -1
+	refused, _ := http3.stream_frame(&slot.msg, .Client, http3.FRAME_HEADERS)
+	slot.msg.final_headers = true
+	n, failed := http3.frame_encode(slot.buf, http3.FRAME_DATA, transmute([]u8)body)
+	assert(refused == nil && failed == nil)
+	slot.contig = n
+
+	return h3_mark_request(l, &slot.request)
+}
+
+h3_body_probe_close :: proc(l: ^H3_Server, b: ^H3_Body_Probe) {
+	h3_on_release(l, &b.slot.request)
+	http3.live_request_memory_give(b.mark.live, &b.slot)
+	http3.live_held_leave(b.mark.live)
+	h3_mark_probe_close(l, &b.mark)
+}
+
+h3_body_probe_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	b := cast(^H3_Body_Probe)user
+
+	if request.closed {
+		return .Done
+	}
+
+	if b.answers {
+		assert(exchange_init(&b.x, .POST) == nil)
+		assert(exchange_respond(&b.x, {status = .OK, content_length = -1}) == nil)
+		b.respond = h3_respond(l, request.id, &b.x)
+		buffer: [8]u8
+		b.taken, b.read = h3_request_read(l, request.id, buffer[:])
+	}
+
+	return .Waiting
+}
+
+@(test)
+h3_body_reads_outside_the_handler_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		_ = h3_marked(l, &b.mark)
+		buffer: [8]u8
+
+		n, error := h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, string(buffer[:n]) == "abc" && error == nil)
+		testing.expect(t, h3_marked(l, &b.mark), "octets taken give credit back")
+
+		n, error = h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 0 && error == .Pending)
+		testing.expect(t, h3_marked(l, &b.mark), "a first wait may owe a 100")
+		n, error = h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 0 && error == .Pending)
+		testing.expect(t, !h3_marked(l, &b.mark), "a wait that goes on marks nothing")
+
+	})
+}
+
+@(test)
+h3_octets_that_arrive_run_the_handler_once :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		rec.dirty = false
+		testing.expect(t, !h3_run_changed(l), "nothing arrived")
+
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, h3_run_changed(l), "octets that came before the first read run the handler")
+		testing.expect(t, !h3_run_changed(l), "octets it leaves unread do not run it again")
+
+		buffer: [2]u8
+		n, error := h3_request_read(l, rec.request.id, buffer[:])
+		testing.expect(t, n == 2 && error == nil)
+		testing.expect(t, !h3_run_changed(l), "what it left is no arrival")
+
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, h3_run_changed(l), "octets that arrive after a read run the handler")
+
+		h3_on_release(l, &b.slot.request)
+		rec.dirty = false
+		h3_on_body(l, &b.slot.request)
+		testing.expect(t, !rec.dirty, "a released request is told of nothing")
+	})
+}
+
+@(test)
+h3_a_body_refused_after_the_answer_takes_the_answer_back :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		b := new(H3_Body_Probe)
+		defer free(b)
+		b.answers = true
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, b, h3_body_probe_handler)
+		defer h3_bare_listener_free(l)
+		defer exchange_destroy(&b.x)
+		b.slot.request.method = "POST"
+		rec := h3_body_probe_open(l, b, "abc")
+		defer h3_body_probe_close(l, b)
+		testing.expect(t, b.respond == nil && b.read == nil && b.taken == 3)
+		testing.expect(t, rec.exchange == &b.x)
+		exchange_destroy(&b.x)
+		b.x = {}
+		rec.exchange, rec.answered = nil, false
+
+		n, failed := http3.frame_encode(b.slot.buf, http3.FRAME_DATA, transmute([]u8)string("defg"))
+		assert(failed == nil)
+		b.slot.parsed, b.slot.contig = 0, n
+		b.mark.live.config.max_request_body = 6
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &b.slot.request, &response), http3.Response_Status.Ready)
+		testing.expect(t, b.respond == nil && b.read == .Capacity && b.taken == 0)
+		testing.expect_value(t, response.status, HTTP_Status.Content_Too_Large)
+		testing.expect(t, response.stream.next == nil && response.body == nil && rec.exchange == nil)
+		testing.expect_value(t, h3_respond(l, rec.request.id, &b.x), .Capacity)
+		testing.expect_value(t, h3_respond_bytes(l, rec.request.id, .OK, nil, nil), .Capacity)
+
+		b.slot.request.completed = true
+		h3_on_release(l, &b.slot.request)
+		testing.expect(t, rec.request.closed && rec.request.reset && rec.dirty)
+		testing.expect_value(t, h3_respond(l, rec.request.id, &b.x), .Capacity)
 	})
 }
 
@@ -1145,6 +1313,45 @@ h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		l, other:  H3_Server,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	l := &p.l
+	l._self = l
+	l._stopped = true
+	l._config.allocator = context.allocator
+	h3_test_record_blocks(l)
+	l._shards = make([]^H3_Server, 2)
+	l._shards[0], l._shards[1] = l, &p.other
+	l._live.refused_packets = 1
+	p.other._live.refused_packets = 2
+	both := H3_Server_Stats{packets_unstored = 3}
+	testing.expect_value(t, h3_server_stats(l), both)
+
+	testing.expect(t, any_thread_enter(&l._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h3_server_destroy(&p.l)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	for start := time.tick_now(); !sync.atomic_load(&l._gate.closed) && time.tick_since(start) < 2 * time.Second; {
+	}
+	testing.expect(t, sync.atomic_load(&l._gate.closed), "destroy did not reach the gate")
+	testing.expect_value(t, h3_server_stats(l), H3_Server_Stats{})
+	time.sleep(GATE_OBSERVATION)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	testing.expect(t, l._shards != nil, "the listeners are there while a read is in progress")
+	any_thread_leave(&l._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h3_server_stats(l), H3_Server_Stats{})
+}
+
+@(test)
 h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
 	l: H3_Server
 
@@ -1204,6 +1411,7 @@ h3_wake_marks_only_connections_with_requests :: proc(t: ^testing.T) {
 
 	for &p, i in lives {
 		p = new(http3.Live)
+		p.config = &s.config
 		p.conn.user = p
 		p.conn.scid[0] = u8(i + 1)
 		p.server = s
@@ -1348,6 +1556,40 @@ h3_record_request_bytes_bound_the_server_config :: proc(t: ^testing.T) {
 	testing.expect(t, valid, "HTTP/1.1 alone is not bound by it")
 }
 
+@(test)
+h3_the_largest_window_is_checked_when_the_server_begins :: proc(t: ^testing.T) {
+	Window_Case :: struct {
+		bytes: int,
+		valid: bool,
+		why:   string,
+	}
+	r: Runtime
+
+	for entry in ([]Window_Case {
+		{0, true, "left unset"},
+		{quic.POOL_BLOCK, true, "one block"},
+		{H3_DEFAULT_MAX_WINDOW_BYTES, true, "the default"},
+		{H3_MAX_WINDOW_BYTES, true, "the most"},
+		{quic.POOL_BLOCK - 1, false, "less than one block"},
+		{H3_MAX_WINDOW_BYTES + 1, false, "past the most"},
+		{-1, false, "a negative window"},
+	}) {
+		config := Server_Config {
+			protocols = {.HTTP3},
+			tls       = Accept_TLS_Config{get_certificate = h3_test_no_certificate},
+			http3     = {max_window_bytes = entry.bytes},
+		}
+		_, valid := server_config_resolve(&r, config)
+		testing.expectf(t, valid == entry.valid, "%s: valid %v", entry.why, valid)
+		testing.expectf(t, h3_window_valid(config.http3) == entry.valid, "%s: the setting alone", entry.why)
+		live, _ := h3_listen_config_resolve(config.http3)
+		testing.expect_value(t, live.max_window_bytes, entry.bytes)
+		config.protocols = {.HTTP1}
+		_, valid = server_config_resolve(&r, config)
+		testing.expectf(t, valid, "%s: not looked at without HTTP/3", entry.why)
+	}
+}
+
 h3_test_no_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
 	return nil
 }
@@ -1358,6 +1600,7 @@ h3_test_record_blocks :: proc(l: ^H3_Server) {
 		{ block_bytes = REQUEST_BLOCK_BYTES, keep = H3_RECORD_SPARES, backing = context.allocator },
 	)
 	assert(initialized == .None)
+	l._live.config.request_pool = &l._blocks
 }
 
 refusing_allocator :: proc() -> mem.Allocator {
@@ -1644,7 +1887,7 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 		t := p.t
 		probe := new(H3_Bytes_Probe)
 		defer free(probe)
-		long := make([]u8, 3 * H3_BODY_PIECE + 7)
+		long := make([]u8, 3 * REQUEST_BLOCK_BYTES + 7)
 		defer delete(long)
 		probe.body = long
 		for &b, i in probe.body {
@@ -1714,6 +1957,67 @@ h3_respond_bytes_holds_the_answer_in_the_record :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_an_answer_counts_on_its_connection_until_its_record_is_freed :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		probe := new(H3_Bytes_Probe)
+		defer free(probe)
+		probe.body = make([]u8, 3 * REQUEST_BLOCK_BYTES)
+		defer delete(probe.body)
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracking)
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, probe, h3_bytes_handler)
+		l._config.allocator = mem.tracking_allocator(&tracking)
+		defer h3_bare_listener_free(l)
+
+		for connection_ends_first in ([2]bool{false, true}) {
+			live := new(http3.Live)
+			defer free(live)
+			live.config = &l._live.config
+			live.serial = 7
+			slot := new(http3.In_Stream)
+			defer free(slot)
+			slot.request = {
+				method     = "GET",
+				target     = "/x",
+				authority  = "synthetic.invalid",
+				scheme     = "https",
+				connection = 7,
+				live       = live,
+			}
+			response: http3.Server_Response
+			_ = h3_on_request(l, &slot.request, &response)
+			testing.expect_value(t, probe.error, nil)
+			rec := cast(^H3_Record)slot.request.user_data
+
+			if !testing.expect(t, rec != nil, "the request has a record") {
+				return
+			}
+
+			held := live.request_tally
+			testing.expect(t, held.blocks >= 4 && held.large == 0, "the answer is not counted")
+			testing.expect_value(t, held.blocks, rec._arena.stats.blocks)
+			h3_on_release(l, &slot.request)
+			http3.held_memory_keep(&rec.held, live, slot)
+			testing.expect_value(t, live.request_tally, held)
+
+			if connection_ends_first {
+				http3.live_held_leave(live)
+				testing.expect_value(t, live.request_tally, budget.Block_Tally{})
+			}
+
+			h3_record_free(l, rec)
+			testing.expect_value(t, live.request_tally, budget.Block_Tally{})
+			testing.expect(t, live.held == nil, "the connection still knows the record")
+			testing.expect_value(t, budget.block_pool_out(&l._blocks), 0)
+		}
+	})
+}
+
+@(test)
 h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {
 		t := p.t
@@ -1726,6 +2030,7 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 
 		live := new(http3.Live)
 		defer free(live)
+		live.config = &l._live.config
 		live.serial = 7
 		r := http3.Server_Request {
 			method     = "GET",
@@ -1749,6 +2054,7 @@ h3_record_marks_its_connection_through_the_request :: proc(t: ^testing.T) {
 		live.marked = false
 		h3_record_mark(rec)
 		testing.expect(t, !live.marked, "a released request reached its connection")
+		h3_record_free(l, rec)
 	})
 }
 
@@ -1936,13 +2242,11 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 		&gauge,
 		WORKERS,
 		nil,
-		budget.BLOCK_ALIGNMENT,
 		nil,
-		nil,
-		nil,
-		budget.BLOCK_ALIGNMENT,
 		region,
 		STRIDE,
+		nil,
+		budget.BLOCK_ALIGNMENT,
 		nil,
 		budget.BLOCK_ALIGNMENT,
 		nil,
@@ -1991,4 +2295,126 @@ h3_connection_pool_admits_every_planned_connection_across_shards :: proc(t: ^tes
 
 	testing.expect_value(t, pools.connections.overflow.spares, PLANNED)
 	h3_request_pools_destroy(&pools)
+}
+
+H3_STORE_WORKERS :: 4
+H3_STORE_BLOCKS :: 2000
+H3_STORE_PART :: H3_STORE_BLOCKS / (H3_STORE_WORKERS + 1)
+
+H3_Store :: struct {
+	region:    []u8,
+	gauge:     Load_Gauge,
+	pools:     H3_Request_Pools,
+	listeners: []H3_Server,
+}
+
+h3_store_open :: proc(t: ^testing.T, s: ^H3_Store) -> bool {
+	region, error := mem.alloc_bytes(H3_STORE_BLOCKS * quic.STREAM_STORE_STRIDE, budget.BLOCK_ALIGNMENT)
+	assert(error == nil)
+	s.region = region
+	s.listeners = make([]H3_Server, H3_STORE_WORKERS)
+	none :: budget.BLOCK_ALIGNMENT
+	initialized := h3_request_pools_init(
+		&s.pools,
+		&s.gauge,
+		H3_STORE_WORKERS,
+		nil,
+		region,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		nil,
+		none,
+		context.allocator,
+	)
+
+	for &l, index in s.listeners {
+		l._live.config.stream_store.pool = &s.pools.streams.pools[index]
+	}
+
+	return testing.expect_value(t, initialized, nil)
+}
+
+h3_store_close :: proc(s: ^H3_Store) {
+	h3_request_pools_destroy(&s.pools)
+	delete(s.listeners)
+	sanitizer.address_unpoison(s.region)
+	mem.free_bytes(s.region)
+}
+
+@(test)
+h3_a_loaded_listener_reaches_the_stream_blocks_the_others_leave_unused :: proc(t: ^testing.T) {
+	HELD :: 100
+	s: H3_Store
+	defer h3_store_close(&s)
+	if !h3_store_open(t, &s) { return }
+	testing.expect_value(t, s.pools.streams.pools[0].keep, H3_STORE_PART)
+	held: [H3_STORE_BLOCKS / HELD][HELD][^]u8
+	idle := (H3_STORE_WORKERS - 1) * budget.BLOCK_STEAL_BATCH
+
+	for &loaded, turn in s.listeners {
+		for &l, index in s.listeners {
+			if index != turn { h3_idle_blocks_return(&l) }
+		}
+
+		store := loaded._live.config.stream_store.pool
+		served := 0
+
+		for &blocks in held {
+			if budget.block_take_all(store, blocks[:]) != nil { break }
+			served += 1
+		}
+
+		testing.expectf(
+			t,
+			served == (H3_STORE_BLOCKS - idle) / HELD,
+			"listener %d held %d connections of %d blocks out of %d",
+			turn,
+			served,
+			HELD,
+			H3_STORE_BLOCKS,
+		)
+
+		for &blocks in held[:served] {
+			budget.block_give_all(store, blocks[:])
+		}
+	}
+}
+
+@(test)
+h3_a_listener_with_a_connection_hands_back_half_of_its_unused_blocks_when_due :: proc(t: ^testing.T) {
+	s: H3_Store
+	defer h3_store_close(&s)
+	if !h3_store_open(t, &s) { return }
+	l := &s.listeners[0]
+	store := l._live.config.stream_store.pool
+	l._live.ln.occupied = 1
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, H3_STORE_PART / 2)
+	testing.expect_value(t, s.pools.streams.overflow.spares, H3_STORE_PART + H3_STORE_PART / 2)
+
+	store.idle_due = max(i64)
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, H3_STORE_PART / 2)
+
+	l._live.ln.occupied = 0
+	h3_idle_blocks_return(l)
+	testing.expect_value(t, store.spares, budget.BLOCK_STEAL_BATCH)
+}
+
+@(test)
+h3_a_listener_without_a_planned_store_has_no_blocks_to_hand_back :: proc(t: ^testing.T) {
+	l := new(H3_Server)
+	defer free(l)
+	h3_idle_blocks_return(l)
+	testing.expect(t, l._live.config.stream_store.pool == nil)
 }

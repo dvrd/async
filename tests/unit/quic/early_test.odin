@@ -1,6 +1,7 @@
 package quic
 
 import "core:crypto/aes"
+import "core:mem"
 import "core:net"
 import "core:testing"
 import "shared:async/tls"
@@ -16,11 +17,10 @@ early_protocol_fixture :: proc() -> ^Connection {
 	keys, e := tls.quic_packet_keys_derive(secret, .Application)
 	assert(e == nil)
 	assert(
-		packet_keys_set_aes(&h.zero_rtt_read, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		packet_keys_set_aes(&h.zero_rtt, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
 		.None,
 	)
-	h.zero_rtt_read.zero_rtt = true
-	h.zero_rtt_write = h.zero_rtt_read
+	h.zero_rtt.zero_rtt = true
 	tls.quic_direction_keys_clear(&keys)
 	assert(
 		adopt_early(
@@ -45,6 +45,49 @@ early_protocol_fixture :: proc() -> ^Connection {
 	)
 	handshake_fail(&h)
 	return c
+}
+
+server_handshake_with_every_key :: proc(levels: ^Handshake_Levels) -> (h: Handshake) {
+	h = {
+		levels             = levels,
+		role               = .Server,
+		have_initial       = true,
+		have_handshake     = true,
+		have_one_rtt       = true,
+		handshake_complete = true,
+		peer_authenticated = true,
+	}
+	h.handshake_secret = 5
+	mem.set(&h.initial, 6, size_of(h.initial))
+	key, hp := [16]u8{0 = 1}, [16]u8{0 = 2}
+	iv, secret := [12]u8{0 = 3}, [32]u8{0 = 4}
+	for keys, index in ([]^Packet_Keys{&h.handshake_read, &h.handshake_write, &h.one_rtt_read, &h.one_rtt_write}) {
+		assert(packet_keys_set_aes(keys, key[:], iv[:], hp[:], secret[:], index >= 2) == .None)
+	}
+	return h
+}
+
+expect_handshake_keys_erased :: proc(t: ^testing.T, h: ^Handshake, levels: ^Handshake_Levels, loc := #caller_location) {
+	testing.expect(t, h.initial_discarded && h.handshake_discarded, "both levels are discarded", loc = loc)
+	testing.expect(t, h.levels == nil, "a server's connection points at its handshake", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.initial, size_of(levels.initial)), "Initial keys left", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.handshake_read, size_of(Packet_Keys)), "read keys left", loc = loc)
+	testing.expect(t, mem.check_zero_ptr(&levels.handshake_write, size_of(Packet_Keys)), "write keys left", loc = loc)
+	testing.expect(t, levels.handshake_secret == {}, "the handshake secret left", loc = loc)
+	testing.expect(t, h.one_rtt_read.initialized && h.one_rtt_write.initialized, "1-RTT keys lost", loc = loc)
+}
+
+@(test)
+a_server_erases_its_handshake_keys_when_early_data_is_confirmed :: proc(t: ^testing.T) {
+	c := early_protocol_fixture()
+	defer {connection_destroy(c); free(c)}
+	levels: Handshake_Levels
+	owner := server_handshake_with_every_key(&levels)
+	local, remote := c.local_cid, c.peer_cid
+	cfg := Adopt_Config{role = .Server, local_cid = local[:8], peer_cid = remote[:8]}
+	testing.expect_value(t, confirm_early(c, &owner, cfg, true, 2), .None)
+	expect_handshake_keys_erased(t, &c.hs, &levels)
+	testing.expect(t, c.hs.zero_rtt.initialized, "late 0-RTT packets are still read")
 }
 
 early_protocol_packet :: proc(
@@ -74,7 +117,7 @@ early_protocol_packet :: proc(
 	if reserved {
 		dst[0] |= 4
 	}
-	keys := &c.hs.zero_rtt_read
+	keys := &c.hs.zero_rtt
 	nonce, ne := packet_nonce(keys, pn)
 	assert(ne == .None)
 	ctx: aes.Context_GCM
@@ -196,7 +239,7 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 		peer_authenticated  = true,
 		handshake_discarded = true,
 	}
-	owner.one_rtt_write = c.hs.zero_rtt_read
+	owner.one_rtt_write = c.hs.zero_rtt
 	owner.one_rtt_write.zero_rtt = false
 	owner.one_rtt_write.one_rtt = true
 	local := c.local_cid
@@ -215,7 +258,7 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	for entry in c.migration.peer {
 		if entry.used && entry.sequence == 1 {
 			found = true
-			testing.expect_value(t, entry.n, 8)
+			testing.expect_value(t, entry.n, u8(8))
 			testing.expect_value(t, entry.id[0], u8(9))
 			testing.expect_value(t, entry.token[15], u8(16))
 		}
@@ -227,22 +270,81 @@ early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found && initial_kept)
 	path := c.migration.paths[0]
-	testing.expect(t, path.response_pending && path.validated && path.endpoint == peer)
-	testing.expect_value(t, path.response_n, 2)
-	testing.expect_value(t, path.responses[0], [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
-	testing.expect_value(t, path.responses[1], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	owed := &c.path_responses
+	testing.expect(t, path.validated && path.endpoint == peer)
+	testing.expect_value(t, owed.n, 2)
+	testing.expect_value(t, owed.items[0].token, [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
+	testing.expect_value(t, owed.items[1].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.active, 0)
 	early_protocol_expect_response(t, c, peer, [8]u8{21, 22, 23, 24, 25, 26, 27, 28}, 3)
-	testing.expect(t, c.migration.paths[0].response_pending)
-	testing.expect_value(t, c.migration.paths[0].response_n, 1)
-	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	testing.expect_value(t, owed.n, 1)
+	testing.expect_value(t, owed.items[0].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	early_tick(c, 4)
 	testing.expect_value(t, c.early_state.control_n, 0)
-	testing.expect_value(t, c.migration.paths[0].response_n, 1)
-	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	testing.expect_value(t, owed.n, 1)
+	testing.expect_value(t, owed.items[0].token, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.paths[0].endpoint, peer)
 	early_protocol_expect_response(t, c, peer, [8]u8{31, 32, 33, 34, 35, 36, 37, 38}, 5)
-	testing.expect_value(t, c.migration.paths[0].response_n, 0)
+	testing.expect_value(t, owed.n, 0)
+}
+
+Early_Reader :: struct {
+	id:     u64,
+	octets: [64]u8,
+	n:      int,
+}
+
+early_reader_take :: proc(user: rawptr, id: u64, octets: []u8) -> int {
+	r := cast(^Early_Reader)user
+	r.id = id
+	r.n += copy(r.octets[r.n:], octets)
+
+	return len(octets)
+}
+
+@(test)
+early_octets_in_order_go_to_the_reader :: proc(t: ^testing.T) {
+	c := early_protocol_fixture()
+	defer {connection_destroy(c); free(c)}
+	c.recv_streams = {4, 4}
+	c.model.max_streams_recv = 4
+	c.model.max_stream_data_recv = 200
+	c.model.recv_max_data = 200
+	reader := Early_Reader{}
+	c.reader = {take = early_reader_take, user = &reader}
+	octets := [5]u8{1, 2, 3, 4, 5}
+	frame: [64]u8
+	at, encoded := encode_stream(frame[:], 0, 4, 0, octets[:], false)
+	assert(encoded)
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	n := early_protocol_packet(c, packet[:], frame[:at], 0)
+	e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+	testing.expect_value(t, e, Connection_Error.None)
+	testing.expect(t, reader.id == 4 && string(reader.octets[:reader.n]) == string(octets[:]))
+	testing.expect_value(t, c.streams.held[.Recv], 0)
+	testing.expect_value(t, c.model.recv_max_data, 205)
+	testing.expect(t, stream_readable(c, 4))
+}
+
+@(test)
+early_packet_with_no_room_is_dropped_and_the_connection_stays :: proc(t: ^testing.T) {
+	c := early_protocol_fixture()
+	defer {connection_destroy(c); free(c)}
+	c.recv_streams = {4, 4}
+	c.model.max_streams_recv = 4
+	c.model.max_stream_data_recv = 1 << 20
+	c.model.recv_max_data = 1 << 20
+	octet := [1]u8{1}
+	frame: [64]u8
+	past := u64(c.streams.window[.Recv])
+	at, encoded := encode_stream(frame[:], 0, 0, past, octet[:], false)
+	assert(encoded)
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	n := early_protocol_packet(c, packet[:], frame[:at], 0)
+	e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+	testing.expect_value(t, e, Connection_Error.Discarded)
+	testing.expect_value(t, c.phase, Connection_Phase.Established)
+	testing.expect(t, !c.model.spaces[2].has_recv, "a packet that was dropped is not acknowledged")
 }
 
 @(test)
@@ -301,7 +403,7 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 		)
 		endpoint := net.Endpoint{net.IP4_Loopback, 5000}
 		testing.expect_value(t, migration_enable(c, endpoint, 4), .Protocol)
-		testing.expect(t, !c.migration.paths[0].response_pending)
+		testing.expect_value(t, c.path_responses.n, 0)
 		testing.expect_value(t, c.migration.paths[0].endpoint, endpoint)
 		testing.expect_value(t, c.migration.active, 0)
 		connection_destroy(c)
@@ -366,8 +468,6 @@ early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.
 	testing.expect_value(t, parsed.path_n, 1)
 	testing.expect(t, parsed.paths[0].response)
 	testing.expect_value(t, parsed.paths[0].token, want)
-	testing.expect_value(t, c.migration.paths[0].response_pending, c.migration.paths[0].response_n > 0)
-	testing.expect_value(t, c.path_response_pending, c.path_response_n > 0)
 }
 
 @(test)
@@ -383,7 +483,7 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n := early_protocol_packet(c, packet[:], frames, 0)
 	testing.expect_value(t, ingest_early_ecn(c, 1, peer, packet[:n], .Not_ECT, false), .None)
-	testing.expect(t, !c.path_response_pending)
+	testing.expect_value(t, c.path_responses.n, 0)
 	testing.expect_value(t, c.early_state.control_n, 2)
 	owner := Handshake {
 		role                = .Server,
@@ -392,14 +492,16 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 		peer_authenticated  = true,
 		handshake_discarded = true,
 	}
-	owner.one_rtt_write = c.hs.zero_rtt_read
+	owner.one_rtt_write = c.hs.zero_rtt
 	owner.one_rtt_write.zero_rtt = false
 	owner.one_rtt_write.one_rtt = true
 	testing.expect_value(t, confirm_early(c, &owner, {role = .Server}, true, 2, peer), .None)
 	early_protocol_expect_response(t, c, peer, [8]u8{1, 2, 3, 4, 5, 6, 7, 8}, 3)
-	early_protocol_expect_response(t, c, peer, [8]u8{11, 12, 13, 14, 15, 16, 17, 18}, 4)
 	testing.expect_value(t, c.early_state.control_n, 0)
 	testing.expect(t, !c.migration.enabled)
+	testing.expect_value(t, migration_enable(c, peer, 4), .None)
+	early_protocol_expect_response(t, c, peer, [8]u8{11, 12, 13, 14, 15, 16, 17, 18}, 4)
+	testing.expect_value(t, c.path_responses.n, 0)
 }
 
 early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: u64) -> int {
@@ -417,8 +519,8 @@ early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: 
 early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	ack_drop_fixture(t, c, []u64{10, 11, 12}, 13)
 	c.early_state.confirmed = true
 	c.early_state.first_pn = 0
@@ -450,8 +552,8 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	ack_drop_fixture(t, c, []u64{12, 13, 14}, 15)
 	c.early_state.confirmed = true
 	c.early_state.first_pn = 3
@@ -493,10 +595,10 @@ early_stream_packets_carry_no_limits :: proc(t: ^testing.T) {
 	keys, e := tls.quic_packet_keys_derive(secret, .Application)
 	assert(e == nil)
 	assert(
-		packet_keys_set_aes(&h.zero_rtt_write, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
+		packet_keys_set_aes(&h.zero_rtt, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) ==
 		.None,
 	)
-	h.zero_rtt_write.zero_rtt = true
+	h.zero_rtt.zero_rtt = true
 	tls.quic_direction_keys_clear(&keys)
 	assert(
 		adopt_early(

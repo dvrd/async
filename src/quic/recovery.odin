@@ -644,6 +644,8 @@ recovery_acknowledge_ranges :: proc(
 
 	for slot in packet_walk_next(m, &walk) {
 		assert(acked_n < len(acked))
+		assert(m.packets[si][slot].active, "an acknowledgment reached a retired record")
+		assert(m.packets[si][slot].number <= largest)
 		slots[acked_n] = u8(slot)
 		acked_n += 1
 	}
@@ -673,6 +675,11 @@ recovery_acknowledge_ranges :: proc(
 	for i in 0 ..< acked_n {
 		ack_step()
 		eliciting ||= acked[i].ack_eliciting
+
+		if acked[i].ack_eliciting {
+			assert(sp.acked_eliciting_end != acked[i].number + 1, "a packet acknowledged twice")
+			sp.acked_eliciting_end = max(sp.acked_eliciting_end, acked[i].number + 1)
+		}
 	}
 
 	if eliciting &&
@@ -812,6 +819,29 @@ recovery_on_timeout :: proc(
 
 	rearm_timer(m)
 	return lost_n, timer.kind, .None
+}
+
+recovery_abandon_application :: proc(m: ^Recovery, now: i64, lost_out: []u64) -> int {
+	space := int(Space.Application)
+	assert(m.initialized && !m.closed)
+	count := m.order_n[space]
+	assert(count <= len(lost_out))
+
+	for k in 0 ..< count {
+		slot := int(m.order_slot[space][k])
+		lost_out[k] = retire_held(m, space, slot).number
+		assert(k == 0 || lost_out[k - 1] < lost_out[k])
+	}
+
+	m.order_n[space] = 0
+	assert(m.packet_active[space] == 0, "a packet record held outside the order")
+	sp := &m.spaces[space]
+	assert(sp.ack_eliciting_flight == 0, "a space counts a packet it no longer holds")
+	sp.has_loss_at = false
+	enter_recovery(m, now)
+	m.congestion_window = minimum_window(m.max_datagram_size)
+	m.in_recovery = false
+	return count
 }
 
 probe_room :: proc(m: ^Recovery, space: int) -> (number: u64, retired: bool) {
@@ -1172,11 +1202,20 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 	if limits.recv_max_stream_data < m.max_stream_data_recv { return .Protocol }
 	if limits.recv_max_streams < m.max_streams_recv { return .Protocol }
 
+	uni := limits.recv_max_uni_stream_data
+
+	if uni == 0 {
+		uni = limits.recv_max_stream_data
+	}
+
+	if uni < m.max_uni_stream_data_recv { return .Protocol }
+
 	m.max_data = limits.max_data
 	m.max_stream_data_send = limits.max_stream_data
 	m.max_streams_send = limits.max_streams
 	m.recv_max_data = limits.recv_max_data
 	m.max_stream_data_recv = limits.recv_max_stream_data
+	m.max_uni_stream_data_recv = uni
 	m.max_streams_recv = limits.recv_max_streams
 	for slot in 0 ..< stream_slots(m) {
 		s := stream_at(m, slot)
@@ -1189,12 +1228,14 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 			s.max_send = m.max_stream_data_send
 		}
 
-		if m.max_stream_data_recv > s.recv_max {
-			s.recv_max = m.max_stream_data_recv
-		}
+		s.recv_max = max(s.recv_max, recovery_receive_start(m, s.id))
 	}
 
 	return .None
+}
+
+recovery_receive_start :: proc(m: ^Recovery, id: u64) -> u64 {
+	return m.max_uni_stream_data_recv if id & 2 != 0 else m.max_stream_data_recv
 }
 
 note_peaks :: proc(m: ^Recovery) {
@@ -1247,26 +1288,30 @@ sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	drop := min(n, s.recv_retained); s.recv_retained -= drop; sub_retained(m, s, drop)
 }
 
+recovery_stream_id :: proc(m: ^Recovery, slot: int) -> u64 {
+	return stream_at(m, slot).id
+}
+
 find_stream :: proc(m: ^Recovery, id: u64) -> int {
-	slot := id_index_find(&m.stream_index, id)
+	slot := id_index_find(&m.stream_index, m, id, recovery_stream_id)
 	assert(slot < 0 || stream_at(m, slot).active && stream_at(m, slot).id == id)
 
 	return slot
 }
 
-release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
+release_stream :: proc(m: ^Recovery, index: int) {
+	assert(index >= 0 && index < stream_slots(m))
+	s := stream_at(m, index)
 	assert(s.active)
 	assert(s.packets == 0, "a stream released with a packet in flight")
-	index := stream_slot_of(m, s)
-	assert(index >= 0 && index < stream_slots(m))
-	id_index_remove(&m.stream_index, s.id)
+	id_index_remove(&m.stream_index, m, s.id, recovery_stream_id)
 	s^ = {}
 	m.stream_active[index / 64] &~= u64(1) << uint(index % 64)
 	m.live_streams -= 1
 }
 
 free_stream_slots :: proc(m: ^Recovery) -> int {
-	if m.live_streams == stream_slots(m) && len(m.streams_extension) == 0 {
+	if m.live_streams == stream_slots(m) {
 		stream_extend(m)
 	}
 
@@ -1289,7 +1334,7 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
 
-		if i >= stream_slots(m) && len(m.streams_extension) == 0 {
+		if i >= stream_slots(m) {
 			stream_extend(m)
 		}
 
@@ -1301,7 +1346,7 @@ alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 		assert(!s.active)
 		s^ = { active = true, id = id }
 		m.stream_active[w] |= u64(1) << uint(i % 64)
-		id_index_insert(&m.stream_index, id, i)
+		id_index_insert(&m.stream_index, m, id, i, recovery_stream_id)
 		m.live_streams += 1
 		note_peaks(m)
 		return i
@@ -1357,7 +1402,7 @@ maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	recv_done := s.recv == .Empty || s.recv == .Data_Recvd || s.recv == .Reset_Recvd
 
 	if send_done && recv_done && s.retained == 0 {
-		release_stream(m, s)
+		release_stream(m, index)
 	}
 }
 
@@ -1493,7 +1538,7 @@ commit_send_stream :: proc(
 		slot = alloc_stream(m, id)
 		s := stream_at(m, slot)
 		s.max_send = m.max_stream_data_send
-		s.recv_max = m.max_stream_data_recv
+		s.recv_max = recovery_receive_start(m, id)
 		s.send = .Send
 		m.next_send_stream = id + 4
 	}
@@ -1532,7 +1577,7 @@ retire_stream_ack :: proc(m: ^Recovery, p: Recovery_Packet) {
 		return
 	}
 
-	s := &m.streams[p.stream_slot]
+	s := stream_at(m, p.stream_slot)
 
 	if !s.active {
 		return
@@ -1647,7 +1692,7 @@ open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 	slot = alloc_stream(m, id)
 	s := stream_at(m, slot)
 	s.max_send = m.max_stream_data_send
-	s.recv_max = m.max_stream_data_recv
+	s.recv_max = recovery_receive_start(m, id)
 	s.recv = .Recv
 	m.next_recv_stream = id + 4
 	return slot

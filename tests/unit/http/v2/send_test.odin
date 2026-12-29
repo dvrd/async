@@ -440,9 +440,9 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 			test_send_output(t, c, &tape)
 		}
 
-		primary, retained := stream_lifetime_retain(c._state._runtime[primary_handle.slot]._lifetime)
+		primary, retained := stream_lifetime_retain(connection_runtime(c._state, primary_handle.slot)._lifetime)
 		assert(retained == nil)
-		related, retained2 := stream_lifetime_retain(c._state._runtime[related_handle.slot]._lifetime)
+		related, retained2 := stream_lifetime_retain(connection_runtime(c._state, related_handle.slot)._lifetime)
 		assert(retained2 == nil)
 		d := Foundation_Wire_Disposal{c, a, root, 1 if shared else 2, 0}
 		storage := make([]u8, 17, a)
@@ -457,7 +457,10 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		assert(created == nil)
 		lease, previous, admitted := owned_chunk_admit(root, &chunk, {release_frees_storage = true})
 		assert(admitted == nil && previous == {})
-		backing := Owned_Buffer{chunk, lease}
+		backing := Owned_Buffer {
+			chunk  = chunk,
+			_lease = lease,
+		}
 		reservation, error := output_group_preflight(c._state, primary_handle, 17)
 		assert(error == nil)
 		before := track.total_allocation_count
@@ -666,13 +669,19 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+test_output_newest :: proc(c: ^Connection) -> ^Output_Entry {
+	walk := output_walk_back(&c._state._output)
+	entry, queued := output_walk_previous(&walk)
+	assert(queued)
+
+	return entry
+}
+
 test_output_walk :: proc(c: ^Connection, handle: Stream_Handle) -> int {
-	output := &c._state._output
 	frames := 0
+	walk := output_walk(&c._state._output)
 
-	for i in 0 ..< output._count {
-		entry := &output._entries[(output._head + i) % len(output._entries)]
-
+	for entry in output_walk_next(&walk) {
 		if entry.stream == handle || entry.related_stream == handle {
 			frames += 1
 		}
@@ -1018,7 +1027,7 @@ h2_send_empty_end_debt :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	assert(received.error == nil)
-	testing.expect_value(t, c._state._runtime[stream.slot]._send_window, i64(-1))
+	testing.expect_value(t, connection_runtime(c._state, stream.slot)._send_window, i64(-1))
 	source, allocation := owned_send_fixture(0)
 	assert(allocation)
 	assert(connection_send_data(&c, stream, &source, true) == nil)
@@ -1116,6 +1125,204 @@ h2_data_frames_stop_at_a_small_window :: proc(t: ^testing.T) {
 	testing.expect(t, blocked, "the connection waits for its window")
 	testing.expect_value(t, count, 4)
 	testing.expectf(t, slice.equal(sizes[:4], []int{16384, 16384, 16384, 16383}), "DATA frames: %v", sizes[:count])
+}
+
+Test_Pieces :: struct {
+	c:        Connection,
+	recorder: Event_Recorder,
+	tape:     ^Test_Send_Tape,
+	stream:   Stream_Handle,
+	octets:   []u8,
+	pieces:   [6]budget.Arena_Piece,
+	releases: int,
+}
+
+test_pieces_start :: proc(t: ^testing.T, p: ^Test_Pieces, settings: []u8, length: int, retained := 1 << 20) {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.retained_body_bytes = retained
+	limits.data_frame_min_bytes = 1
+	config.limits = limits
+	assert(connection_init(&p.c, config, {}, rt.heap_allocator()) == nil)
+	recorder_attach(&p.c, &p.recorder)
+	test_send_start(t, &p.c, .Client, settings)
+	text: [16]u8
+	fields := test_send_fields("CUSTOM", fmt.bprint(text[:], length))
+	stream, error := connection_open(&p.c, fields[:], false)
+	assert(error == nil)
+	p.stream = stream
+	p.tape = new(Test_Send_Tape, rt.heap_allocator())
+	test_send_output(t, &p.c, p.tape)
+	p.octets = make([]u8, length, rt.heap_allocator())
+	for &octet, i in p.octets do octet = u8(i * 7 + i / 251)
+}
+
+test_pieces_finish :: proc(p: ^Test_Pieces) {
+	recorder_destroy(&p.recorder)
+	free(p.tape, rt.heap_allocator())
+	delete(p.octets, rt.heap_allocator())
+}
+
+test_pieces_chunk :: proc(p: ^Test_Pieces, octets, piece: int) -> (owned.Chunk, Data_Rest) {
+	left := p.octets[:octets]
+	count := 0
+
+	for len(left) > 0 {
+		n := min(piece, len(left))
+		p.pieces[count] = { data = left[:n] }
+		if count > 0 do p.pieces[count - 1].next = &p.pieces[count]
+		left = left[n:]
+		count += 1
+	}
+
+	first := p.pieces[0].data
+	chunk := owned.Chunk {
+		data      = first,
+		storage   = first,
+		release   = test_send_count_release,
+		user_data = &p.releases,
+	}
+
+	return chunk, { p.pieces[0].next, octets - len(first) }
+}
+
+test_pieces_sent :: proc(p: ^Test_Pieces, sizes: []int) -> (count, octets: int, same: bool) {
+	at := 0
+	same = true
+
+	for {
+		frame, ok := test_send_frame(p.tape, &at)
+
+		if !ok do return
+		if frame.kind != 0 || frame.id != p.stream.stream_id do continue
+		end := octets + len(frame.payload)
+		same = same && string(frame.payload) == string(p.octets[octets:end])
+		same = same && (frame.flags & 1 != 0) == (end == len(p.octets))
+		if count < len(sizes) do sizes[count] = len(frame.payload)
+		count += 1
+		octets = end
+	}
+}
+
+@(test)
+h2_a_data_frame_carries_the_pieces_of_a_body :: proc(t: ^testing.T) {
+	Case :: struct {
+		piece:  int,
+		window: u32,
+		frames: []int,
+	}
+	cases := []Case {
+		{4008, 1 << 20, []int{16384, 3616}},
+		{5000, 1 << 20, []int{16384, 3616}},
+		{16384, 1 << 20, []int{16384, 3616}},
+		{4008, 9000, []int{9000, 9000, 2000}},
+		{4008, 4008, []int{4008, 4008, 4008, 4008, 3968}},
+		{4008, 4007, []int{4007, 4007, 4007, 4007, 3972}},
+	}
+
+	for c in cases {
+		p: Test_Pieces
+		w := c.window
+		test_pieces_start(t, &p, []u8{0, 4, u8(w >> 24), u8(w >> 16), u8(w >> 8), u8(w)}, 20_000)
+		defer test_pieces_finish(&p)
+		chunk, rest := test_pieces_chunk(&p, 20_000, c.piece)
+		testing.expect_value(t, connection_send_data(&p.c, p.stream, &chunk, true, { release_frees_storage = true }, rest), nil)
+		held, _ := connection_send_stats(&p.c)
+		testing.expect_value(t, held.retained_bytes, 20_000)
+		test_send_drain(t, &p.c, p.tape, 1 << 20)
+
+		for _ in 1 ..< len(c.frames) {
+			testing.expect_value(t, p.releases, 0 if int(w) < 20_000 else 1)
+			if int(w) < 20_000 do test_send_grant(t, &p.c, p.tape, p.stream.stream_id, w)
+		}
+
+		sizes: [8]int
+		count, octets, same := test_pieces_sent(&p, sizes[:])
+		testing.expectf(t, slice.equal(sizes[:count], c.frames), "%d, %d: frames %v", c.piece, w, sizes[:count])
+		testing.expectf(t, octets == 20_000 && same, "%d, %d: %d octets, same %v", c.piece, w, octets, same)
+		testing.expect_value(t, p.releases, 1)
+		held, _ = connection_send_stats(&p.c)
+		testing.expect_value(t, held.retained_bytes, 0)
+		assert(connection_destroy(&p.c) == nil)
+		testing.expect_value(t, p.releases, 1)
+	}
+}
+
+@(test)
+h2_a_reset_body_in_pieces_is_released_after_its_last_frame :: proc(t: ^testing.T) {
+	for written in ([3]int{0, 5, 6000}) {
+		p: Test_Pieces
+		test_pieces_start(t, &p, []u8{0, 4, 0, 0, 0x27, 0x10}, 20_000)
+		defer test_pieces_finish(&p)
+		chunk, rest := test_pieces_chunk(&p, 20_000, 4008)
+		assert(connection_send_data(&p.c, p.stream, &chunk, true, { release_frees_storage = true }, rest) == nil)
+		assert(connection_flush(&p.c, 1 << 20).error == nil)
+		output, _ := connection_stream_output(&p.c, p.stream)
+		testing.expect(t, output.frames == 1 && output.chunks == 1, "part of the body is in a frame")
+
+		for left := written; left > 0; {
+			view, front := connection_output_front(&p.c)
+			assert(front)
+			n := min(left, len(view.bytes))
+			p.tape.n += copy(p.tape.bytes[p.tape.n:], view.bytes[:n])
+			assert(connection_output_advance(&p.c, view.token, n) == nil)
+			left -= n
+		}
+
+		assert(connection_reset(&p.c, p.stream, .Cancel) == nil)
+		for _ in 0 ..< 4 do assert(connection_flush(&p.c, 1 << 20).error == nil)
+		testing.expectf(t, p.releases == 0, "after %d octets the body of an unwritten frame was released", written)
+
+		for _ in 0 ..< 16 {
+			assert(connection_flush(&p.c, 1 << 20).error == nil)
+			assert(connection_lifecycle(&p.c, 64).error == nil)
+			if !test_send_output(t, &p.c, p.tape) do break
+		}
+
+		testing.expect_value(t, p.releases, 1)
+		count, octets, same := test_pieces_sent(&p, nil)
+		testing.expectf(t, count == 1 && octets == 10_000 && same, "%d frames, %d octets, same %v", count, octets, same)
+		assert(connection_destroy(&p.c) == nil)
+		testing.expect_value(t, p.releases, 1)
+	}
+}
+
+@(test)
+h2_a_body_in_pieces_waits_alone_and_within_the_retained_octets :: proc(t: ^testing.T) {
+	p: Test_Pieces
+	test_pieces_start(t, &p, TEST_SEND_WIDE, 20_000, 8000)
+	defer test_pieces_finish(&p)
+	backing := Chunk_Backing{ release_frees_storage = true }
+	chunk, rest := test_pieces_chunk(&p, 8001, 4008)
+	testing.expect_value(t, connection_send_data(&p.c, p.stream, &chunk, false, backing, rest), HTTP2_Error.Limit_Exceeded)
+	none := owned.Chunk{ release = test_send_count_release, user_data = &p.releases, data = p.octets[:0], storage = p.octets[:0] }
+
+	for wrong in ([3]Data_Rest{{ rest.piece, 0 }, { nil, 100 }, { rest.piece, -1 }}) {
+		testing.expect_value(t, connection_send_data(&p.c, p.stream, &chunk, false, backing, wrong), HTTP2_Error.Invalid_Input)
+	}
+
+	testing.expect_value(t, connection_send_data(&p.c, p.stream, &none, false, backing, rest), HTTP2_Error.Invalid_Input)
+	plain, allocated := owned_send_fixture(10)
+	assert(allocated)
+	copy(plain.data, p.octets[:10])
+	assert(connection_send_data(&p.c, p.stream, &plain, false) == nil)
+	chunk, rest = test_pieces_chunk(&p, 5000, 4008)
+	testing.expect_value(t, connection_send_data(&p.c, p.stream, &chunk, false, backing, rest), HTTP2_Error.Invalid_State)
+	testing.expect_value(t, p.releases, 0)
+	test_send_drain(t, &p.c, p.tape, 1 << 20)
+	p.octets = p.octets[10:]
+	chunk, rest = test_pieces_chunk(&p, 5000, 4008)
+	testing.expect_value(t, connection_send_data(&p.c, p.stream, &chunk, false, backing, rest), nil)
+	behind, made := owned_send_fixture(2990)
+	assert(made)
+	copy(behind.data, p.octets[5000:][:2990])
+	testing.expect_value(t, connection_send_data(&p.c, p.stream, &behind, false), nil)
+	p.octets = (raw_data(p.octets)[-10:])[:20_000]
+	test_send_drain(t, &p.c, p.tape, 1 << 20)
+	count, octets, same := test_pieces_sent(&p, nil)
+	testing.expectf(t, count == 3 && octets == 8000 && same, "%d frames, %d octets, same %v", count, octets, same)
+	testing.expect_value(t, p.releases, 1)
+	assert(connection_destroy(&p.c) == nil)
 }
 
 @(test)
@@ -1240,6 +1447,7 @@ h2_data_frames_wait_for_a_window_of_the_minimum_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 0)
 	output, _ := connection_stream_output(&c, stream)
 	testing.expect_value(t, output.data_sent, 0)
+	testing.expect_value(t, output.connection_data_sent, 0)
 
 	test_send_grant(t, &c, tape, stream.stream_id, 924)
 	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 1)
@@ -1260,6 +1468,7 @@ h2_data_frames_wait_for_a_window_of_the_minimum_size :: proc(t: ^testing.T) {
 	testing.expect(t, ended, "the tail carried END_STREAM")
 	output, _ = connection_stream_output(&c, stream)
 	testing.expect_value(t, output.data_sent, 1500)
+	testing.expect_value(t, output.connection_data_sent, 1500)
 }
 
 @(test)
@@ -1952,7 +2161,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	assert(submitted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
-	batch := control_credit_threshold(control_connection_window(c._state))
+	batch := control_credit_threshold(c._state._inbound._window)
 	c._state._inbound._receive_held = batch - 3
 	assert(connection_read_advance(&c, capture.data_stream, 3) == nil)
 	held: Output_View
@@ -2000,7 +2209,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 
 	handle, found := stream_map_find(&c._state._streams, 1)
 	assert(found)
-	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(-3))
+	testing.expect_value(t, connection_runtime(c._state, handle.slot)._receive_window, i64(-3))
 	observed, checked := connection_barrier_observed(&c, barrier)
 	testing.expect(t, checked == nil && observed)
 	tape.n += copy(tape.bytes[tape.n:], held.bytes)
@@ -2013,7 +2222,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	credits.output_n = copy(credits.output[:], tape.bytes[:tape.n])
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 0), u64(batch))
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 1), u64(3))
-	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(0))
+	testing.expect_value(t, connection_runtime(c._state, handle.slot)._receive_window, i64(0))
 	testing.expect(t, connection_read_advance(&c, capture.data_stream, 1) != nil)
 	assert(connection_destroy(&c) == nil)
 }
@@ -2401,11 +2610,10 @@ h2_send_header_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
 		before := track.current_memory_allocated
 		_, opened := connection_open(c, fields[:], true, {use_huffman = huffman, indexing = .Incremental})
 		testing.expect_value(t, opened, nil)
-		table, _ := hpack.table_stats(&c._state._encoder._table)
-		shadow, _ := hpack.table_stats(&c._state._encoder._shadow)
-		tables := i64(table.reserved_bytes + shadow.reserved_bytes)
-		testing.expect(t, tables <= 2 * (4096 + 128 * size_of(hpack.Table_Entry)), "tables within their size")
-		held := track.current_memory_allocated - before - tables
+		stats, _ := hpack.table_stats(&c._state._encoder._table)
+		table := i64(stats.reserved_bytes)
+		testing.expect(t, table <= 4096 + 128 * size_of(hpack.Table_Entry), "the table is within its size")
+		held := track.current_memory_allocated - before - table
 		testing.expectf(t, held < 1024, "huffman %v: %d octets held for one header block", huffman, held)
 		tape: Test_Send_Tape
 		test_send_output(t, c, &tape)
@@ -2489,8 +2697,7 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	before := track.total_allocation_count
 	testing.expect_value(t, connection_send_headers(&c, small, head[:], true), nil)
 	testing.expect_value(t, track.total_allocation_count, before)
-	output := &c._state._output
-	entry := output._entries[(output._head + output._count - 1) % len(output._entries)]
+	entry := test_output_newest(&c)
 	testing.expect(t, entry.backing.chunk.allocator.procedure == nil, "no storage of its own")
 	testing.expect_value(t, entry.wire[3], u8(Frame_Type.Headers))
 	testing.expect_value(t, entry.wire[4], FLAG_END_HEADERS | FLAG_END_STREAM)
@@ -2502,8 +2709,8 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	}
 	big := [2]hpack.Field{{name = ":status", value = "200"}, {name = "x-big", value = string(value[:])}}
 	testing.expect_value(t, connection_send_headers(&c, large, big[:], true), nil)
-	entry = output._entries[(output._head + output._count - 1) % len(output._entries)]
-	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage sized to its bound")
+	entry = test_output_newest(&c)
+	testing.expect(t, entry.backing.chunk.allocator.procedure != nil, "storage of its own size")
 
 	for _ in 0 ..< 4 {
 		_ = connection_flush(&c, 64)
@@ -2520,6 +2727,145 @@ h2_small_head_is_encoded_in_its_entry_slot :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, frames, 2)
 	testing.expect_value(t, at, capture.output_n)
+}
+
+Head_Peer :: struct {
+	c:        Connection,
+	recorder: Event_Recorder,
+	d:        hpack.Decoder,
+	section:  hpack.Field_Section,
+	block:    [dynamic]u8,
+	tape:     Test_Send_Tape,
+}
+
+head_peer_start :: proc(t: ^testing.T, p: ^Head_Peer, block_bytes: int, options := Engine_Options{}) {
+	heap := rt.heap_allocator()
+	limits := DEFAULT_LIMITS
+	limits.header_block_bytes, limits.header_list_bytes = block_bytes, 65536
+	config := Config{ role = .Client, limits = limits, initial_stream_capacity = 64 }
+	assert(connection_init(&p.c, config, options, heap) == nil)
+	recorder_attach(&p.c, &p.recorder)
+	test_send_start(t, &p.c, .Client)
+	assert(hpack.decoder_init(&p.d, hpack.DEFAULT_LIMITS, 4096, heap) == nil)
+	assert(hpack.section_init(&p.section, hpack.DEFAULT_LIMITS, heap) == nil)
+	p.block.allocator = heap
+}
+
+head_peer_stop :: proc(p: ^Head_Peer) {
+	delete(p.block)
+	hpack.section_destroy(&p.section)
+	hpack.decoder_destroy(&p.d)
+	recorder_destroy(&p.recorder)
+	assert(connection_destroy(&p.c) == nil)
+	p^ = {}
+}
+
+head_peer_reads :: proc(t: ^testing.T, p: ^Head_Peer) -> (last: hpack.Field, wire: int) {
+	p.tape.n = 0
+	test_send_output(t, &p.c, &p.tape)
+	clear(&p.block)
+	at := 0
+	for {
+		frame, more := test_send_frame(&p.tape, &at)
+		if !more do break
+		testing.expect(t, frame.kind == 1 || frame.kind == 9, "only one header block was sent")
+		append(&p.block, ..frame.payload)
+	}
+	assert(hpack.section_reset(&p.section) == nil && hpack.decoder_begin(&p.d, &p.section) == nil)
+	read := hpack.decoder_feed(&p.d, p.block[:], true, 1 << 20)
+	testing.expect_value(t, read.error, nil)
+	fields, _ := hpack.section_fields(&p.section)
+	return fields[len(fields) - 1], p.tape.n
+}
+
+@(test)
+h2_a_header_block_takes_the_memory_it_needs :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	value := make([]u8, 16000, heap)
+	defer delete(value, heap)
+	p := new(Head_Peer, heap)
+	defer free(p, heap)
+
+	for symbol in ([2]u8{ 'e', '\\' }) {
+		for &octet in value do octet = symbol
+		memory: Ring_Budget
+		mem.tracking_allocator_init(&memory.track, heap, heap)
+		defer mem.tracking_allocator_destroy(&memory.track)
+		head_peer_start(t, p, 65536, { stream_allocator = ring_budget_allocator(&memory) })
+		defer head_peer_stop(p)
+
+		for octets, i in ([]int{ 100, 200, 240, 300, 1500, 3000, 3900, 4100, 16000 }) {
+			for huffman in ([2]bool{ false, true }) {
+				base := test_send_fields()
+				name := "x-odd" if i % 2 == 1 else "x-even"
+				fields := [7]hpack.Field{ base[0], base[1], base[2], base[3], base[4], {name = "x-mark", value = name}, {name = name, value = string(value[:octets]), never_indexed = true} }
+				send := Send_Header_Options{ use_huffman = huffman }
+				memory.refuse = true
+				_, error := connection_open(&p.c, fields[:], true, send)
+				before := memory.track.total_memory_allocated
+				if error != nil {
+					testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
+					memory.refuse = false
+					_, error = connection_open(&p.c, fields[:], true, send)
+				}
+				testing.expect_value(t, error, nil)
+				taken := int(memory.track.total_memory_allocated - before)
+				last, wire := head_peer_reads(t, p)
+				testing.expect(t, last.name == name && last.value == string(value[:octets]), "the peer read another head")
+
+				switch {
+				case wire <= p.c._state._output._slot_bytes:
+					testing.expect_value(t, taken, 0)
+				case wire <= FRAME_HEADER_SIZE + SEND_HEADER_STAGE:
+					testing.expect_value(t, taken, wire)
+				case:
+					testing.expectf(t, taken >= wire && taken < wire + 200, "%d octets took %d", wire, taken)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+h2_a_head_sent_again_takes_an_octet_for_each_field :: proc(t: ^testing.T) {
+	p := new(Head_Peer, rt.heap_allocator())
+	defer free(p, rt.heap_allocator())
+	head_peer_start(t, p, 65536)
+	defer head_peer_stop(p)
+	fields := [5]hpack.Field{ {name = ":method", value = "GET"}, {name = ":scheme", value = "https"}, {name = ":authority", value = "example.test"}, {name = ":path", value = "/"}, {name = "x-mark", value = "again"} }
+
+	for n in 0 ..< 3 {
+		_, error := connection_open(&p.c, fields[:], true)
+		testing.expect_value(t, error, nil)
+		last, wire := head_peer_reads(t, p)
+		testing.expect_value(t, last.value, "again")
+		testing.expect(t, (wire == FRAME_HEADER_SIZE + len(fields)) == (n > 0), "the table of the encoder")
+	}
+}
+
+@(test)
+h2_the_largest_head_has_room_for_its_frames :: proc(t: ^testing.T) {
+	LARGEST :: 24000
+	heap := rt.heap_allocator()
+	value := make([]u8, LARGEST, heap)
+	defer delete(value, heap)
+	for &octet in value do octet = 'e'
+	p := new(Head_Peer, heap)
+	defer free(p, heap)
+	head_peer_start(t, p, LARGEST)
+	defer head_peer_stop(p)
+	base := test_send_fields()
+	half := hpack.Field{ name = "x-half", value = string(value[:LARGEST / 2]), never_indexed = true }
+	largest := 0
+
+	for octets in LARGEST / 2 - 100 ..< LARGEST / 2 {
+		fields := [7]hpack.Field{ base[0], base[1], base[2], base[3], base[4], half, {name = "x-rest", value = string(value[:octets]), never_indexed = true} }
+		if _, error := connection_open(&p.c, fields[:], true, {}); error != nil do break
+		last, wire := head_peer_reads(t, p)
+		testing.expect_value(t, len(last.value), octets)
+		largest = wire
+	}
+	testing.expect_value(t, largest, LARGEST + 2 * FRAME_HEADER_SIZE)
 }
 
 @(test)

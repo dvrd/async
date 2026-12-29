@@ -986,6 +986,20 @@ Fb :: struct {
 	piece:        int,
 	reads:        int,
 	recorder:     Event_Recorder,
+	grant:        Fb_Grant,
+	unconfirmed:  bool,
+	memory:       Ring_Budget,
+}
+
+Fb_Grant :: enum {
+	Unasked,
+	Least,
+	Most,
+}
+
+fb_window :: proc(user: rawptr, least, most: i64) -> i64 {
+	f := cast(^Fb)user
+	return least if f.grant == .Least else most
 }
 
 fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
@@ -1061,7 +1075,7 @@ fb_take :: proc(f: ^Fb) -> bool {
 						f.peer_iw = iw
 					}
 				}
-				fb_frame(f, 4, 1, 0, nil)
+				if !f.unconfirmed do fb_frame(f, 4, 1, 0, nil)
 			}
 		}
 		f.parsed += 9 + n
@@ -1158,7 +1172,10 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	limits.retained_body_bytes = max(window, 1 << 16)
 	limits.body_chunks = 256
 	limits.control_frames = 8
-	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, {}, heap) == nil)
+	mem.tracking_allocator_init(&f.memory.track, heap, heap)
+	options := Engine_Options{ stream_allocator = ring_budget_allocator(&f.memory) }
+	if f.grant != .Unasked do options.window = {fb_window, f}
+	assert(connection_init(&f.c, {role = .Server, limits = limits, scope = scope}, options, heap) == nil)
 	recorder_attach(&f.c, &f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
 	for &avail in f.stream_avail {
@@ -1171,9 +1188,16 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 	fb_settle(f)
 }
 
-fb_open :: proc(f: ^Fb, id: u32) {
-	block := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
-	fb_frame(f, 1, FLAG_END_HEADERS, id, block[:])
+fb_open :: proc(f: ^Fb, id: u32, length := "") {
+	CONTENT_LENGTH :: "\x0f\x0d"
+	block: [32]u8
+	size := copy(block[:], "\x83\x87\x84\x41\x01a")
+	if length != "" {
+		size += copy(block[size:], CONTENT_LENGTH)
+		block[size] = u8(len(length))
+		size += 1 + copy(block[size + 1:], length)
+	}
+	fb_frame(f, 1, FLAG_END_HEADERS, id, block[:size])
 	fb_settle(f)
 }
 
@@ -1233,9 +1257,197 @@ fb_finish :: proc(f: ^Fb) {
 		fb_take(f)
 	}
 	assert(connection_destroy(&f.c) == nil)
+	assert(f.memory.track.current_memory_allocated == 0)
+	mem.tracking_allocator_destroy(&f.memory.track)
 	recorder_destroy(&f.recorder)
 	delete(f.inbox)
 	delete(f.out)
+}
+
+FB_FRAME :: 16384
+FB_NEXT_UPLOAD :: INITIAL_WINDOW_SIZE / FB_FRAME * FB_FRAME
+
+@(test)
+h2_flow_a_connection_may_send_what_its_uploads_may :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	fb_open(f, 1, length = "65535")
+	testing.expect_value(t, f.updates[0], 0)
+	for octets, i in ([2]i64{ 40000, 25535 }) {
+		testing.expect(t, fb_transfer(f, 1, octets, end = i == 1), "a declared upload was left waiting")
+		testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	}
+
+	fb_open(f, 3, length = "65536")
+	testing.expect_value(t, window^, FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^)
+	fb_open(f, 5)
+	testing.expect_value(t, window^, 2 * FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^)
+	testing.expect(t, fb_transfer(f, 3, FB_STREAM, end = true), "a second upload was left waiting")
+	testing.expect(t, fb_transfer(f, 5, 4 << 20), "a growing upload was left waiting")
+	most := stream_receive_window_max_effective(f.c._state._config.limits)
+	testing.expect_value(t, window^, most + FB_NEXT_UPLOAD)
+	receive, _ := connection_stream_receive(&f.c, fb_handle(f, 5))
+	testing.expect_value(t, receive.connection_size, window^)
+	for id := u32(7); id < 7 + 2 * 16; id += 2 do fb_open(f, id)
+	testing.expect_value(t, window^, i64(FB_BUDGET))
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_connection_holds_its_only_upload_never_back :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	for n in 0 ..< 64 {
+		testing.expect_value(t, fb_send(f, 1, FB_FRAME), FB_FRAME)
+		fb_settle(f)
+		testing.expectf(t, f.conn_avail >= f.stream_avail[1], "after %d frames the stream may send %d and the connection %d", n + 1, f.stream_avail[1], f.conn_avail)
+	}
+	testing.expect(t, f.stream_avail[1] > 2 * FB_STREAM, "the window of the stream did not grow")
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_declared_upload_gets_no_more_than_its_rest :: proc(t: ^testing.T) {
+	LENGTH :: 200_000
+	STEP :: 20_000
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1, length = "200000")
+	most := f.conn_avail
+	for sent := i64(STEP); sent <= LENGTH; sent += STEP {
+		testing.expect(t, fb_transfer(f, 1, STEP, end = sent == LENGTH), "a declared upload was left waiting")
+		room := LENGTH - sent + FB_NEXT_UPLOAD + 2 * FB_FRAME
+		testing.expectf(t, f.conn_avail <= room, "%d octets are allowed for the last %d", f.conn_avail, LENGTH - sent)
+		most = max(most, f.conn_avail)
+	}
+	testing.expectf(t, most > 2 * FB_STREAM, "the window did not grow past %d", most)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_an_answered_upload_still_gets_its_room :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Least
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	answer := [1]hpack.Field{{":status", "200", false}}
+	testing.expect_value(t, connection_send_headers(&f.c, fb_handle(f, 1), answer[:], true), nil)
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	f.grant = .Most
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, FB_STREAM + FB_NEXT_UPLOAD)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_an_upload_that_comes_before_the_settings_ack_gets_its_room :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant, f.unconfirmed = .Most, true
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1, length = "65536")
+	testing.expect_value(t, f.conn_avail, FB_STREAM + FB_NEXT_UPLOAD)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_a_host_decides_how_much_a_connection_may_send :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Most
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	fb_open(f, 1)
+	testing.expect(t, fb_transfer(f, 1, 1 << 20), "a growing upload was left waiting")
+	grown := window^
+	testing.expect(t, grown > 4 * INITIAL_WINDOW_SIZE, "the window did not grow")
+
+	f.grant = .Least
+	credit := f.credit[0]
+	testing.expect(t, fb_transfer(f, 1, f.conn_avail - INITIAL_WINDOW_SIZE), "a shrinking window left the sender waiting")
+	testing.expect_value(t, f.credit[0], credit)
+	testing.expect_value(t, f.conn_avail, INITIAL_WINDOW_SIZE)
+	testing.expect(t, fb_transfer(f, 1, FB_BUDGET), "the least window left the sender waiting")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect(t, f.conn_avail <= INITIAL_WINDOW_SIZE, "the peer may send more than the least")
+
+	f.grant = .Most
+	testing.expect(t, fb_transfer(f, 1, 1 << 20), "a window that grows again did not serve")
+	testing.expect_value(t, window^, grown)
+	fb_finish(f)
+}
+
+@(test)
+h2_flow_octets_without_memory_reset_their_stream_alone :: proc(t: ^testing.T) {
+	KEPT :: 5000
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	fb_start(f, FB_BUDGET, 0)
+	fb_open(f, 1)
+	fb_open(f, 3)
+	fb_open(f, 5)
+	f.unread[1] = true
+	testing.expect_value(t, fb_send(f, 1, KEPT), i64(KEPT))
+	waits: bool
+	for steps := 0; steps < 40; steps += int(f.at == len(f.inbox)) {
+		fed := connection_feed(&f.c, f.inbox[f.at:], 1)
+		assert(fed.error == nil)
+		f.at += fed.consumed
+		_, waits = connection_receive_stream(&f.c)
+		testing.expect(t, waits || !connection_refuse_data(&f.c, .Cancel), "no octets wait for memory")
+	}
+	fb_settle(f)
+	_, waits = connection_receive_stream(&f.c)
+	testing.expect(t, !waits && !connection_refuse_data(&f.c, .Cancel), "nothing waits for memory")
+	answer := [1]hpack.Field{{":status", "200", false}}
+	testing.expect_value(t, connection_send_headers(&f.c, fb_handle(f, 5), answer[:], true), nil)
+	fb_settle(f)
+
+	f.memory.refuse = true
+	ends := [2]bool{false, true}
+	for id, i in ([2]u32{1, 5}) {
+		stream := fb_handle(f, id)
+		testing.expect_value(t, fb_send(f, id, 16384, end = ends[i]), i64(16384))
+		for _ in 0 ..< 3 {
+			fed := connection_feed(&f.c, f.inbox[f.at:], 1 << 20)
+			testing.expect_value(t, fed.error, mem.Allocator_Error.Out_Of_Memory)
+			f.at += fed.consumed
+		}
+		waiting: Stream_Handle
+		waiting, waits = connection_receive_stream(&f.c)
+		testing.expect(t, waits && waiting == stream, "another stream waits for memory")
+		testing.expect(t, connection_refuse_data(&f.c, .Refused_Stream), "the octets were not let go")
+		testing.expect(t, !connection_refuse_data(&f.c, .Cancel), "they were let go twice")
+		f.held[id] = 0
+		fb_settle(f)
+	}
+
+	testing.expect_value(t, f.rsts[1], 1)
+	testing.expect_value(t, f.rst_code[1], u32(Error_Code.Refused_Stream))
+	testing.expect_value(t, f.resets[1], 1)
+	testing.expect_value(t, f.rsts[5], 0)
+	testing.expect_value(t, f.conn_avail + f.c._state._inbound._receive_held, i64(FB_BUDGET))
+
+	f.memory.refuse = false
+	testing.expect(t, fb_transfer(f, 3, 2 << 20, end = true), "another stream was left waiting")
+	testing.expect_value(t, f.sent[3], i64(2 << 20))
+	testing.expect(t, f.c._state._inbound._terminal == nil, "the connection ended")
+	fb_finish(f)
 }
 
 @(test)
@@ -1529,11 +1741,47 @@ h2_flow_an_unread_stream_takes_only_its_window :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_flow_unread_streams_leave_room_as_the_host_allows :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	f.grant = .Least
+	fb_start(f, FB_BUDGET, 0)
+	window := &f.c._state._inbound._window
+	fb_open(f, 1)
+	fb_open(f, 3)
+	f.unread[1] = true
+	testing.expect_value(t, fb_fill(f, 1, 1 << 20), INITIAL_WINDOW_SIZE)
+	testing.expect(t, connection_window_refused(&f.c), "the host refused nothing")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE)
+	testing.expect_value(t, fb_send(f, 3, 1000), i64(0))
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect(t, connection_window_refused(&f.c) && f.updates[0] == 0, "asked again, it gave no more")
+
+	f.grant = .Most
+	fb_settle(f)
+	testing.expect_value(t, f.conn_avail, i64(0))
+	connection_window_ask(&f.c)
+	fb_settle(f)
+	testing.expect(t, !connection_window_refused(&f.c), "the host gave nothing")
+	testing.expect_value(t, window^, 2 * FB_STREAM + FB_NEXT_UPLOAD)
+	testing.expect_value(t, f.conn_avail, window^ - INITIAL_WINDOW_SIZE)
+
+	f.grant = .Least
+	testing.expect(t, fb_transfer(f, 3, 1 << 20), "a read stream waits for an unread one")
+	testing.expect_value(t, window^, INITIAL_WINDOW_SIZE + FB_FRAME)
+	testing.expect(t, f.updates[0] < 80, "a short window is given back in small pieces")
+	fb_finish(f)
+}
+
+@(test)
 h2_flow_unread_streams_fill_the_connection_budget_together :: proc(t: ^testing.T) {
-	for count in ([2]int{15, 16}) {
+	for n in 0 ..< 4 {
+		count := 15 + n % 2
 		f := new(Fb, rt.heap_allocator())
 		root, refused := budget.create_root({bytes = 64 << 20, streams = 64}, rt.heap_allocator())
 		assert(refused == .None)
+		f.grant = .Most if n >= 2 else .Unasked
 		fb_start(f, FB_BUDGET, 0, root)
 		reader := u32(2 * count + 1)
 		for i in 0 ..< count {
@@ -1683,7 +1931,7 @@ h2_flow_growth_stays_below_the_maximum_window :: proc(t: ^testing.T) {
 	fb_start(g, FB_BUDGET, 0)
 	fb_open(g, 1)
 	testing.expect(t, fb_transfer(g, 1, 1 << 20), "the stream was left waiting")
-	grown := g.c._state._runtime[fb_handle(g, 1).slot]._receive_grown
+	grown := connection_runtime(g.c._state, fb_handle(g, 1).slot)._receive_grown
 	testing.expect(t, grown > 0, "the stream did not grow")
 	raise := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown + 1)}}
 	_, refused := connection_submit_settings(&g.c, raise[:])
@@ -2700,6 +2948,64 @@ Rz :: struct {
 	max_iw:       i64,
 	seed:         u64,
 	recorder:     Event_Recorder,
+	backing:      mem.Allocator,
+	refuses:      bool,
+	refused:      int,
+	grown:        int,
+	shrunk:       int,
+	asked:        int,
+	stingy:       bool,
+}
+
+rz_window :: proc(user: rawptr, least, most: i64) -> i64 {
+	f := cast(^Rz)user
+	ordered := INITIAL_WINDOW_SIZE <= least && least <= most && most <= f.budget
+	testing.expectf(f.t, ordered, "seed %d: asked for %d to %d of %d", f.seed, least, most, f.budget)
+	answer := least + i64(rz_rand(f, int(most - least) + 1))
+
+	switch rz_rand(f, 6) {
+	case 0:
+		answer = least
+	case 1:
+		answer = most
+	case 2:
+		answer = most + i64(rz_rand(f, 100000))
+	case 3:
+		answer = least - i64(rz_rand(f, 100000))
+	}
+
+	if f.stingy {
+		answer = min(answer, least)
+	}
+
+	granted, window := clamp(answer, least, most), f.c._state._inbound._window
+	f.grown += int(granted > window)
+	f.shrunk += int(granted < window)
+	return answer
+}
+
+rz_allocator :: proc(f: ^Rz) -> mem.Allocator {
+	return {
+		procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			f := cast(^Rz)data
+			if f.refuses && (mode == .Alloc || mode == .Alloc_Non_Zeroed) && rz_rand(f, 40) == 0 {
+				f.refused += 1
+				return nil, .Out_Of_Memory
+			}
+			return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+		},
+		data = f,
+	}
+}
+
+rz_unstored :: proc(f: ^Rz, error: Error) -> bool {
+	if _, out := error.(mem.Allocator_Error); !out {
+		return false
+	}
+	stream, waits := connection_receive_stream(&f.c)
+	testing.expectf(f.t, waits, "seed %d: no octets wait for memory", f.seed)
+	testing.expectf(f.t, stream == f.handles[stream.stream_id], "seed %d: %v is not open", f.seed, stream)
+	return connection_refuse_data(&f.c, .Cancel)
 }
 
 rz_rand :: proc(f: ^Rz, n: int) -> int {
@@ -2799,7 +3105,9 @@ rz_round :: proc(f: ^Rz) -> bool {
 	progress := rz_take(f)
 	if f.at < len(f.inbox) {
 		result := connection_feed(&f.c, f.inbox[f.at:], 1 << 20)
-		if result.error != nil {
+		if rz_unstored(f, result.error) {
+			progress = true
+		} else if result.error != nil {
 			log.errorf("seed %d: feed error %v", f.seed, result.error)
 			f.terminal = true
 		}
@@ -2841,7 +3149,9 @@ rz_round :: proc(f: ^Rz) -> bool {
 		}
 	}
 	idle := connection_feed(&f.c, nil, 1 << 20)
-	if idle.error != nil {
+	if rz_unstored(f, idle.error) {
+		progress = true
+	} else if idle.error != nil {
 		log.errorf("seed %d: idle feed error %v", f.seed, idle.error)
 		f.terminal = true
 	}
@@ -2872,10 +3182,8 @@ rz_check :: proc(f: ^Rz) {
 	unread := i64(0)
 	allocated, holding := 0, 0
 	f.max_iw = max(f.max_iw, i64(s._local_settings._acknowledged.initial_window_size))
-	for runtime in s._runtime {
-		if runtime == nil {
-			continue
-		}
+	for number in s._streams._index[:s._streams._occupied] {
+		runtime := connection_runtime(s, number)
 		b := runtime._receive_buffer._bytes
 		unread += i64(b)
 		allocated += runtime._receive_buffer._allocated
@@ -2892,6 +3200,7 @@ rz_check :: proc(f: ^Rz) {
 	f.max_unread = max(f.max_unread, unread)
 	f.max_alloc = max(f.max_alloc, allocated)
 	testing.expectf(f.t, unread <= f.budget, "seed %d: unread %d > budget %d", f.seed, unread, f.budget)
+	testing.expectf(f.t, r._window <= f.budget, "seed %d: window %d > budget %d", f.seed, r._window, f.budget)
 	total := r._receive_window + r._receive_held + i64(r._discard_credit) + unread
 	tx := r._credit
 	if tx.source == .Padding && tx.phase == .Connection_Update {
@@ -2904,10 +3213,10 @@ rz_check :: proc(f: ^Rz) {
 		total += i64(r._header.length)
 	}
 	if !f.terminal {
-		testing.expectf(f.t, total == f.budget,
+		testing.expectf(f.t, total == r._window,
 			"seed %d: accounting %d != budget %d (window %d held %d discard %d unread %d tx %v charged %v committed %v)", f.seed,
 			total,
-			f.budget,
+			r._window,
 			r._receive_window,
 			r._receive_held,
 			r._discard_credit,
@@ -3036,7 +3345,7 @@ rz_app :: proc(f: ^Rz) {
 	_ = s
 }
 
-rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
+rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int, granted := false) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -3051,7 +3360,11 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 	defer delete(f.inbox)
 	defer delete(f.out)
 	f.budget = receive_window_effective(limits)
-	assert(connection_init(&f.c, {role = .Server, limits = limits}, {}, allocator) == nil)
+	f.backing = allocator
+	options := Engine_Options{ stream_allocator = rz_allocator(f) }
+	if granted do options.window = {rz_window, f}
+	assert(connection_init(&f.c, {role = .Server, limits = limits}, options, allocator) == nil)
+	f.refuses = granted
 	recorder_attach(&f.c, &f.recorder)
 	defer recorder_destroy(&f.recorder)
 	f.conn_avail, f.peer_iw = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
@@ -3106,6 +3419,13 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 		} else {
 			rz_app(f)
 		}
+		if step % 256 == 0 {
+			f.stingy = rz_rand(f, 2) == 0
+		}
+		if granted && connection_window_refused(&f.c) && rz_rand(f, 2) == 0 {
+			f.asked += 1
+			connection_window_ask(&f.c)
+		}
 		f.delay_parse = rz_rand(f, 10) == 0
 		for _ in 0 ..< 1 + rz_rand(f, 3) {
 			rz_round(f)
@@ -3151,6 +3471,12 @@ rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 		f.iw_changes,
 	)
 	testing.expectf(t, !f.terminal, "seed %d ended in a terminal error", seed)
+	if granted {
+		tried := f.refused > 0 && f.grown > 0 && f.shrunk > 0 && f.asked > 0
+		testing.expectf(t, tried, "seed %d: %d refused, %d grown, %d shrunk, %d asked", seed, f.refused, f.grown, f.shrunk, f.asked)
+	} else {
+		testing.expect_value(t, f.c._state._inbound._window, f.budget)
+	}
 	_ = connection_abort(&f.c)
 	_ = connection_destroy(&f.c)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -3175,6 +3501,19 @@ h2_receive_random_small_limits :: proc(t: ^testing.T) {
 		limits.stream_receive_window_bytes = 20000
 		limits.stream_receive_window_max_bytes = 90000
 		rz_run(t, seed * 104729, limits, 4000)
+	}
+}
+
+@(test)
+h2_receive_random_granted_windows :: proc(t: ^testing.T) {
+	for seed in u64(1) ..= RZ_SEEDS / 2 {
+		limits := DEFAULT_LIMITS
+		rz_run(t, seed * 15485863, limits, 4000, granted = true)
+		limits.receive_window_bytes = 200000
+		limits.retained_body_bytes = 200000
+		limits.stream_receive_window_bytes = 20000
+		limits.stream_receive_window_max_bytes = 90000
+		rz_run(t, seed * 32452843, limits, 4000, granted = true)
 	}
 }
 
@@ -3611,6 +3950,62 @@ h2_receive_metadata_and_header_pressure :: proc(t: ^testing.T) {
 	fields := capture.header_fields
 	testing.expect(t, len(fields) > 0 && fields[0].value == "CUSTOM")
 	assert(connection_destroy(&connection) == nil)
+}
+
+@(test)
+h2_receive_refuses_one_stream_when_no_record_can_be_had :: proc(t: ^testing.T) {
+	b: Ring_Budget
+	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&b.track)
+	config := test_receive_config(.Server)
+	config.initial_stream_capacity = 1
+	options := Engine_Options{max_stream_capacity = 8, header_sections = 1}
+	c: Connection
+	assert(connection_init(&c, config, options, ring_budget_allocator(&b)) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	block: [128]u8
+	n := test_receive_request(block[:], '0')
+	first, second, third: Test_Receive_Wire
+	test_receive_preface(&first, .Server)
+	test_receive_frame(&first, 1, 4, 1, block[:n])
+	test_receive_frame(&second, 1, 4, 3, block[:n])
+	test_receive_frame(&third, 1, 4, 5, block[:n])
+	assert(test_receive_drive(t, &c, &capture, first.bytes[:first.n]).error == nil)
+	assert(connection_reserve_streams(&c, 4) == nil)
+	testing.expect_value(t, capture.headers, 1)
+
+	b.refuse = true
+	consumed := 0
+
+	for _ in 0 ..< 2 {
+		asked := test_receive_drive(t, &c, &capture, second.bytes[consumed:second.n], 1, true)
+		consumed += asked.consumed
+		stats, _ := connection_stats(&c)
+		testing.expect(t, asked.status == .Backpressure && asked.reason == .Metadata)
+		testing.expect(t, stats.metadata_free == 3, "numbers are left, a record is not")
+		testing.expect_value(t, test_rst_code(&capture, 3), -1)
+	}
+
+	testing.expect(t, connection_refuse_growth(&c))
+	refused := test_receive_drive(t, &c, &capture, second.bytes[consumed:second.n])
+	testing.expect_value(t, refused.error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, test_rst_code(&capture, 3), int(Error_Code.Refused_Stream))
+
+	again := test_receive_drive(t, &c, &capture, third.bytes[:third.n], 1, true)
+	testing.expect(t, again.status == .Backpressure && again.reason == .Metadata, "the next stream asks again")
+	testing.expect_value(t, test_rst_code(&capture, 5), -1)
+
+	b.refuse = false
+	served := test_receive_drive(t, &c, &capture, third.bytes[again.consumed:third.n])
+	testing.expect_value(t, served.error, nil)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.terminals, 0)
+	assert(connection_destroy(&c) == nil)
+	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 }
 
 @(test)
@@ -5809,4 +6204,425 @@ test_buffer_feed :: proc(c: ^Connection, src: []u8) -> Feed_Result {
 	}
 
 	return total
+}
+
+Output_Model_Memory :: struct {
+	backing: mem.Allocator,
+	held:    int,
+	refuse:  bool,
+}
+
+output_model_allocator :: proc(memory: ^Output_Model_Memory) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			memory := cast(^Output_Model_Memory)data
+
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+				if memory.refuse {
+					return nil, .Out_Of_Memory
+				}
+
+				memory.held += 1
+			} else if mode == .Free {
+				memory.held -= 1
+			}
+
+			return memory.backing.procedure(memory.backing.data, mode, size, alignment, old, old_size, location)
+		},
+		data      = memory,
+	}
+}
+
+Output_Model_Entry :: struct {
+	entry: ^Output_Entry,
+	group: u64,
+	slot:  []u8,
+}
+
+output_model_matches :: proc(t: ^testing.T, output: ^Output_State, queue: []Output_Model_Entry, step: int) {
+	testing.expectf(t, output._count == len(queue), "step %d: %d queued, %d expected", step, output._count, len(queue))
+	forward, backward := output_walk(output), output_walk_back(output)
+
+	for i in 0 ..< len(queue) {
+		entry, more := output_walk_next(&forward)
+		testing.expectf(t, more && entry == queue[i].entry, "step %d: entry %d moved", step, i)
+		testing.expectf(t, more && entry.group == queue[i].group, "step %d: entry %d changed", step, i)
+		testing.expectf(t, queue[i].slot[0] == u8(queue[i].group), "step %d: the octets of entry %d changed", step, i)
+		entry, more = output_walk_previous(&backward)
+		testing.expectf(t, more && entry == queue[len(queue) - 1 - i].entry, "step %d: entry %d from the back", step, i)
+	}
+
+	_, more := output_walk_next(&forward)
+	_, before := output_walk_previous(&backward)
+	testing.expectf(t, !more && !before, "step %d: the walks end", step)
+}
+
+@(test)
+h2_output_queue_keeps_its_entries_in_place_and_ends_in_its_own_segment :: proc(t: ^testing.T) {
+	LIMIT :: 11
+	memory := Output_Model_Memory {
+		backing = context.allocator,
+	}
+	output: Output_State
+	testing.expect_value(t, control_init(&output, LIMIT, 256, output_model_allocator(&memory)), Error{})
+	queue := make([dynamic]Output_Model_Entry)
+	defer delete(queue)
+	random := u64(0x9e3779b97f4a7c15)
+	full, refused, reserved, set_aside := 0, 0, 0, 0
+
+	for step in 0 ..< 20_000 {
+		random ~= random << 13
+		random ~= random >> 7
+		random ~= random << 17
+		choice := random % 100
+		filling := (step / 40) % 2 == 0
+
+		if choice < (70 if filling else 35) {
+			memory.refuse = random >> 32 % 8 == 0
+			placed := output._head + output._count < output._places || output._spare != nil
+			room := output_make_room(&output)
+			testing.expect_value(t, room, len(queue) < LIMIT && (placed || !memory.refuse))
+			refused += int(!room && memory.refuse)
+			full += int(!room && len(queue) == LIMIT)
+			memory.refuse = false
+
+			if room {
+				entry, slot := output_place(&output)
+				again, _ := output_place(&output)
+				testing.expect(t, entry == again && len(slot) == 256)
+				testing.expect(t, entry.group == 0 && len(entry.wire) == 0, "a free place is empty")
+
+				if output._reserved == 0 && choice < 8 {
+					output._reserved = 1
+					reserved += 1
+
+					for len(queue) > 0 && random >> 40 % 3 != 0 {
+						testing.expect_value(t, output_front(&output).group, queue[0].group)
+						output_drop(&output)
+						ordered_remove(&queue, 0)
+						random = random * 6364136223846793005 + 1442695040888963407
+					}
+
+					held, _ := output_place(&output)
+					testing.expect(t, held == entry, "a reserved place stays")
+					output._reserved = 0
+				}
+
+				output._group += 1
+				entry.group = output._group
+				slot[0] = u8(output._group)
+				entry.wire = slot[:1]
+				output._count += 1
+				append(&queue, Output_Model_Entry{entry, output._group, slot})
+			}
+		} else if len(queue) > 0 {
+			testing.expect_value(t, output_front(&output), queue[0].entry)
+			testing.expect_value(t, output_front(&output).group, queue[0].group)
+			output_drop(&output)
+			ordered_remove(&queue, 0)
+		}
+
+		output_model_matches(t, &output, queue[:], step)
+		segments := max(1, (output._head + len(queue) + OUTPUT_SEGMENT_FRAMES - 1) / OUTPUT_SEGMENT_FRAMES)
+		aside := int(output._spare != nil)
+		testing.expectf(t, memory.held == segments + aside, "step %d: %d segments for %d entries", step, memory.held, len(queue))
+		testing.expectf(t, len(queue) > 0 || output._oldest == output._home, "step %d: an empty queue holds its own", step)
+		set_aside += aside
+
+		if testing.failed(t) {
+			return
+		}
+	}
+
+	testing.expect(t, full > 0 && refused > 0 && reserved > 0 && set_aside > 0, "every case came up")
+	control_destroy(&output)
+	testing.expect_value(t, memory.held, 0)
+}
+
+@(test)
+h2_output_queue_grows_while_a_part_of_it_is_written :: proc(t: ^testing.T) {
+	c: Connection
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 4 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	parts: [OUTPUT_GATHER_PARTS][]u8
+	token, count := connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, 1)
+	output := &c._state._output
+	testing.expect(t, output._borrowed)
+	settings := string(parts[0])
+	queued := 0
+
+	for queued < 3 * OUTPUT_SEGMENT_FRAMES {
+		payload := [8]u8{0 = u8(queued)}
+		testing.expect_value(t, control_enqueue_state(c._state, {length = 8, kind = .Ping}, payload[:]), Error{})
+		queued += 1
+	}
+
+	testing.expect(t, output._places >= queued + 1)
+	testing.expect(t, raw_data(parts[0]) == raw_data(output_front(output).wire), "what is written did not move")
+	again, same := connection_output_gather(&c, parts[:])
+	testing.expect(t, again == token && same == 1 && string(parts[0]) == settings, "the same part again")
+	testing.expect_value(t, connection_output_advance(&c, token, len(settings)), Error{})
+	token, count = connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, queued)
+
+	for part, i in parts[:count] {
+		testing.expect_value(t, part[FRAME_HEADER_SIZE], u8(i))
+	}
+
+	testing.expect_value(t, connection_output_advance(&c, token, queued * (FRAME_HEADER_SIZE + 8)), Error{})
+	testing.expect_value(t, output._places, OUTPUT_SEGMENT_FRAMES)
+	testing.expect_value(t, connection_destroy(&c), Error{})
+}
+
+@(test)
+h2_frame_refused_follows_the_queue_and_the_holds :: proc(t: ^testing.T) {
+	c: Connection
+	testing.expect(t, !connection_frame_refused(&c), "no connection, no answer")
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 2 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	payload: [8]u8
+
+	for control_enqueue_state(c._state, {length = 8, kind = .Ping}, payload[:]) == nil {
+		testing.expect_value(t, connection_frame_refused(&c), c._state._output._count == limits.control_frames)
+	}
+
+	testing.expect(t, connection_frame_refused(&c), "a full queue takes no frame")
+	view, _ := connection_output_front(&c)
+	assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+	testing.expect(t, !connection_frame_refused(&c), "a frame left the queue")
+	assert(control_mandatory_acquire(c._state) == nil)
+	testing.expect(t, connection_frame_refused(&c), "a hold keeps frames back")
+	control_mandatory_release(c._state)
+	testing.expect(t, !connection_frame_refused(&c))
+	assert(control_mandatory_acquire(c._state) == nil)
+	assert(connection_abort(&c) == nil)
+	testing.expect(t, !connection_frame_refused(&c), "an ended connection refuses for another reason")
+	control_mandatory_release(c._state)
+}
+
+@(test)
+h2_credit_without_room_in_the_queue_is_no_work :: proc(t: ^testing.T) {
+	c: Connection
+	config := connection_fixture_config(.Server)
+	limits, _ := config.limits.?
+	limits.control_frames = 2 * OUTPUT_SEGMENT_FRAMES
+	config.limits = limits
+	assert(connection_init(&c, config, {}, context.allocator) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	s := c._state
+	s._inbound._phase = .Header
+	payload: [8]u8
+	for control_enqueue_state(s, {length = 8, kind = .Ping}, payload[:]) == nil {}
+	s._inbound._window_raise = true
+	noted, _ := control_discard_credit(s, 1)
+	assert(noted == nil)
+
+	first := control_credit_step(s, 64)
+	testing.expect_value(t, first.status, Status.Backpressure)
+	testing.expect_value(t, first.reason, Backpressure_Reason.Control)
+	testing.expect_value(t, first.work_used, u32(1))
+
+	for _ in 0 ..< 3 {
+		again := control_credit_step(s, 64)
+		testing.expect_value(t, again.status, Status.Backpressure)
+		testing.expect_value(t, again.work_used, u32(0))
+	}
+
+	view, _ := connection_output_front(&c)
+	assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+	testing.expect_value(t, control_credit_step(s, 64).status, Status.Ready)
+	testing.expect(t, !control_credit_active(s), "the credit is on its way")
+}
+
+@(test)
+h2_one_feed_takes_all_its_input :: proc(t: ^testing.T) {
+	REQUESTS :: 24
+	limits := DEFAULT_LIMITS
+	limits.streams = 4
+	c: Connection
+	assert(connection_init(&c, {role = .Server, limits = limits, initial_stream_capacity = 2 * REQUESTS}, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64).error == nil)
+	_ = test_receive_output(&c, &capture)
+
+	wire.n = 0
+	for i in 0 ..< REQUESTS {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, u32(2 * i + 1), []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	fed := connection_feed(&c, wire.bytes[:wire.n], 32_768)
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, fed.consumed, wire.n)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, 0), REQUESTS - limits.streams)
+
+	_ = connection_abort(&c)
+	for _ in 0 ..< 64 do _ = connection_lifecycle(&c, 1000)
+	assert(connection_destroy(&c) == nil)
+}
+
+Test_Gated :: struct {
+	c:        Connection,
+	recorder: Event_Recorder,
+	capture:  Test_Receive_Capture,
+	scratch:  Test_Buffer_Source,
+	admits:   bool,
+	asked:    int,
+}
+
+test_gated_admits :: proc(user: rawptr) -> bool {
+	g := cast(^Test_Gated)user
+	g.asked += 1
+	return g.admits
+}
+
+test_gated_make :: proc(role: Role) -> ^Test_Gated {
+	g := new(Test_Gated, rt.heap_allocator())
+	options := Engine_Options {
+		scratch     = { take = test_buffer_take, give = test_buffer_give, user = &g.scratch },
+		stream_gate = { admits = test_gated_admits, user = g },
+	}
+	config := Config{ role = role, limits = DEFAULT_LIMITS }
+	assert(connection_init(&g.c, config, options, rt.heap_allocator()) == nil)
+	recorder_attach(&g.c, &g.recorder)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, role)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	_ = test_receive_output(&g.c, &g.capture)
+	fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+	assert(fed.error == nil && fed.consumed == wire.n)
+	test_gated_events(g)
+	return g
+}
+
+test_gated_events :: proc(g: ^Test_Gated) {
+	_ = test_receive_output(&g.c, &g.capture)
+	_ = test_receive_events(&g.c, &g.capture)
+}
+
+test_gated_free :: proc(g: ^Test_Gated) {
+	_ = connection_abort(&g.c)
+	for _ in 0 ..< 64 do _ = connection_lifecycle(&g.c, 1000)
+	assert(connection_destroy(&g.c) == nil)
+	recorder_destroy(&g.recorder)
+	free(g, rt.heap_allocator())
+}
+
+@(test)
+h2_a_request_waits_at_the_head_of_its_frame_until_it_is_admitted :: proc(t: ^testing.T) {
+	g := test_gated_make(.Server)
+	defer test_gated_free(g)
+	taken := g.scratch.taken
+	block: [256]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+	rest := wire.bytes[FRAME_HEADER_SIZE:wire.n]
+	expect_wait :: proc(t: ^testing.T, g: ^Test_Gated, fed: Feed_Result, consumed: int, loc := #caller_location) {
+		testing.expect_value(t, fed.error, nil, loc = loc)
+		testing.expect_value(t, fed.status, Status.Backpressure, loc = loc)
+		testing.expect_value(t, fed.reason, Backpressure_Reason.Streams, loc = loc)
+		testing.expect_value(t, fed.consumed, consumed, loc = loc)
+		progress, _ := connection_receive_progress(&g.c)
+		testing.expect(t, !progress.receiving, "a frame that we hold runs against its client's time", loc = loc)
+	}
+
+	expect_wait(t, g, connection_feed(&g.c, wire.bytes[:wire.n], 32_768), FRAME_HEADER_SIZE)
+	for _ in 0 ..< 3 do expect_wait(t, g, connection_feed(&g.c, rest, 32_768), 0)
+	testing.expect_value(t, g.asked, 4)
+	testing.expect_value(t, g.scratch.taken, taken)
+
+	fed := connection_feed(&g.c, nil, 32_768)
+	testing.expect_value(t, fed.status, Status.Need_Input)
+	testing.expect_value(t, g.asked, 4)
+	progress, _ := connection_receive_progress(&g.c)
+	testing.expect(t, progress.receiving, "a client that owes the rest of its frame has its time back")
+
+	expect_wait(t, g, connection_feed(&g.c, rest, 32_768), 0)
+	g.admits = true
+	fed = connection_feed(&g.c, rest, 32_768)
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, fed.consumed, len(rest))
+	test_gated_events(g)
+	testing.expect_value(t, g.capture.headers, 1)
+	testing.expect_value(t, g.asked, 6)
+}
+
+Test_Gated_Frame :: struct {
+	name:        string,
+	role:        Role,
+	kind, flags: u8,
+	id:          u32,
+	octets:      int,
+	last_goaway: bool,
+	asked:       int,
+}
+
+@(test)
+h2_only_a_request_that_may_be_served_is_asked_about :: proc(t: ^testing.T) {
+	HEAD :: FLAG_END_HEADERS | FLAG_END_STREAM
+	frames := [?]Test_Gated_Frame {
+		{ "a new request", .Server, 1, HEAD, 5, 5, false, 1 },
+		{ "trailers", .Server, 1, HEAD, 3, 5, false, 0 },
+		{ "a request with an old number", .Server, 1, HEAD, 1, 5, false, 0 },
+		{ "a request with a server's number", .Server, 1, HEAD, 6, 5, false, 0 },
+		{ "a request without a head", .Server, 1, HEAD, 5, 0, false, 0 },
+		{ "a priority for a request to come", .Server, 2, 0, 5, 5, false, 0 },
+		{ "a request after the last GOAWAY", .Server, 1, HEAD, 5, 5, true, 0 },
+		{ "an answer", .Client, 1, HEAD, 3, 5, false, 0 },
+	}
+	payload := [5]u8{0x82, 0x87, 0x84, 0x01, 0}
+
+	for frame in frames {
+		g := test_gated_make(frame.role)
+		defer test_gated_free(g)
+
+		if frame.role == .Server {
+			block: [256]u8
+			wire: Test_Receive_Wire
+			test_receive_frame(&wire, 1, FLAG_END_HEADERS, 3, block[:test_receive_request(block[:])])
+			g.admits = true
+			fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+			assert(fed.error == nil && fed.consumed == wire.n)
+			g.admits, g.asked = false, 0
+		}
+
+		if frame.last_goaway {
+			assert(connection_shutdown_begin(&g.c, barrier = false) == nil)
+			for _ in 0 ..< 8 do _ = connection_lifecycle(&g.c, 1000)
+			test_gated_events(g)
+			stats, _ := connection_shutdown_status(&g.c)
+			assert(stats.phase == .Draining && stats.last_stream_id == 3)
+		}
+
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, frame.kind, frame.flags, frame.id, payload[:frame.octets])
+		fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+		testing.expectf(t, g.asked == frame.asked, "%s: asked %d times", frame.name, g.asked)
+		waits := fed.status == .Backpressure && fed.reason == .Streams
+		testing.expectf(t, waits == (frame.asked > 0), "%s: waits is %v", frame.name, waits)
+	}
 }

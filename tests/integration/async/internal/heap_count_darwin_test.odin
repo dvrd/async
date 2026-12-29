@@ -2,6 +2,8 @@
 package async
 
 import "base:intrinsics"
+import "core:fmt"
+import "core:log"
 import "core:sync"
 import "core:net"
 import "core:sys/posix"
@@ -18,6 +20,10 @@ foreign heap_count_system {
 }
 
 HEAP_COUNT_ALLOCATE :: 2
+HEAP_COUNT_TIME_LIMIT :: 120 * time.Second
+HEAP_COUNT_IDLE_TIMEOUT :: time.Hour
+
+#assert(HEAP_COUNT_IDLE_TIMEOUT > HEAP_COUNT_TIME_LIMIT)
 
 heap_count_mutex: sync.Mutex
 heap_count_thread: posix.pthread_t
@@ -45,7 +51,12 @@ heap_count_end :: proc() -> int {
 
 @(test)
 heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	when .Address in ODIN_SANITIZER_FLAGS {
+		log.info("skipped: the address sanitizer replaces malloc, so malloc_logger sees nothing")
+		return
+	}
+
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	credentials: Pool_Credentials
 	if !pool_credentials_load(t, &credentials) {
 		return
@@ -66,6 +77,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 		run.config = {
 			tls       = Accept_TLS_Config{certificates = {credentials.store}},
 			protocols = {.HTTP1},
+			http1     = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT},
 		}
 		if !pool_server_start(t, &r, run) {
 			return
@@ -78,8 +90,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 			served := pool_client_get(&client, 200, body_bytes)
 			allocations := heap_count_end()
 			testing.expect(t, served, "200 requests served")
-			want := 0 if body_bytes <= H1_OUT_START_BYTES else 2 * 200
-			testing.expectf(t, allocations == want, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
+			testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 200 requests of %d octets", allocations, body_bytes)
 			pool_client_close(&client)
 		}
 		pool_server_stop(t, &r, run)
@@ -88,7 +99,7 @@ heap_count_h1_over_tls_keep_alive_allocates_nothing :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	long := pool_long_request()
 	defer delete(long)
 	r: Runtime
@@ -99,7 +110,7 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = transmute([]u8)string("hello")
-	run.config = {protocols = {.HTTP1}}
+	run.config = {protocols = {.HTTP1}, http1 = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT}}
 	if !pool_server_start(t, &r, run) {
 		return
 	}
@@ -127,7 +138,7 @@ heap_count_h1_long_heads_and_chunked_bodies_allocate_nothing :: proc(t: ^testing
 
 @(test)
 heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
 		return
@@ -174,7 +185,7 @@ heap_count_h1_fresh_connections_allocate_nothing :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	r: Runtime
 	if !testing.expect(t, init(&r, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil) {
 		return
@@ -183,6 +194,7 @@ heap_count_ws_echo_allocates_nothing :: proc(t: ^testing.T) {
 	run := new(Pool_Server)
 	defer free(run)
 	run.ws = true
+	run.ws_config = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT, ping_interval = WS_PING_OFF}
 	run.config = {protocols = {.HTTP1}}
 	if !pool_server_start(t, &r, run) {
 		return
@@ -215,11 +227,13 @@ HEAP_COUNT_H2C_PREFACE ::
 	"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff" +
 	"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00"
 
+HEAP_COUNT_H2C_STATUS_200 :: 0x88
+
 Heap_Count_H2c :: struct {
 	socket:   net.TCP_Socket,
 	next:     u32,
 	buffer:   [dynamic]u8,
-	statuses: [dynamic]u8,
+	answered: time.Tick,
 }
 
 heap_count_h2c_open :: proc(t: ^testing.T, c: ^Heap_Count_H2c, port: int) -> bool {
@@ -229,23 +243,39 @@ heap_count_h2c_open :: proc(t: ^testing.T, c: ^Heap_Count_H2c, port: int) -> boo
 	}
 	c.socket = socket
 	c.next = 1
+	c.answered = time.tick_now()
 	_, error := net.send_tcp(socket, transmute([]u8)string(HEAP_COUNT_H2C_PREFACE))
-	return error == nil
+	return testing.expectf(t, error == nil, "the preface was not sent: %v", error)
 }
 
 heap_count_h2c_close :: proc(c: ^Heap_Count_H2c) {
 	net.close(c.socket)
 	delete(c.buffer)
-	delete(c.statuses)
 }
 
-heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []u8) -> bool {
+heap_count_h2c_u32 :: proc(b: []u8) -> u32 {
+	return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
+}
+
+heap_count_h2c_ending :: proc(type: u8, stream: u32, payload: []u8) -> string {
+	switch {
+	case type == 3 && len(payload) == 4:
+		return fmt.tprintf("RST_STREAM on stream %d with error code %d", stream, heap_count_h2c_u32(payload))
+	case type == 7 && len(payload) >= 8:
+		last := heap_count_h2c_u32(payload[:4]) & 0x7fffffff
+		return fmt.tprintf("GOAWAY with last stream %d, error code %d and debug data %q", last, heap_count_h2c_u32(payload[4:8]), string(payload[8:]))
+	}
+	return fmt.tprintf("a frame of type %d on stream %d with the payload %x", type, stream, payload)
+}
+
+heap_count_h2c_requests :: proc(t: ^testing.T, c: ^Heap_Count_H2c, count, batch: int, block: []u8) -> bool {
 	frames: [dynamic]u8
 	defer delete(frames)
 	done := 0
 	for done < count {
 		clear(&frames)
 		sent := min(batch, count - done)
+		first := c.next
 		for _ in 0 ..< sent {
 			length := len(block)
 			id := c.next
@@ -254,15 +284,31 @@ heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []
 			append(&frames, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
 			append(&frames, ..block)
 		}
+		last := c.next - 2
+		quiet := time.tick_since(c.answered)
 		if _, error := net.send_tcp(c.socket, frames[:]); error != nil {
-			return false
+			return testing.expectf(t, false, "streams %d to %d were not sent after %v of quiet: %v", first, last, quiet, error)
 		}
+		asked := time.tick_now()
 		ended := 0
 		for ended < sent {
 			chunk: [16384]u8
+			reading := time.tick_now()
 			n, error := net.recv_tcp(c.socket, chunk[:])
 			if error != nil || n <= 0 {
-				return false
+				return testing.expectf(
+					t,
+					false,
+					"a read ended after %v with %d octets and %v: %d of streams %d to %d were answered %v after they were sent; the connection had been quiet for %v before them",
+					time.tick_since(reading),
+					n,
+					error,
+					ended,
+					first,
+					last,
+					time.tick_since(asked),
+					quiet,
+				)
 			}
 			append(&c.buffer, ..chunk[:n])
 			at := 0
@@ -272,21 +318,33 @@ heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []
 				if at + 9 + length > len(c.buffer) {
 					break
 				}
+				stream := heap_count_h2c_u32(b[5:9])
+				payload := b[9:9 + length]
 				switch b[3] {
 				case 0, 1:
-					if b[3] == 1 && length > 0 {
-						append(&c.statuses, b[9])
+					if b[3] == 1 && (length == 0 || payload[0] != HEAP_COUNT_H2C_STATUS_200) {
+						return testing.expectf(t, false, "stream %d was answered with the header block %x, not with status 200", stream, payload)
 					}
 					if b[4] & 1 != 0 {
 						ended += 1
 					}
 				case 3, 7:
-					return false
+					return testing.expectf(
+						t,
+						false,
+						"%s: %d of streams %d to %d were answered %v after they were sent; the connection had been quiet for %v before them",
+						heap_count_h2c_ending(b[3], stream, payload),
+						ended,
+						first,
+						last,
+						time.tick_since(asked),
+						quiet,
+					)
 				case 4:
 					if b[4] & 1 == 0 {
 						ack := "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
 						if _, failed := net.send_tcp(c.socket, transmute([]u8)ack); failed != nil {
-							return false
+							return testing.expectf(t, false, "the SETTINGS acknowledgement was not sent: %v", failed)
 						}
 					}
 				}
@@ -294,6 +352,7 @@ heap_count_h2c_requests :: proc(c: ^Heap_Count_H2c, count, batch: int, block: []
 			}
 			remove_range(&c.buffer, 0, at)
 		}
+		c.answered = time.tick_now()
 		done += sent
 	}
 	return true
@@ -308,7 +367,7 @@ heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, se
 	run := new(Pool_Server)
 	defer free(run)
 	run.body = body
-	run.config = {protocols = {.HTTP2}}
+	run.config = {protocols = {.HTTP2}, http2 = {idle_timeout = HEAP_COUNT_IDLE_TIMEOUT}}
 	if !pool_server_start(t, &r, run) {
 		return
 	}
@@ -319,16 +378,16 @@ heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, se
 	}
 	defer heap_count_h2c_close(&c)
 	block := []u8{0x82, 0x86, 0x84, 0x41, 0x01, 'a', 0x0f, 0x2b, 0x01, 'h'}
-	testing.expect(t, heap_count_h2c_requests(&c, 256, 16, block), "the warm-up fills the tables")
+	testing.expect(t, heap_count_h2c_requests(t, &c, 256, 64, block), "the warm-up fills the tables")
 	heap_count_begin(run.worker)
-	served = heap_count_h2c_requests(&c, 320, 16, block)
+	served = heap_count_h2c_requests(t, &c, 320, 16, block)
 	allocations = heap_count_end()
 	return
 }
 
 @(test)
 heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	allocations, served := heap_count_h2c_serve(t, transmute([]u8)string("hello"))
 	testing.expect(t, served, "320 requests served")
 	testing.expectf(t, allocations == 0, "%d heap allocations on the worker for 320 requests", allocations)
@@ -336,7 +395,7 @@ heap_count_h2c_requests_allocate_nothing_once_warm :: proc(t: ^testing.T) {
 
 @(test)
 heap_count_h2c_16k_answers_allocate_nothing_once_warm :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, HEAP_COUNT_TIME_LIMIT)
 	body := make([]u8, 16 * 1024)
 	defer delete(body)
 	allocations, served := heap_count_h2c_serve(t, body)

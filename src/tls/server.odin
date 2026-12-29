@@ -272,12 +272,13 @@ Server_Handshake_Status :: enum {
 }
 
 Server_Handshake_Config :: struct {
-	max_client_hello_bytes: int,
-	max_extensions:         int,
-	client_auth:            ^Client_Auth_Config,
-	tickets:                ^Server_Ticket_Config,
-	offer:                  Server_Offer,
-	curve_preferences:      []ecdh.Curve,
+	max_client_hello_bytes:       int,
+	max_extensions:               int,
+	client_auth:                  ^Client_Auth_Config,
+	tickets:                      ^Server_Ticket_Config,
+	offer:                        Server_Offer,
+	curve_preferences:            []ecdh.Curve,
+	max_client_certificate_bytes: int,
 }
 
 SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
@@ -287,6 +288,7 @@ SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
 	nil,
 	.Compatible,
 	nil,
+	MAX_CERTIFICATE_MESSAGE_SIZE,
 }
 
 Server_Handshake_Peer_Parameters :: struct {
@@ -503,18 +505,25 @@ engine_server_handshake_init :: proc(
 		return .Invalid_State
 	}
 
-	if !server_ticket_config_valid(config.tickets) { return .Invalid_Config }
-	if !client_auth_config_valid(config.client_auth) { return .Invalid_Config }
+	if !server_handshake_config_valid(config) { return .Invalid_Config }
 	if allocator.procedure == nil { return .Invalid_Config }
-	if config.max_client_hello_bytes < 45 { return .Invalid_Config }
-	if config.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE { return .Invalid_Config }
-	if config.max_extensions < 1 { return .Invalid_Config }
-	if config.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return .Invalid_Config }
 
 	owner._self = owner
 	owner._allocator, owner._config, owner._phase = allocator, config, .Client_Hello
 	transcript_init(&owner._transcript)
 	return nil
+}
+
+server_handshake_config_valid :: proc(config: Server_Handshake_Config) -> bool {
+	if !server_ticket_config_valid(config.tickets) { return false }
+	if !client_auth_config_valid(config.client_auth) { return false }
+	if config.max_client_hello_bytes < 45 { return false }
+	if config.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE { return false }
+	if config.max_extensions < 1 { return false }
+	if config.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return false }
+	if config.max_client_certificate_bytes < 8 { return false }
+
+	return config.max_client_certificate_bytes <= MAX_CERTIFICATE_MESSAGE_SIZE
 }
 
 server_handshake_valid :: proc(owner: ^Server_Handshake) -> bool {
@@ -2777,7 +2786,7 @@ server_client_auth_feed :: proc(
 		if owner._message_size == 0 {
 			size := 4 + authentication_u24(owner._header[:], 1)
 			cap :=
-				MAX_CERTIFICATE_MESSAGE_SIZE if auth.stage == .Certificate else
+				owner._config.max_client_certificate_bytes if auth.stage == .Certificate else
 				SERVER_HANDSHAKE_OUTPUT_CAP
 
 			if size < 8 {
@@ -3048,13 +3057,12 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 			   actual_age <= max_age &&
 			   abs(actual_age - reported_age) <= 10000 &&
 			   early.compatible(opened.early_context[:opened.early_context_len], early.profile) &&
-			   anti_replay_reserve(
-				   early.replay,
-				   ticket_hash(ticket),
+			   server_early_data_admit(
+				   early,
+				   ticket,
 				   opened.issued + i64(early.max_age / time.Second) + 11,
 				   sec,
-			   ) ==
-				   .None {
+			   ) {
 				state.early_accepted = true
 				early_psk: Session
 				early_psk.usable = true

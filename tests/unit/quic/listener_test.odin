@@ -135,6 +135,68 @@ listener_table_grows_to_capacity_and_reuses_slots :: proc(t: ^testing.T) {
 }
 
 @(test)
+listener_pressure_counts_its_own_table_and_what_the_host_holds :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 4
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns: [4]Server_Conn
+	host := false
+
+	testing.expect(t, !listener_pressed(&s), "an empty table without a host")
+	s.hooks.user = &host
+	s.hooks.pressed = proc(user: rawptr) -> bool {
+		return (cast(^bool)user)^
+	}
+	testing.expect(t, !listener_pressed(&s), "the host has room")
+	host = true
+	testing.expect(t, listener_pressed(&s), "the host ran short with the listener's table empty")
+	host = false
+
+	for &c, i in conns[:3] {
+		c.scid[0] = u8(i + 1)
+		listener_test_place(&s, &c)
+		testing.expect_value(t, listener_pressed(&s), i == 2)
+	}
+
+	conns[0].validated = true
+	listener_slot_update(&s, 0)
+	testing.expect(t, !listener_pressed(&s), "one of the three proved its address")
+	conns[3].scid[0], conns[3].validated = 4, true
+	listener_test_place(&s, &conns[3])
+	testing.expect(t, listener_pressed(&s), "a full table")
+}
+
+@(test)
+listener_retry_above_yields_to_a_pressed_host :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	conns: [2]Server_Conn
+	host := false
+
+	testing.expect(t, !listener_below_retry(&s), "zero asks everyone")
+	s.retry_above = 2
+	testing.expect(t, listener_below_retry(&s), "below the host's threshold")
+	s.hooks.user = &host
+	s.hooks.pressed = proc(user: rawptr) -> bool {
+		return (cast(^bool)user)^
+	}
+	testing.expect(t, listener_below_retry(&s), "the host has room")
+	host = true
+	testing.expect(t, !listener_below_retry(&s), "the host ran short below the threshold")
+	host = false
+
+	for &c, i in conns {
+		c.scid[0] = u8(i + 1)
+		listener_test_place(&s, &c)
+	}
+
+	testing.expect(t, !listener_below_retry(&s), "at the threshold")
+}
+
+@(test)
 listener_classes_order_eviction :: proc(t: ^testing.T) {
 	s: Listener
 	listener_table_init(&s)
@@ -1084,6 +1146,87 @@ listener_eviction_ages_survive_a_wall_clock_step :: proc(t: ^testing.T) {
 }
 
 @(test)
+listener_step_counts_an_ipv6_prefix_as_one_address :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 8
+	s.max_per_address = 2
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	probe := Admit_Probe { conns = make([]Server_Conn, 8) }
+	defer delete(probe.conns)
+	admit_listener(&s, &probe)
+	first := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}, 1000}
+	second := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 2}, 1000}
+	third := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 9, 9, 9, 9}, 1000}
+	elsewhere := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}, 1000}
+	packet: [1200]u8
+
+	step :: proc(s: ^Listener, from: net.Endpoint, dcid: u8, packet: []u8) {
+		admit_probe.from = from
+		fed_datagram = admit_initial(packet, dcid)
+		_, _, _ = listener_step_once(s, true)
+	}
+
+	step(&s, first, 1, packet[:])
+	step(&s, second, 2, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 2)
+	testing.expect_value(t, listener_address_count(&s, first), 2)
+	testing.expect_value(t, listener_address_count(&s, third), 2)
+	step(&s, third, 3, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 2)
+	testing.expect_value(t, s.refused_address, u64(1))
+
+	testing.expect_value(t, listener_address_count(&s, elsewhere), 0)
+	step(&s, elsewhere, 4, packet[:])
+	testing.expect_value(t, listener_occupied(&s), 3)
+	testing.expect_value(t, listener_address_count(&s, elsewhere), 1)
+	testing.expect_value(t, s.refused_address, u64(1))
+}
+
+@(test)
+listener_address_victim_is_any_unvalidated_slot_of_the_ipv6_prefix :: proc(t: ^testing.T) {
+	s: Listener
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	spoofed := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 1}, 1000}
+	proven := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, 2}, 1000}
+	elsewhere := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}, 1000}
+	conn: Server_Conn
+	conn.scid[0] = 1
+	conn.have_peer = true
+	conn.peer = spoofed
+	at := listener_test_place(&s, &conn)
+	testing.expect_value(t, listener_address_victim(&s, proven), at)
+	testing.expect_value(t, listener_address_victim(&s, elsewhere), -1)
+}
+
+@(test)
+listener_refusal_budgets_an_ipv6_prefix_as_one_address :: proc(t: ^testing.T) {
+	s: Listener
+	start :: i64(1_000_000)
+
+	for i in 0 ..< LISTENER_ADDRESS_REFUSAL_BURST {
+		from := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 0, 0, 0, u16be(i + 1)}, 1000}
+		testing.expect(t, listener_refusal_take(&s, from, start))
+	}
+
+	late := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 2, 7, 7, 7, 7}, 1000}
+	testing.expect(t, !listener_refusal_take(&s, late, start))
+	testing.expect(t, !s.refusal_addresses[1].used)
+	elsewhere := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1}, 1000}
+	testing.expect(t, listener_refusal_take(&s, elsewhere, start))
+	v4 := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	neighbour := net.Endpoint{net.IP4_Address{10, 0, 0, 2}, 1000}
+
+	for _ in 0 ..< LISTENER_ADDRESS_REFUSAL_BURST {
+		testing.expect(t, listener_refusal_take(&s, v4, start))
+	}
+
+	testing.expect(t, !listener_refusal_take(&s, v4, start))
+	testing.expect(t, listener_refusal_take(&s, neighbour, start))
+}
+
+@(test)
 listener_step_refuses_a_newcomer_whose_address_cannot_be_counted :: proc(t: ^testing.T) {
 	s: Listener
 	s.max_connections = 8
@@ -1214,16 +1357,19 @@ turn_clocks_read_lazily_and_anchor_the_wall :: proc(t: ^testing.T) {
 	testing.expect(t, !turn_stale, "a stale read left")
 	testing.expect(t, turn_clock_wall() == wall, "the wall clock moved within the turn")
 
-	anchor_tick, anchor_wall := turn_anchor_tick, turn_anchor_wall
+	turn_anchor_tick = {}
+	defer turn_anchor_tick = {}
 	_, _ = turn_begin()
-	since := time.tick_diff(anchor_tick, turn_tick)
-	testing.expect(t, since < TURN_WALL_ANCHOR)
-	testing.expect_value(t, turn_wall, time.time_add(anchor_wall, since))
-
-	turn_anchor_tick = time.tick_add(turn_anchor_tick, -2 * TURN_WALL_ANCHOR)
-	_, _ = turn_begin()
-	testing.expect(t, turn_anchor_tick == turn_tick, "the wall clock was not read again")
+	testing.expect(t, turn_anchor_tick == turn_tick, "a turn without an anchor took none")
 	testing.expect(t, turn_wall == turn_anchor_wall)
+
+	anchor_tick, anchor_wall := turn_anchor_tick, turn_anchor_wall
+	last := TURN_WALL_ANCHOR - 1
+	testing.expect_value(t, turn_wall_at(time.tick_add(anchor_tick, last)), time.time_add(anchor_wall, last))
+	testing.expect(t, turn_anchor_tick == anchor_tick, "the wall clock was read again too early")
+	late := time.tick_add(anchor_tick, TURN_WALL_ANCHOR)
+	testing.expect(t, turn_wall_at(late) == turn_anchor_wall)
+	testing.expect(t, turn_anchor_tick == late, "the wall clock was not read again")
 }
 
 @(test)

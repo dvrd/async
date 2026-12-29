@@ -188,9 +188,13 @@ Budget_Binding_Config :: budget.Config
 Budget_Block_Pool :: budget.Block_Pool
 Budget_Block_Pool_Stats :: budget.Block_Pool_Stats
 BUDGET_BLOCK_ALIGNMENT :: budget.BLOCK_ALIGNMENT
+Budget_Arena_Piece :: budget.Arena_Piece
+Budget_Arena_Pieces :: budget.Arena_Pieces
+Budget_Block_Tally :: budget.Block_Tally
 Budget_Block_Waiter :: budget.Block_Waiter
 Budget_Arena :: budget.Arena
 Budget_Arena_Guard :: budget.Arena_Guard
+Budget_Arena_Mark :: budget.Arena_Mark
 Budget_Stats :: budget.Stats
 Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate
@@ -305,7 +309,7 @@ H3_Connect_IO_Status :: http3_api.Connect_IO_Status
 H3_Connect_Stream :: http3_api.Connect_Stream
 H3_Duplex_Status :: http3_api.Duplex_Status
 H3_Field :: http3_api.Field
-H3_Held_Block :: http3_api.Held_Block
+H3_Held_Memory :: http3_api.Held_Memory
 H3_Live_Config :: http3_api.Live_Config
 H3_Response_Status :: http3_api.Response_Status
 H3_Server_Request :: http3_api.Server_Request
@@ -316,7 +320,7 @@ H3_Upload_Status :: http3_api.Upload_Status
 QUIC_Retry_Tokens :: quic_api.Retry_Tokens
 QUIC_Handshake_Admission :: quic_api.Handshake_Admission
 QUIC_Stream_Store :: quic_api.Stream_Store
-QUIC_STREAM_FLOOR_BLOCKS :: quic_api.STREAM_FLOOR_BLOCKS
+QUIC_STREAM_STORE_SHARE :: quic_api.STREAM_STORE_SHARE
 QUIC_Retry_Token_Error :: quic_api.Retry_Token_Error
 quic_retry_tokens_init :: quic_api.retry_tokens_init
 quic_retry_tokens_rotate :: quic_api.retry_tokens_rotate

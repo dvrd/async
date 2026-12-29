@@ -929,6 +929,7 @@ H2C_Refuse_Once :: struct {
 	procedure: string,
 	size:      int,
 	refusals:  int,
+	refused:   int,
 }
 
 h2c_refuse_once :: proc(
@@ -944,8 +945,10 @@ h2c_refuse_once :: proc(
 ) {
 	state := cast(^H2C_Refuse_Once)data
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
-		if size == state.size && loc.procedure == state.procedure && state.refusals > 0 {
+		sized := state.size == 0 || size == state.size
+		if sized && loc.procedure == state.procedure && state.refusals > 0 {
 			state.refusals -= 1
+			state.refused += 1
 			return nil, .Out_Of_Memory
 		}
 	}
@@ -1010,6 +1013,57 @@ h2_tunnel_open_that_fails_after_its_stream_opened_releases_the_exchange :: proc(
 	testing.expect_value(t, refuse.refusals, 0)
 	testing.expectf(t, s.refused.error == nil, "the next tunnel: %v", s.refused.error)
 	testing.expect_value(t, s.refused.status, 404)
+	free(client, runtime.heap_allocator())
+}
+
+H2C_Body_Oom :: struct {
+	refuse:        H2C_Refuse_Once,
+	first, second: H2C_Fetch,
+	resumes:       int,
+}
+
+h2c_body_oom_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Body_Oom)h.user
+	if !s.first.done {
+		done := h2c_fetch_step(h, &s.first)
+		s.refuse.refusals = 0 if done else max(int)
+		s.resumes = h.resumes
+		if !done {
+			return false
+		}
+	}
+
+	return h2c_fetch_step(h, &s.second)
+}
+
+@(test)
+h2_a_response_body_without_memory_fails_its_exchange_alone :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	url := fmt.tprintf("http://localhost:%d/hello", app.port)
+	s := H2C_Body_Oom {
+		refuse = {procedure = "allocate_pinned"},
+	}
+	h2c_fetch_init(&s.first, .GET, url)
+	h2c_fetch_init(&s.second, .GET, url)
+	client := new(H2C, runtime.heap_allocator())
+	config := async.H2_Client_Config {
+		allocator = {procedure = h2c_refuse_once, data = &s.refuse},
+	}
+	h2c_run(t, &r, client, app.port, config, h2c_body_oom_step, &s)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, s.first.error, mem.Allocator_Error.Out_Of_Memory)
+	testing.expectf(t, s.refuse.refused == 1, "%d allocations were refused", s.refuse.refused)
+	testing.expectf(t, s.resumes < 100, "the client ran %d times for one response", s.resumes)
+	testing.expect_value(t, s.second.status, 200)
+	testing.expectf(t, len(s.second.body) > 0, "the next response: %v", s.second.error)
+	h2c_fetch_free(&s.first)
+	h2c_fetch_free(&s.second)
 	free(client, runtime.heap_allocator())
 }
 

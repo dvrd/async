@@ -46,6 +46,9 @@ hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
 	empty: Table
 	testing.expect_value(t, table_init(&empty, 0, {}), nil)
 	defer table_destroy(&empty)
+	block := Encoder_Block {
+		table = &empty,
+	}
 	values := [?]string{"", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206", "304", "400", "404", "500", "gzip, deflate", "gzip", "x"}
 
 	for row in HPACK_STATIC_TABLE {
@@ -58,7 +61,7 @@ hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
 					value = value,
 				}
 				want_full, want_name := find_reference(&empty, field)
-				got_full, got_name := encoder_find(&empty, field)
+				got_full, got_name := encoder_find(&block, field)
 				testing.expectf(
 					t,
 					want_full == got_full && want_name == got_name,
@@ -626,6 +629,22 @@ hpack_table_state :: proc(t: ^testing.T) {
 	table_test_arena_and_maximum(t)
 	table_test_reentrant_physical_destroy(t)
 	table_test_unpublished_grants(t)
+}
+
+@(test)
+grown_sizes_leave_room_beside_them_in_a_page :: proc(t: ^testing.T) {
+	for sample in ([][3]int{
+		{TABLE_INITIAL_BYTES, 1, 256},
+		{TABLE_INITIAL_BYTES, 256, 256},
+		{TABLE_INITIAL_BYTES, 257, 768},
+		{TABLE_INITIAL_BYTES, 769, 1792},
+		{TABLE_INITIAL_BYTES, 1793, 3840},
+		{STAGE_INITIAL, 513, 1536},
+		{STAGE_INITIAL, 1537, 3584},
+		{STAGE_INITIAL, 3585, 7680},
+	}) {
+		testing.expect_value(t, grown_size(sample[0], sample[1]), sample[2])
+	}
 }
 
 Ring_Model :: struct {

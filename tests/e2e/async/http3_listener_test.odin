@@ -338,6 +338,9 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 					append(&q.body, ..buffer[:n])
 					continue
 				}
+				if error == .Pending {
+					return .Waiting
+				}
 				if error != .EOF {
 					return .Done
 				}

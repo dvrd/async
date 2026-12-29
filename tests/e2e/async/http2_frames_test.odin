@@ -365,6 +365,7 @@ h2f_transfer :: proc(
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
+		memory_limit = US_LARGE_ANSWERS_MEMORY,
 		protocols = {.HTTP2},
 		http2     = {
 			max_request_body_bytes = http.MAX_BODY_SIZE,

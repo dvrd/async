@@ -9,11 +9,11 @@ import "core:time"
 h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer assert(tls.certificate_destroy(identity) == nil)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	releases := 0
-	s.config = {
+	s.config^ = {
 		endpoint = {net.IP4_Loopback, 0},
 		get_certificate = h3_test_get_certificate,
 		get_certificate_user = identity,
@@ -42,8 +42,8 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 	bad[len(bad) - 1] ~= 1
 	live_ingest(s, bad[:])
 	testing.expect(t, s.idle.last_activity == before && !s.dead)
-	_ = live_in_stream(s, 0)
-	live_slot(s, 0).dispatched = true
+	request := live_slot_claim(s, 0)
+	request.dispatched = true
 	s.idle.last_activity = transport_now() - 40000
 	testing.expect(t, !live_timing_tick(s) && s.dead && !s.have_socket && releases == 1)
 	live_close(s)
@@ -94,8 +94,9 @@ h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: 
 	assert(listener_step(listener))
 	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && live_of(listener.peers[0]) == s)
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	memory: [3][64]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, memory[0][:], memory[1][:], memory[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, memory[0][:], memory[1][:], memory[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	_, ie := quic.handshake_install_initial(&h, original)
 	assert(ie == .None)

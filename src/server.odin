@@ -8,7 +8,6 @@ import "core:sys/posix"
 import "core:time"
 import "budget"
 import http_api "http"
-import owned_api "owned"
 import rt "runtime"
 import tls_api "tls"
 
@@ -48,10 +47,18 @@ SERVER_ENCODERS_OFF :: -1
 
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
+SERVER_HANDSHAKE_STEPS :: 16
+
+SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT :: 2 * time.Second
+
+SERVER_HANDSHAKE_SCALE_FROM :: 50
+
+SERVER_HANDSHAKE_SWEEP :: 100 * time.Millisecond
+
 SERVER_RECORD_EVICT_QUIET :: time.Second
 
 SERVER_DEFAULT_RECORD_MIN_RATE :: 500
-SERVER_RECORD_EVICT_BATCH :: 16
+SERVER_RECORD_EVICT_BATCH :: 16 * TLS_UNIT_RECORDS
 SERVER_RECORD_TEND :: 50 * time.Millisecond
 
 SERVER_DEFAULT_RECORD_WAIT_TIMEOUT :: 10 * time.Second
@@ -67,6 +74,7 @@ Server_Config :: struct {
 	max_connections:   int,
 	max_connections_per_address: int,
 	max_handshakes:      int,
+	min_handshake_timeout: time.Duration,
 	max_encoders:        int,
 	record_wait_timeout: time.Duration,
 	record_min_rate:     int,
@@ -100,8 +108,6 @@ Server_Request :: struct {
 	_exchange: ^Exchange_Body,
 	_ws:       ^WS_Session,
 	_ws_end:   WS_Close,
-	_answer:   Exchange_Body,
-	_owned:    bool,
 	_inline:   bool,
 	_answered: bool,
 	_finished: bool,
@@ -141,8 +147,9 @@ Server :: struct {
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
 	_handshakes:  int,
+	_handshake_swept: time.Tick,
+	_handshake_cuts:  int,
 	_orphans:     int,
-	_h2_heap_bytes: int,
 	_held:        bool,
 	_parked:      net.TCP_Socket,
 	_parked_on:   bool,
@@ -215,13 +222,16 @@ Server_Connection :: struct {
 	waited:       bool,
 	waited_since: time.Tick,
 	hello:     bool,
+	awaiting:       bool,
+	awaiting_since: time.Tick,
+	awaited:        time.Duration,
 	_load:     Load_Source,
-	_heap:     Budget_Slot_Heap,
 	_records:  TLS_Record_Source,
-	unit_parked_at:  i64,
-	unit_parked_for: i64,
-	unit_moved:      i64,
-	unit_moved_from: int,
+	unit_records:   int,
+	unit_moved:     int,
+	unit_confirmed: int,
+	unit_credit:    i64,
+	unit_until:     i64,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -319,7 +329,6 @@ server_begin :: proc(
 
 	shape := server_memory_shape(settings, workers)
 	s._plan = server_memory_plan(s._config.memory_limit, shape)
-	s._h2_heap_bytes = server_connection_heap_bytes(shape)
 
 	if s._plan.shortfall_bytes > 0 {
 		s^ = {}
@@ -392,6 +401,8 @@ server_begin :: proc(
 		h3.allocator = load_allocator(&s._load)
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
+		h3.handshake_limit = server_h3_handshake_limit
+		h3.handshake_pressed = server_h3_handshake_pressed
 		h3.handshake_user = s
 		h3.request_pools = &s._h3_requests
 		h3.record_blocks = &s._blocks
@@ -427,7 +438,7 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 		server_drain(s)
 	}
 
-	server_records_tend(s)
+	result = server_combine(result, server_records_tend(s))
 
 	if !sync.atomic_load(&s._draining) && s._listening {
 		result = server_combine(result, server_accept(s))
@@ -625,11 +636,20 @@ server_quic_port :: proc(s: ^Server) -> int {
 }
 
 server_h3_stats :: proc(s: ^Server) -> H3_Server_Stats {
-	if !server_valid(s) {
+	if s == nil || !any_thread_enter(&s._gate) {
 		return {}
 	}
 
-	return s._h3_stats
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
+		return {}
+	}
+
+	stats := h3_server_stats(&s._h3)
+	stats.receive_buffer_wanted = s._h3_stats.receive_buffer_wanted
+	stats.receive_buffer_granted = s._h3_stats.receive_buffer_granted
+
+	return stats
 }
 
 request_protocol :: proc(r: ^Server_Request) -> Protocol {
@@ -872,9 +892,9 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	case Server_H1:
 		return h1_request_allocator(via.connection)
 	case Server_H2:
-		return via.request.allocator
+		return h2_request_allocator(via.request)
 	case Server_H3:
-		return via.request.allocator
+		return h3_request_allocator(via.request)
 	}
 
 	return {}
@@ -991,7 +1011,7 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	case Server_H2:
 		return h2_request_body_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
-		return {}
+		return h3_request_body_min_rate(via.listener, via.request.id, rate)
 	}
 
 	return .Not_Initialized
@@ -1167,7 +1187,7 @@ response_bytes :: proc(
 		return .Not_Initialized
 	}
 
-	if r._owned || r._answered || r._exchange != nil {
+	if r._answered || r._exchange != nil {
 		return .Wrong_Phase
 	}
 
@@ -1175,68 +1195,22 @@ response_bytes :: proc(
 		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 
-	if via, h1 := r._via.(Server_H1); h1 {
-		fitted, error := h1_respond_bytes(via.connection, status, headers, body)
+	error := Error(.Not_Initialized)
 
-		if error != nil {
-			return error
-		}
-
-		if fitted {
-			r._answered, r._inline = true, true
-			return {}
-		}
+	switch via in r._via {
+	case Server_H1:
+		error = h1_respond_bytes(via.connection, status, headers, body)
+	case Server_H2:
+		error = h2_respond_bytes(via.server, via.request.id, status, body, headers)
+	case Server_H3:
+		error = h3_respond_bytes(via.listener, via.request.id, status, body, headers)
 	}
 
-	if via, h2 := r._via.(Server_H2); h2 {
-		fitted, error := h2_respond_bytes(via.server, via.request.id, status, body, headers)
-
-		if error != nil {
-			return error
-		}
-
-		if fitted {
-			r._answered, r._inline = true, true
-			return {}
-		}
-	}
-
-	if via, h3 := r._via.(Server_H3); h3 {
-		if error := h3_respond_bytes(via.listener, via.request.id, status, body, headers);
-		   error != nil {
-			return error
-		}
-
+	if error == nil {
 		r._answered, r._inline = true, true
-		return {}
 	}
 
-	config: Exchange_Config
-	if len(body) > 0 {
-		config.chunk_capacity = 1
-		config.max_retained_bytes = len(body)
-		config.max_response_body_bytes = i64(len(body))
-	}
-
-	x := &r._answer
-
-	if error := response_exchange_init(w, x, config); error != nil {
-		return error
-	}
-
-	if error := server_answer_fill(r, x, status, body, headers); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	if error := response_send(w, x); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	r._owned = true
-
-	return {}
+	return error
 }
 
 response_text :: proc(
@@ -1246,58 +1220,6 @@ response_text :: proc(
 	headers: []HTTP_Header = nil,
 ) -> Error {
 	return response_bytes(w, status, transmute([]u8)text, headers)
-}
-
-server_answer_fill :: proc(
-	r: ^Server_Request,
-	x: ^Exchange_Body,
-	status: HTTP_Status,
-	body: []u8,
-	headers: []HTTP_Header,
-) -> Error {
-	head := HTTP_Response_Head {
-		status         = status,
-		headers        = headers,
-		content_length = i64(len(body)),
-	}
-
-	if error := exchange_respond(x, head); error != nil {
-		return server_exchange_error(error)
-	}
-
-	method := "HEAD" if request_method_text(r) == "HEAD" else "GET"
-
-	if len(body) > 0 && http_api.response_body_allowed(status, method) {
-		allocator := request_storage_allocator(r)
-		storage, allocation := budget.allocate_pinned(allocator, len(body))
-
-		if allocation != nil {
-			return budget_allocator_failure(allocation)
-		}
-
-		copy(storage, body)
-		chunk, taken := owned_api.take_slice(&storage, allocator)
-
-		if taken != nil {
-			mem.free_bytes(storage, allocator)
-			return internal_fault()
-		}
-
-		if submitted := exchange_submit(x, &chunk); submitted != .Accepted {
-			owned_api.destroy(&chunk)
-			if submitted == .Budget_Rejected {
-				return .Capacity
-			}
-
-			return internal_fault()
-		}
-	}
-
-	if error := exchange_finish(x); error != nil {
-		return server_exchange_error(error)
-	}
-
-	return {}
 }
 
 response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
@@ -1383,32 +1305,8 @@ ws_accept :: proc(
 
 server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	refusal := answer
-	r := &w._request
-	x := &r._answer
 
-	if initialised := response_exchange_init(w, x); initialised != nil {
-		return initialised
-	}
-
-	head := HTTP_Response_Head {
-		status         = refusal.status,
-		headers        = refusal.headers[:refusal.header_count],
-		content_length = 0,
-	}
-
-	if exchange_respond(x, head) != nil || exchange_finish(x) != nil {
-		exchange_destroy(x)
-		return internal_fault()
-	}
-
-	if error := response_send(w, x); error != nil {
-		exchange_destroy(x)
-		return error
-	}
-
-	r._owned = true
-
-	return {}
+	return response_bytes(w, refusal.status, nil, refusal.headers[:refusal.header_count])
 }
 
 server_valid :: proc(s: ^Server) -> bool {
@@ -1428,6 +1326,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	if result.max_handshakes == 0 {
 		result.max_handshakes = SERVER_DEFAULT_HANDSHAKES
+	}
+
+	if result.min_handshake_timeout == 0 {
+		result.min_handshake_timeout = SERVER_DEFAULT_MIN_HANDSHAKE_TIMEOUT
 	}
 
 	if result.max_encoders == 0 {
@@ -1470,7 +1372,15 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if .HTTP3 in result.protocols && !h3_window_valid(result.http3) {
+		return result, false
+	}
+
 	if result.max_handshakes < 0 && result.max_handshakes != SERVER_HANDSHAKES_OFF {
+		return result, false
+	}
+
+	if result.min_handshake_timeout < 0 {
 		return result, false
 	}
 
@@ -1544,6 +1454,8 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	if config.http3.handshake_admit != nil { return result, false }
 	if config.http3.handshake_release != nil { return result, false }
+	if config.http3.handshake_limit != nil { return result, false }
+	if config.http3.handshake_pressed != nil { return result, false }
 	if config.http3.handshake_user != nil { return result, false }
 	if config.http3.request_pools != nil { return result, false }
 	if config.http3.record_blocks != nil { return result, false }
@@ -1710,7 +1622,7 @@ server_accept_slot :: proc(s: ^Server) -> bool {
 
 	waiter := &s._slot_waiter
 
-	if budget.block_pool_ready(pool, 1) || !budget.block_pool_wait(pool, waiter, 1) {
+	if budget.block_pool_reach(pool) > 0 || !budget.block_pool_wait(pool, waiter, 1) {
 		budget.block_pool_wait_end(pool, waiter)
 		return true
 	}
@@ -1736,13 +1648,19 @@ server_close_parked :: proc(s: ^Server) {
 }
 
 SERVER_SEND_BUFFER :: 512 * 1024
+SERVER_UNSENT_BYTES :: 16 * 1024
 
 server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+	_ = rt.socket_limit_unsent(socket, SERVER_UNSENT_BYTES)
 }
 
+SERVER_LOAD_H3_RETRY :: 91
+SERVER_LOAD_H3_STOP :: 94
 SERVER_LOAD_SHED :: 95
 SERVER_LOAD_STOP :: 98
+#assert(SERVER_LOAD_H3_RETRY < SERVER_LOAD_H3_STOP && SERVER_LOAD_H3_STOP < SERVER_LOAD_SHED)
+#assert(SERVER_LOAD_SHED < SERVER_LOAD_STOP)
 SERVER_LOAD_SHED_BATCH :: 2
 
 server_accounted_bytes :: proc(s: ^Server) -> i64 {
@@ -1757,6 +1675,14 @@ server_accounted_bytes :: proc(s: ^Server) -> i64 {
 	}
 
 	return n
+}
+
+server_committed_bytes :: proc(s: ^Server) -> i64 {
+	waiting := s._region.reserved_bytes - s._region.prefaulted_bytes
+	waiting -= budget.block_demand_held(&s._records_pools.connection.overflow.demand)
+	waiting -= budget.block_demand_held(&s._h3_requests.connections.overflow.demand)
+	assert(waiting >= 0)
+	return server_accounted_bytes(s) + waiting
 }
 
 server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
@@ -1780,7 +1706,12 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	case .Serve_H2:
 		h := conn.h2
 
-		return h._self == h && !sync.atomic_load(&h._shutdown) && !h2_server_any_request(h)
+		return(
+			h._self == h &&
+			!sync.atomic_load(&h._shutdown) &&
+			!h2_server_any_request(h) &&
+			!h._driver.request_waits \
+		)
 	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
 	}
 
@@ -1861,8 +1792,9 @@ server_load_admit :: proc(s: ^Server) -> bool {
 server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	s := cast(^Server)user
 	assert(s != nil)
+	used := server_committed_bytes(s)
 
-	if !server_load_admit(s) {
+	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_STOP) {
 		return .Refused
 	}
 
@@ -1873,22 +1805,66 @@ server_h3_handshake_admit :: proc(user: rawptr) -> QUIC_Handshake_Admission {
 	}
 
 	sync.lock(&s._mutex)
-	defer sync.unlock(&s._mutex)
-	if s._handshakes >= cap {
-		victim := server_handshake_victim(s, rt.clock_tick())
+	now := rt.clock_tick()
+	held := server_handshake_expire(s, now) > 0 && s._held
+	verdict := QUIC_Handshake_Admission.Admitted
 
-		if victim == nil {
-			return .Deferred
-		}
-
-		server_handshake_evict(s, victim)
-
-		return .Admitted
+	if held {
+		s._held = false
 	}
 
-	s._handshakes += 1
+	if s._handshakes < cap {
+		s._handshakes += 1
+	} else if victim := server_handshake_victim(s, now); victim != nil {
+		server_handshake_evict(s, victim)
+	} else {
+		verdict = .Deferred
+	}
 
-	return .Admitted
+	sync.unlock(&s._mutex)
+	if held {
+		_ = signal_wake(s._signal)
+	}
+
+	return verdict
+}
+
+server_h3_handshake_pressed :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+	assert(s != nil)
+	used := server_committed_bytes(s)
+
+	if server_load_reached(used, s._config.memory_limit, SERVER_LOAD_H3_RETRY) {
+		return true
+	}
+
+	cap := s._config.max_handshakes
+
+	if cap == SERVER_HANDSHAKES_OFF {
+		return false
+	}
+
+	sync.lock(&s._mutex)
+	held := s._handshakes
+	sync.unlock(&s._mutex)
+
+	return held >= cap - held
+}
+
+server_h3_handshake_limit :: proc(user: rawptr, timeout: time.Duration) -> time.Duration {
+	s := cast(^Server)user
+	assert(s != nil)
+	cap := s._config.max_handshakes
+
+	if cap == SERVER_HANDSHAKES_OFF || timeout <= 0 {
+		return timeout
+	}
+
+	sync.lock(&s._mutex)
+	held := s._handshakes
+	sync.unlock(&s._mutex)
+
+	return server_handshake_timeout(timeout, s._config.min_handshake_timeout, held, cap)
 }
 
 server_h3_handshake_release :: proc(user: rawptr) {
@@ -1936,18 +1912,14 @@ server_record_wait_admit :: proc(user: rawptr) -> bool {
 
 	shard := &records.pools[max(conn._records.worker, 1) - 1]
 
-	return budget.block_pool_newest(shard, 1, server_record_wait_shed_skip, server_record_wait_shed)
-}
-
-server_record_wait_shed_skip :: proc(waiter: ^budget.Block_Waiter) -> bool {
-	source := cast(^TLS_Record_Source)waiter.user
-
-	return source.task == nil || cancelled(source.task)
+	return budget.block_pool_shed(shard, 1, server_record_wait_shed)
 }
 
 server_record_wait_shed :: proc(waiter: ^budget.Block_Waiter) {
 	source := cast(^TLS_Record_Source)waiter.user
-	_ = cancel(source.runtime, source.task)
+	error := cancel(source.runtime, source.task)
+	task_ended := error == .Not_Registered
+	assert(error == nil || task_ended)
 }
 
 server_record_evict_floor :: proc(s: ^Server, waiting: int) -> f64 {
@@ -1957,9 +1929,9 @@ server_record_evict_floor :: proc(s: ^Server, waiting: int) -> f64 {
 	return f64(s._config.record_min_rate) * (1 + f64(queued) / f64(units))
 }
 
-server_records_tend :: proc(s: ^Server) {
+server_records_tend :: proc(s: ^Server) -> Resume_Result {
 	if s._records.storage == nil {
-		return
+		return .Waiting
 	}
 
 	records := &s._records.records
@@ -1970,28 +1942,24 @@ server_records_tend :: proc(s: ^Server) {
 	}
 
 	if waiting == 0 {
-		return
+		return .Waiting
 	}
 
 	tick := rt.clock_tick()
 	next := time.tick_add(s._tend_last, SERVER_RECORD_TEND)
 
 	if s._tend_last != {} && time.tick_diff(tick, next) > 0 {
-		wait := time.tick_diff(tick, next)
-		_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, wait))
-		return
+		return server_records_tend_again(s, time.tick_diff(tick, next))
 	}
 
 	s._tend_last = tick
 	now := i64(tick._nsec)
-	quiet := i64(SERVER_RECORD_EVICT_QUIET)
 	limit := i64(s._config.record_wait_timeout)
-	rate := server_record_evict_floor(s, waiting)
 	victims: [SERVER_RECORD_EVICT_BATCH]^Server_Connection
-	least: [SERVER_RECORD_EVICT_BATCH]f64
+	expired: [SERVER_RECORD_EVICT_BATCH]i64
 	found := 0
-	coming := sync.atomic_load(&records.overflow.spares) / TLS_UNIT_RECORDS
-	want := min(max(waiting - coming, 0), SERVER_RECORD_EVICT_BATCH)
+	missing := waiting * TLS_UNIT_RECORDS - sync.atomic_load(&records.overflow.spares)
+	rate := server_record_evict_floor(s, waiting)
 	sync.lock(&s._mutex)
 
 	for conn in s._connections {
@@ -2007,16 +1975,9 @@ server_records_tend :: proc(s: ^Server) {
 			continue
 		}
 
-		at := sync.atomic_load(&conn.unit_parked_at)
+		until := sync.atomic_load(&conn.unit_until)
 
-		if at == 0 || want == 0 {
-			continue
-		}
-
-		total := sync.atomic_load(&conn.unit_parked_for) + max(now - at, 0)
-		moved := sync.atomic_load(&conn.unit_moved)
-
-		if total < quiet || f64(moved) >= rate * f64(total) / f64(time.Second) {
+		if until == 0 || until > now || missing <= 0 {
 			continue
 		}
 
@@ -2024,33 +1985,56 @@ server_records_tend :: proc(s: ^Server) {
 			continue
 		}
 
-		progress := f64(moved) * f64(time.Second) / f64(total)
 		at_index := found
 
-		if found < want {
+		if found < len(victims) {
 			found += 1
-		} else if progress < least[want - 1] {
-			at_index = want - 1
+		} else if until < expired[found - 1] {
+			at_index = found - 1
 		} else {
 			continue
 		}
 
-		for at_index > 0 && least[at_index - 1] > progress {
-			victims[at_index], least[at_index] = victims[at_index - 1], least[at_index - 1]
+		for at_index > 0 && expired[at_index - 1] > until {
+			victims[at_index], expired[at_index] = victims[at_index - 1], expired[at_index - 1]
 			at_index -= 1
 		}
 
-		victims[at_index], least[at_index] = conn, progress
+		victims[at_index], expired[at_index] = conn, until
 	}
 
-	for victim in victims[:found] {
+	for victim, index in victims[:found] {
+		if missing <= 0 {
+			break
+		}
+
+		if server_connection_progressed(victim, expired[index], now, rate) {
+			continue
+		}
+
+		held := sync.atomic_load(&victim.unit_records)
+
 		if cancel(s._runtime, &victim.task) == nil {
 			sync.atomic_add(&s._record_evictions, 1)
+			missing -= held
 		}
 	}
 
 	sync.unlock(&s._mutex)
-	_ = sleep_until_earlier(s._runtime, deadline_after(s._runtime, SERVER_RECORD_TEND))
+
+	return server_records_tend_again(s, SERVER_RECORD_TEND)
+}
+
+server_records_tend_again :: proc(s: ^Server, after: time.Duration) -> Resume_Result {
+	error := sleep_until_earlier(s._runtime, deadline_after(s._runtime, after))
+
+	if error == .Pending {
+		return .Waiting
+	}
+
+	assert(error == nil, "the accept task sleeps on its own runtime")
+
+	return .Yield
 }
 
 server_handshake_room :: proc(s: ^Server) -> bool {
@@ -2063,7 +2047,9 @@ server_handshake_room :: proc(s: ^Server) -> bool {
 
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
-	if s._handshakes < cap || server_handshake_victim(s, rt.clock_tick()) != nil {
+	now := rt.clock_tick()
+	_ = server_handshake_expire(s, now)
+	if s._handshakes < cap || server_handshake_victim(s, now) != nil {
 		s._held = false
 
 		return true
@@ -2119,20 +2105,136 @@ server_handshake_victim :: proc(s: ^Server, now: time.Tick) -> ^Server_Connectio
 	return victim
 }
 
-server_handshake_waits :: proc(conn: ^Server_Connection) {
+server_handshake_waits :: proc(conn: ^Server_Connection, on_client: bool, now: time.Tick) {
 	s := conn.server
 	sync.lock(&s._mutex)
-	if !conn.waited {
+	if !conn.waited && !sync.atomic_load(&conn.hello) {
 		conn.waited = true
-		conn.waited_since = rt.clock_tick()
+		conn.waited_since = now
+	}
+
+	if on_client && !conn.awaiting {
+		conn.awaiting = true
+		conn.awaiting_since = now
 	}
 
 	sync.unlock(&s._mutex)
 }
 
+server_handshake_runs :: proc(conn: ^Server_Connection, now: time.Tick) {
+	if !conn.awaiting {
+		return
+	}
+
+	s := conn.server
+	sync.lock(&s._mutex)
+	conn.awaited += max(time.tick_diff(conn.awaiting_since, now), 0)
+	conn.awaiting = false
+	sync.unlock(&s._mutex)
+}
+
+server_handshake_awaits_client :: proc(conn: ^Server_Connection, result: Resume_Result) -> bool {
+	tls := conn.stream._tls
+
+	return result == .Waiting && tls != nil && tls_api.server_async_awaits_peer(tls.server)
+}
+
 server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
 	victim.handshake = false
 	_ = cancel(s._runtime, &victim.task)
+}
+
+server_handshake_quiet :: proc(cap: int) -> int {
+	assert(cap > 0)
+
+	return cap / 100 * SERVER_HANDSHAKE_SCALE_FROM + cap % 100 * SERVER_HANDSHAKE_SCALE_FROM / 100
+}
+
+server_handshake_timeout :: proc(full, least: time.Duration, held, cap: int) -> time.Duration {
+	assert(cap > 0)
+	assert(held >= 0)
+	assert(full > 0)
+	assert(least >= 0)
+	quiet := server_handshake_quiet(cap)
+	assert(quiet < cap)
+
+	if least >= full || held <= quiet {
+		return full
+	}
+
+	if held >= cap {
+		return least
+	}
+
+	step := (full - least) / time.Duration(cap - quiet)
+	scaled := least + step * time.Duration(cap - held)
+	assert(scaled >= least)
+	assert(scaled < full)
+
+	return scaled
+}
+
+server_handshake_full_timeout :: proc(s: ^Server) -> time.Duration {
+	accept, _ := s._config.tls.?
+
+	return accept_default(accept.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT)
+}
+
+server_handshake_expire :: proc(s: ^Server, now: time.Tick) -> (cut: int) {
+	cap := s._config.max_handshakes
+	assert(cap > 0)
+	full, least := server_handshake_full_timeout(s), s._config.min_handshake_timeout
+
+	if least >= full || s._handshakes <= server_handshake_quiet(cap) {
+		return 0
+	}
+
+	if time.tick_diff(s._handshake_swept, now) < SERVER_HANDSHAKE_SWEEP {
+		return 0
+	}
+
+	s._handshake_swept = now
+	limit := server_handshake_timeout(full, least, s._handshakes, cap)
+
+	for conn in s._connections {
+		if !conn.handshake || !conn.awaiting {
+			continue
+		}
+
+		if conn.awaited + time.tick_diff(conn.awaiting_since, now) < limit {
+			continue
+		}
+
+		if state, error := task_state(s._runtime, &conn.task); error != nil || state != .Waiting {
+			continue
+		}
+
+		if cancel(s._runtime, &conn.task) != nil {
+			continue
+		}
+
+		conn.handshake = false
+		s._handshakes -= 1
+		cut += 1
+	}
+
+	assert(s._handshakes >= 0)
+	sync.atomic_add(&s._handshake_cuts, cut)
+
+	return cut
+}
+
+server_address_count :: proc(s: ^Server, peer: net.Address) -> int {
+	key := rt.address_limit_key(peer)
+	same := 0
+
+	for conn in s._connections {
+		if rt.address_limit_key(conn.peer) == key {
+			same += 1
+		}
+	}
+
+	return same
 }
 
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
@@ -2160,22 +2262,16 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	full := len(s._connections) >= s._max
 
 	if !full && peer != nil {
-		same := 0
-
-		for conn in s._connections {
-			if conn.peer == peer {
-				same += 1
-			}
-		}
-
-		full = same >= per_address
+		full = server_address_count(s, peer) >= per_address
 	}
 
 	handshake := false
 
 	if !full && secure && cap != SERVER_HANDSHAKES_OFF {
+		now := rt.clock_tick()
+		_ = server_handshake_expire(s, now)
 		if s._handshakes >= cap {
-			if victim := server_handshake_victim(s, rt.clock_tick()); victim != nil {
+			if victim := server_handshake_victim(s, now); victim != nil {
 				server_handshake_evict(s, victim)
 				handshake = true
 			} else {
@@ -2215,6 +2311,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	conn.handshake = handshake
 	conn.server = s
 	conn.peer = peer
+	conn.unit_credit = i64(SERVER_RECORD_EVICT_QUIET)
 	conn.task = {
 		data      = conn,
 		resume    = server_connection_resume,
@@ -2357,34 +2454,74 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 }
 
 server_connection_unparked :: proc(conn: ^Server_Connection) {
-	at := sync.atomic_load(&conn.unit_parked_at)
+	until := sync.atomic_exchange(&conn.unit_until, 0)
 
-	if at == 0 {
-		return
+	if until != 0 {
+		conn.unit_credit = until - i64(rt.clock_tick()._nsec)
 	}
-
-	now := i64(rt.clock_tick()._nsec)
-	sync.atomic_add(&conn.unit_parked_for, max(now - at, 0))
-	sync.atomic_store(&conn.unit_parked_at, 0)
 }
 
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
-	tls_record_source_settle(&conn._records)
+	on_peer := server_connection_on_peer(conn)
+	sends_one := on_peer && tls_api.server_async_sends_record(conn.stream._tls.server)
+	on_peer &&= result == .Waiting
+	tls_record_source_settle(&conn._records, sends_one, server_connection_holds_request(conn))
 	conn._records.established = conn.exchanged || server_connection_in_exchange(conn)
+	sync.atomic_store(&conn.unit_records, conn._records.unit_size)
 
-	moved := server_connection_moved(conn)
+	if conn._records.unit_size == 0 {
+		conn.unit_credit = i64(SERVER_RECORD_EVICT_QUIET)
+	} else if on_peer {
+		until := i64(rt.clock_tick()._nsec) + conn.unit_credit
+		sync.atomic_store(&conn.unit_moved, stream_moved(&conn.stream))
+		sync.atomic_store(&conn.unit_until, max(until, 1))
+	}
+}
 
-	if !conn._records.unit_held {
-		conn.unit_moved_from = moved
-		sync.atomic_store(&conn.unit_parked_for, 0)
-		sync.atomic_store(&conn.unit_moved, 0)
-		return
+server_connection_holds_request :: proc(conn: ^Server_Connection) -> bool {
+	#partial switch conn.phase {
+	case .Serve_H1:
+		return conn.h1._starving
+	case .Serve_H2:
+		return conn.h2 != nil && conn.h2._driver.request_waits
 	}
 
-	sync.atomic_store(&conn.unit_moved, i64(moved - conn.unit_moved_from))
-	if result == .Waiting && server_connection_on_peer(conn) {
-		sync.atomic_store(&conn.unit_parked_at, i64(rt.clock_tick()._nsec))
+	return false
+}
+
+server_connection_progressed :: proc(
+	conn: ^Server_Connection,
+	until, now: i64,
+	rate: f64,
+) -> bool {
+	queued, error := rt.unconfirmed(conn.socket)
+
+	if error != nil && error != .Unsupported_Operation {
+		return false
 	}
+
+	confirmed := sync.atomic_load(&conn.unit_moved) - queued
+	progress := confirmed - conn.unit_confirmed
+	left := server_record_credit(conn.server, until - now, progress, rate)
+
+	if progress <= 0 || left <= 0 {
+		return sync.atomic_load(&conn.unit_until) != until
+	}
+
+	_, unmoved := sync.atomic_compare_exchange_strong(&conn.unit_until, until, now + left)
+
+	if unmoved {
+		conn.unit_confirmed = confirmed
+	}
+
+	return true
+}
+
+server_record_credit :: proc(s: ^Server, credit: i64, progress: int, rate: f64) -> i64 {
+	earned := f64(progress) * f64(time.Second) / rate
+	most := max(s._config.record_wait_timeout / 2, SERVER_RECORD_EVICT_QUIET)
+
+	return i64(min(f64(credit) + earned, f64(most)))
 }
 
 server_connection_in_exchange :: proc(conn: ^Server_Connection) -> bool {
@@ -2400,29 +2537,23 @@ server_connection_in_exchange :: proc(conn: ^Server_Connection) -> bool {
 	return false
 }
 
-server_connection_moved :: proc(conn: ^Server_Connection) -> int {
-	t := conn.stream._tls
-
-	if t == nil || t.server == nil {
-		return 0
-	}
-
-	return tls_api.server_async_moved(t.server)
-}
-
 server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 	stream := &conn.stream
 	t := stream._tls
 
-	if t == nil || t.server == nil || stream_waits_for_records(stream) {
+	if t == nil || t.server == nil {
 		return false
 	}
 
-	if tls_api.server_async_record_partial(t.server) || stream_tls_sending(stream) {
+	if tls_api.server_async_sends_data(t.server) {
 		return true
 	}
 
-	if t.write_started && !t.write_done {
+	if stream_waits_for_records(stream) {
+		return false
+	}
+
+	if tls_api.server_async_record_partial(t.server) || t.write_started && !t.write_done {
 		return true
 	}
 
@@ -2436,7 +2567,7 @@ server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 
 		d := &conn.h2._driver
 
-		return d.ingress_len > 0 || h2_driver_output_pending(d)
+		return d.ingress_len > 0 && !d.request_waits || h2_driver_output_pending(d)
 	}
 
 	return false
@@ -2444,6 +2575,7 @@ server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 
 server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 	s := conn.server
+	steps := 0
 
 	for {
 		switch conn.phase {
@@ -2512,6 +2644,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 
 			conn.phase = .Choose
 		case .Handshake:
+			server_handshake_runs(conn, rt.clock_tick())
 			if error := stream_drive(&conn.stream); error != nil {
 				server_handshake_release(conn)
 				conn.phase = .Abort
@@ -2528,13 +2661,17 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			}
 
 			if error == .Pending {
-				if !sync.atomic_load(&conn.hello) {
-					server_handshake_waits(conn)
-				}
-
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
 
+				if failed == nil && result == .Yield && steps < SERVER_HANDSHAKE_STEPS {
+					steps += 1
+					continue
+				}
+
 				if failed == nil {
+					on_client := server_handshake_awaits_client(conn, result)
+					server_handshake_waits(conn, on_client, rt.clock_tick())
+
 					return result
 				}
 
@@ -2677,14 +2814,20 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		backing = s._allocator
 	}
 
+	conn.h2 = server_connection_h2_record(conn)
+
+	if conn.h2 == nil {
+		return false
+	}
+
 	if budget.managed(s._config.scope) {
 		config.allocator = backing
 	} else if config.allocator.procedure == nil {
-		config.allocator = server_connection_allocator(conn)
-		config.reserve_tables = conn._heap.region != nil
-		budget.slot_heap_extend(&conn._heap, block_pools_h2_extensions(&s._blocks))
 		conn._load.gauge = &s._gauge
 		conn._load.backing = backing
+		config.heap = server_connection_h2_heap(conn)
+		config.allocator = server_connection_h2_allocator(conn)
+		config.reserve_tables = config.heap != nil
 		config.request_allocator = load_allocator(&conn._load)
 	} else {
 		conn._load.gauge = &s._gauge
@@ -2696,11 +2839,6 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	config.blocks = block_pools_current(&s._blocks)
 	config.lifetime_pairs = block_pools_pairs(&s._blocks)
 	config.buffers = block_pools_h2_buffers(&s._blocks)
-
-	conn.h2 = server_connection_h2_record(conn)
-	if conn.h2 == nil {
-		return false
-	}
 
 	if h2_server_begin(conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
@@ -2714,7 +2852,6 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
 	sync.atomic_store(&conn.idle, false)
-	sync.atomic_store(&conn.unit_parked_at, 0)
 
 	switch conn.phase {
 	case .Begin:
@@ -2831,7 +2968,7 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 	result := server_call(s, rec)
 
 	if result == .Done {
-		if !request_closed(rec) && rec._exchange != nil && !rec._owned {
+		if rec._exchange != nil {
 			_ = h1_respond_abandon(c)
 		}
 
@@ -2846,14 +2983,7 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 		return .Done if request_closed(rec) else .Waiting
 	}
 
-	result := server_handler_run(s, rec)
-
-	if result == .Done && rec._owned && !request_closed(rec) {
-		rec._finished = true
-		return .Waiting
-	}
-
-	return result
+	return server_handler_run(s, rec)
 }
 
 server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
@@ -2862,14 +2992,6 @@ server_handler_run :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 	defer coding_server_limit = outer
 
 	return s._handler(rec, cast(^Server_Response)rec, s._user)
-}
-
-server_answer_release :: proc(rec: ^Server_Request) {
-	server_ws_orphan(rec)
-	if rec._owned {
-		exchange_destroy(&rec._answer)
-		rec._owned = false
-	}
 }
 
 server_h1_abandon :: proc(conn: ^Server_Connection) {
@@ -2923,7 +3045,7 @@ server_ws_orphan :: proc(rec: ^Server_Request) {
 server_h1_end :: proc(conn: ^Server_Connection) {
 	conn.active = false
 	conn.exchanged = true
-	server_answer_release(&conn.request)
+	server_ws_orphan(&conn.request)
 	conn.request = {}
 	if conn.deferred_begun {
 		deferred_destroy(&conn.deferred)
@@ -2966,7 +3088,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 
 	if result == .Done {
 		request.user = nil
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		conn.exchanged = true
 	}
 
@@ -2984,7 +3106,7 @@ server_h2_release_records :: proc(conn: ^Server_Connection) {
 		}
 
 		rec := cast(^Server_Request)st.request.user
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		st.request.user = nil
 	}
 }
@@ -3013,7 +3135,7 @@ server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 
 	if result == .Done || (request.closed && l._stopped) {
 		request.user = nil
-		server_answer_release(rec)
+		server_ws_orphan(rec)
 		free(rec, h3_request_allocator(request))
 	}
 

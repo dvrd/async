@@ -235,7 +235,7 @@ h2_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 @(test)
 h2_client_close_all_marks_streams_past_the_goaway_not_processed :: proc(t: ^testing.T) {
 	c: H2_Client
-	reap: [4]http2.Stream_Handle
+	reap: [4]u32
 	c._driver.reap = reap[:]
 	below, above: H2_Exchange
 	below._client, below._handle = &c, {stream_id = 1}
@@ -262,7 +262,7 @@ h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) 
 		c: H2_Client
 		c._self = &c
 		c._config.max_response_body_bytes = 8 << 20
-		reap: [2]http2.Stream_Handle
+		reap: [2]u32
 		c._driver.reap = reap[:]
 		x: H2_Exchange
 		x._self, x._client, x._handle = &x, &c, {stream_id = 1}
@@ -300,7 +300,7 @@ h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
 			defer free(c)
 			c._self = c
 			c._config.max_informational = 4
-			reap: [2]http2.Stream_Handle
+			reap: [2]u32
 			c._driver.reap = reap[:]
 			x := new(H2_Exchange)
 			defer free(x)
@@ -383,7 +383,7 @@ h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
 		c := new(H2_Client)
 		defer free(c)
 		c._self = c
-		reap: [2]http2.Stream_Handle
+		reap: [2]u32
 		c._driver.reap = reap[:]
 		x := new(H2_Exchange)
 		defer free(x)
@@ -413,7 +413,7 @@ h2_client_reports_its_own_reset_as_a_bound_or_invalid_data :: proc(t: ^testing.T
 			c := new(H2_Client)
 			defer free(c)
 			c._self = c
-			reap: [2]http2.Stream_Handle
+			reap: [2]u32
 			c._driver.reap = reap[:]
 			x := new(H2_Exchange)
 			defer free(x)

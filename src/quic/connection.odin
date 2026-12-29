@@ -12,20 +12,23 @@ import "shared:async/tls"
 
 CONNECTION_STREAMS :: 152
 STREAM_RESIDENT :: 16
-STREAM_EXTENSION :: CONNECTION_STREAMS - STREAM_RESIDENT
+STREAM_PAGE :: 8
+STREAM_PAGES :: (CONNECTION_STREAMS - STREAM_RESIDENT) / STREAM_PAGE
 
 #assert(STREAM_RESIDENT > 6)
-#assert(STREAM_RESIDENT < 64)
+#assert(STREAM_RESIDENT % STREAM_PAGE == 0)
+#assert(STREAM_RESIDENT + STREAM_PAGES * STREAM_PAGE == CONNECTION_STREAMS)
+#assert(STREAM_PAGE == 8 * size_of(u8))
 #assert(USED_WORDS == STREAM_ACTIVE_WORDS)
-#assert(STREAM_EXTENSION > 0)
 
 CONNECTION_STREAM_BYTES :: 256
 CONNECTION_PACKETS :: 64
 CONNECTION_CRYPTO_BYTES :: 2048
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
 CONNECTION_MAX_RECEIVE :: 4096
-CLOSING_DATAGRAM_MAX :: K_MIN_INITIAL_DATAGRAM
 CID_CAP :: 20
+CLOSING_FRAME_MAX :: 11
+CLOSING_PACKET_MAX :: 1 + 4 + 2 * (1 + CID_CAP) + 1 + 4 + CLOSING_FRAME_MAX + 16
 
 SCRATCH_BUFFERS :: 5
 
@@ -155,6 +158,11 @@ Connection_Config :: struct {
 	limits:              Recovery_Limits,
 	windows:             Stream_Windows,
 	raise_stream_limits: bool,
+	recv_streams:        [2]u64,
+	local_uni_streams:   u64,
+	most:                Credit_Limits,
+	refused_packets:     ^u64,
+	keys:                ^Key_Cache,
 	max_datagram:        int,
 	full_size:           bool,
 }
@@ -169,6 +177,7 @@ Connection_Timer :: struct {
 
 Buf :: struct {
 	id:                                                             u64,
+	user:                                                           rawptr,
 	n:                                                              int,
 	sent:                                                           int,
 	recv_n:                                                         int,
@@ -177,6 +186,8 @@ Buf :: struct {
 	send_base:                                                      u64,
 	send_head, recv_head:                                           int,
 	held:                                                           [Direction]int,
+	near:                                                           [Direction]Near_Blocks,
+	table:                                                          [Direction][^]u32,
 	send_acked:                                                     int,
 	recv_held:                                                      int,
 	recv_base, recv_final, recv_written:                            u64,
@@ -193,6 +204,8 @@ Buf :: struct {
 	credit_dirty:                                                   bool,
 	blocked, blocked_dirty:                                         bool,
 	fin_read, reset_read:                                           bool,
+	delivered:                                                      bool,
+	slot:                                                           u8,
 }
 
 Connection :: struct {
@@ -212,32 +225,31 @@ Connection :: struct {
 	reason:                                      string,
 	full_size:                                   bool,
 	max_datagram:                                int,
-	material:                                    Connection_Material,
-	shared:                                      [32]u8,
 	hs:                                          Handshake,
-	ciphers:                                     One_RTT_Ciphers,
+	keys:                                        ^Key_Cache,
+	key_slot:                                    ^Key_Slot,
 	model:                                       Recovery,
 	spaces:                                      ^Handshake_Spaces,
 	spaces_allocator:                            mem.Allocator,
-	discarded_spaces:                            [2][1]Recovery_Packet,
-	idle_packets:                                [1]Recovery_Packet,
-	using flight:                                ^Connection_Flight,
+	floor:                                       Connection_Floor,
+	flight:                                      ^Connection_Flight,
+	tx:                                          []Tx_Packet,
+	tx_order_pn:                                 []u64,
+	tx_order_slot:                               []u16,
+	flight_earn_from:                            u64,
+	unacked_since:                               i64,
+	unacked_held:                                bool,
 	flight_pool:                                 ^budget.Block_Pool,
 	flight_allocator:                            mem.Allocator,
 	model_streams:                               [STREAM_RESIDENT]Recovery_Stream,
 	streams:                                     Stream_Pool,
+	reader:                                      Stream_Reader,
 	bufs:                                        [STREAM_RESIDENT]Buf,
-	extension:                                   ^Stream_Extension,
-	extension_pool:                              ^budget.Block_Pool,
-	extension_allocator:                         mem.Allocator,
+	pages:                                       [STREAM_PAGES]^Stream_Page,
+	page_count:                                  int,
 	buf_index:                                   Id_Index,
-	used_slots:                                  [CONNECTION_STREAMS]u8,
-	used_mask:                                   [USED_WORDS]u64,
-	used_at:                                     [CONNECTION_STREAMS]u8,
+	used_mask, reap_mask:                        [USED_WORDS]u64,
 	used_count:                                  int,
-	reap_slots:                                  [CONNECTION_STREAMS]u8,
-	reap_listed:                                 [CONNECTION_STREAMS]bool,
-	reap_count:                                  int,
 	pmtu:                                        Path_MTU,
 	output_mtu_probe:                            bool,
 	stop_pending:                                bool,
@@ -246,14 +258,11 @@ Connection :: struct {
 	local_cid, peer_cid:                         [CID_CAP]u8,
 	local_cid_len:                               int,
 	peer_cid_len:                                int,
-	expected_finished:                           [tls.FINISHED_MESSAGE_SIZE]u8,
-	ch_off, sh_off:                              int,
-	flight_off, fin_off:                         int,
+	fin_off:                                     int,
 	server_keys:                                 bool,
 	accepted:                                    bool,
 	authed:                                      bool,
 	finished_marked:                             bool,
-	got_handshake:                               bool,
 	got_finished:                                bool,
 	seen_done:                                   bool,
 	done_sent:                                   bool,
@@ -271,7 +280,7 @@ Connection :: struct {
 	cancelled:                                   bool,
 	force_probe:                                 bool,
 	draining_until:                              i64,
-	closing_packet:                              [CLOSING_DATAGRAM_MAX]u8,
+	closing_packet:                              [CLOSING_PACKET_MAX]u8,
 	closing_len:                                 int,
 	closing_received:                            int,
 	closing_due:                                 bool,
@@ -286,17 +295,16 @@ Connection :: struct {
 	tx_active:                                   [TX_FRAMES / 64]u64,
 	tx_end, tx_used:                             int,
 	tx_order_lo, tx_order_n:                     int,
-	path_response_pending:                       bool,
-	path_response_token:                         [8]u8,
-	path_response_queue:                         [PATH_RESPONSE_SLOTS][8]u8,
-	path_response_n:                             int,
+	path_responses:                              Path_Responses,
 	directional_limits:                          bool,
 	peer_bidi_local, peer_bidi_remote, peer_uni: u64,
 	peer_bidi_streams, peer_uni_streams:         u64,
 	opened:                                      [4]u64,
 	max_data_dirty:                              bool,
+	max_data_sent:                               u64,
 	raise_stream_limits:                         bool,
 	recv_streams:                                [2]u64,
+	credit:                                      Credit,
 	max_streams_dirty:                           [2]bool,
 	data_blocked_at:                             u64,
 	data_blocked, data_blocked_dirty:            bool,
@@ -304,39 +312,56 @@ Connection :: struct {
 	streams_blocked, streams_blocked_dirty:      [2]bool,
 }
 
-path_response_push :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int, token: [8]u8) -> bool {
-	if n^ < 0 || n^ >= PATH_RESPONSE_SLOTS {
+Path_Response :: struct {
+	token: [8]u8,
+	path:  u8,
+}
+
+Path_Responses :: struct {
+	items: [PATH_RESPONSE_SLOTS]Path_Response,
+	n:     int,
+}
+
+path_response_push :: proc(queue: ^Path_Responses, path: int, token: [8]u8) -> bool {
+	if queue.n == len(queue.items) {
 		return false
 	}
 
-	queue[n^] = token
-	n^ += 1
+	queue.items[queue.n] = { token = token, path = u8(path) }
+	queue.n += 1
 	return true
 }
 
-path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token: [8]u8, ok: bool) {
-	if n^ <= 0 || n^ > PATH_RESPONSE_SLOTS {
-		n^ = 0
-		return
+path_response_owed :: proc(queue: ^Path_Responses, path: int) -> int {
+	for item, i in queue.items[:queue.n] {
+		if int(item.path) == path {
+			return i
+		}
 	}
 
-	token = queue[0]
-	for i in 0 ..< n^ - 1 {
-		queue[i] = queue[i + 1]
-	}
-
-	queue[n^ - 1] = {}
-	n^ -= 1
-	return token, true
+	return -1
 }
 
-Stream_Extension :: struct {
-	bufs:  [STREAM_EXTENSION]Buf,
-	model: [STREAM_EXTENSION]Recovery_Stream,
+path_response_drop :: proc(queue: ^Path_Responses, at: int) {
+	assert(at >= 0 && at < queue.n)
+	copy(queue.items[at:], queue.items[at + 1:queue.n])
+	queue.n -= 1
+	queue.items[queue.n] = {}
+}
+
+path_responses_forget :: proc(queue: ^Path_Responses, path: int) {
+	for at := path_response_owed(queue, path); at >= 0; at = path_response_owed(queue, path) {
+		path_response_drop(queue, at)
+	}
+}
+
+Stream_Page :: struct {
+	bufs:  [STREAM_PAGE]Buf,
+	model: [STREAM_PAGE]Recovery_Stream,
 }
 
 buf_slots :: #force_inline proc(c: ^Connection) -> int {
-	return STREAM_RESIDENT if c.extension == nil else CONNECTION_STREAMS
+	return STREAM_RESIDENT + c.page_count * STREAM_PAGE
 }
 
 buf_at :: #force_inline proc(c: ^Connection, slot: int) -> ^Buf {
@@ -344,17 +369,30 @@ buf_at :: #force_inline proc(c: ^Connection, slot: int) -> ^Buf {
 		return &c.bufs[slot]
 	}
 
-	return &c.extension.bufs[slot - STREAM_RESIDENT]
+	paged := slot - STREAM_RESIDENT
+
+	return &c.pages[paged / STREAM_PAGE].bufs[paged % STREAM_PAGE]
 }
 
-stream_extension_take :: proc(c: ^Connection) -> bool {
-	if c.extension != nil {
-		return true
+stream_pages_take :: proc(c: ^Connection, slots: int) -> bool {
+	if slots > CONNECTION_STREAMS {
+		return false
 	}
 
-	extension: ^Stream_Extension
+	for buf_slots(c) < slots {
+		if !stream_page_take(c) {
+			return false
+		}
+	}
 
-	if pool := c.streams.store.extensions; pool != nil {
+	return true
+}
+
+stream_page_take :: proc(c: ^Connection) -> bool {
+	assert(c.page_count < STREAM_PAGES)
+	page: ^Stream_Page
+
+	if pool := c.streams.store.pages; pool != nil {
 		block, failed := budget.block_take(pool)
 
 		if failed != nil {
@@ -362,101 +400,93 @@ stream_extension_take :: proc(c: ^Connection) -> bool {
 		}
 
 		mem.zero(block, size_of(budget.Block_Link))
-		extension = cast(^Stream_Extension)block
-		c.extension_pool = pool
+		page = cast(^Stream_Page)block
 	} else {
-		allocator := c.streams.allocator
-		assert(allocator.procedure != nil)
-		made, failed := new(Stream_Extension, allocator)
+		assert(c.streams.allocator.procedure != nil)
+		made, failed := new(Stream_Page, c.streams.allocator)
 
 		if failed != nil {
 			return false
 		}
 
-		extension = made
-		c.extension_allocator = allocator
+		page = made
 	}
 
 	when ODIN_TEST {
-		assert(stream_extension_zero(extension))
+		assert(mem.check_zero(mem.ptr_to_bytes(page)), "a page of stream records came used")
 	}
 
-	c.extension = extension
-	c.model.streams_extension = extension.model[:]
+	c.pages[c.page_count] = page
+	c.page_count += 1
+	c.model.pages = c.pages[:c.page_count]
 
 	return true
 }
 
-stream_extension_extend :: proc(m: ^Recovery) -> bool {
-	return stream_extension_take(container_of(m, Connection, "model"))
-}
+stream_page_give :: proc(c: ^Connection) {
+	assert(c.page_count > 0)
+	c.page_count -= 1
+	c.model.pages = c.pages[:c.page_count]
+	page := c.pages[c.page_count]
+	c.pages[c.page_count] = nil
+	mem.zero(page, size_of(Stream_Page))
 
-stream_extension_used :: proc(c: ^Connection) -> bool {
-	for w in 0 ..< USED_WORDS {
-		bits := c.used_mask[w] | c.model.stream_active[w]
-
-		if w == 0 {
-			bits &= ~(u64(1) << uint(STREAM_RESIDENT) - 1)
-		}
-
-		if bits != 0 {
-			return true
-		}
-	}
-
-	return false
-}
-
-stream_extension_settle :: proc(c: ^Connection) {
-	if c.extension == nil || stream_extension_used(c) {
-		return
-	}
-
-	stream_extension_give(c)
-}
-
-stream_extension_give :: proc(c: ^Connection) {
-	extension := c.extension
-
-	if extension == nil {
-		return
-	}
-
-	c.extension = nil
-	c.model.streams_extension = nil
-	mem.zero(extension, size_of(Stream_Extension))
-
-	if pool := c.extension_pool; pool != nil {
-		budget.block_give(pool, cast([^]u8)extension)
+	if pool := c.streams.store.pages; pool != nil {
+		budget.block_give(pool, cast([^]u8)page)
 	} else {
-		free(extension, c.extension_allocator)
+		free(page, c.streams.allocator)
 	}
-
-	c.extension_pool = nil
-	c.extension_allocator = {}
 }
 
-stream_extension_zero :: proc(extension: ^Stream_Extension) -> bool {
-	bytes := (cast([^]u8)extension)[:size_of(Stream_Extension)]
+stream_page_used :: proc(c: ^Connection, page: int) -> bool {
+	slot := STREAM_RESIDENT + page * STREAM_PAGE
+	bits := c.used_mask[slot / 64] | c.model.stream_active[slot / 64]
 
-	for b in bytes {
-		if b != 0 {
-			return false
+	return u8(bits >> uint(slot % 64)) != 0
+}
+
+stream_pages_settle :: proc(c: ^Connection) {
+	if c.page_count == 0 {
+		return
+	}
+
+	granted := credit_records(c) if credit_grows(c) else 0
+
+	for c.page_count > 0 && buf_slots(c) - STREAM_PAGE >= granted {
+		if stream_page_used(c, c.page_count - 1) {
+			return
 		}
-	}
 
-	return true
+		stream_page_give(c)
+	}
 }
 
-stream_extension_wire :: proc(c: ^Connection) {
-	c.model.extend = stream_extension_extend
+stream_pages_give :: proc(c: ^Connection) {
+	for c.page_count > 0 {
+		stream_page_give(c)
+	}
+}
+
+stream_pages_extend :: proc(m: ^Recovery) -> bool {
+	c := container_of(m, Connection, "model")
+
+	return stream_pages_take(c, buf_slots(c) + 1)
+}
+
+stream_pages_wire :: proc(c: ^Connection) {
+	c.model.extend = stream_pages_extend
 	c.model.streams_limit = CONNECTION_STREAMS
 }
 
 Handshake_Spaces :: struct {
-	initial_pkts:   [CONNECTION_PACKETS]Recovery_Packet,
-	handshake_pkts: [CONNECTION_PACKETS]Recovery_Packet,
-	crypto_mem:     [3][CONNECTION_CRYPTO_BYTES]u8,
+	initial_pkts:               [CONNECTION_PACKETS]Recovery_Packet,
+	handshake_pkts:             [CONNECTION_PACKETS]Recovery_Packet,
+	crypto_mem:                 [3][CONNECTION_CRYPTO_BYTES]u8,
+	levels:                     Handshake_Levels,
+	closing_packet:             [K_MIN_INITIAL_DATAGRAM]u8,
+	material:                   Connection_Material,
+	expected_finished:          [tls.FINISHED_MESSAGE_SIZE]u8,
+	ch_off, sh_off, flight_off: int,
 }
 
 spaces_take :: proc(c: ^Connection, allocator: mem.Allocator) -> bool {
@@ -522,8 +552,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 	c.phase = .Handshake
 	c.full_size = cfg.full_size
 	c.max_datagram = max_datagram
-	c.material = cfg.material
-	c.shared = cfg.material.shared
+	c.keys = cfg.keys
 	c.local_cid_len = len(cfg.local_cid)
 	c.peer_cid_len = len(cfg.peer_cid)
 	copy(c.local_cid[:], cfg.local_cid)
@@ -533,8 +562,11 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return .Allocation
 	}
 
+	c.spaces.material = cfg.material
+
 	if handshake_init(
 		   &c.hs,
+		   &c.spaces.levels,
 		   cfg.role,
 		   []string{ "h3" },
 		   c.spaces.crypto_mem[0][:],
@@ -563,7 +595,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		cfg.peer_cid,
 		c.spaces.initial_pkts[:],
 		c.spaces.handshake_pkts[:],
-		c.idle_packets[:],
+		c.floor.app_pkts[:],
 		c.model_streams[:],
 		max_datagram,
 	); err != .None {
@@ -572,7 +604,7 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return map_recovery(err)
 	}
 
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 	flight_wire(c)
 
 	if err := recovery_configure(&c.model, cfg.limits); err != .None {
@@ -582,15 +614,33 @@ connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> (result: Conn
 		return map_recovery(err)
 	}
 
-	if err := pool_setup(c, cfg.windows, cfg.limits.recv_max_data); err != .None {
+	streams, valid := credit_stream_limits(cfg.recv_streams, cfg.limits.recv_max_streams)
+	credit: Credit
+	setup := Connection_Error.Invalid
+
+	if valid {
+		credit, valid = credit_begin(
+			credit_limits(cfg.limits, streams),
+			cfg.most,
+			cfg.local_uni_streams,
+		)
+	}
+
+	if valid {
+		setup = pool_setup(c, cfg.windows, cfg.limits.recv_max_data)
+	}
+
+	if setup != .None {
 		recovery_destroy(&c.model)
 		handshake_fail(&c.hs)
 		c.reason = "stream windows"
-		return err
+		return setup
 	}
 
 	c.raise_stream_limits = cfg.raise_stream_limits
-	c.recv_streams = cfg.limits.recv_max_streams
+	c.recv_streams = streams
+	c.credit = credit
+	c.credit.refused_packets = cfg.refused_packets
 	c.initialized = true
 	return .None
 }
@@ -607,13 +657,9 @@ connection_destroy :: proc(c: ^Connection) {
 	}
 
 	handshake_fail(&c.hs)
-	one_rtt_ciphers_wipe(&c.ciphers)
-	crypto.zero_explicit(&c.shared, size_of(c.shared))
-	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
-	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
+	ciphers_give(c)
 	pool_release(c)
 	spaces_release(c)
-	stream_extension_give(c)
 	flight_give(c)
 	early_controls_give(c)
 	c^ = {}
@@ -684,7 +730,10 @@ advance_write_keys :: proc(c: ^Connection) -> Session_Error {
 		return e
 	}
 
-	packet_cipher_key(&c.ciphers.write, &c.hs.one_rtt_write)
+	if ciphers := ciphers_held(c); ciphers != nil {
+		packet_cipher_key(&ciphers.write, &c.hs.one_rtt_write)
+	}
+
 	return .None
 }
 
@@ -739,8 +788,15 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	assert(send_frontier_open(c, buf))
 	end := buf.send_base + u64(buf.n)
 
-	if len(data) > c.streams.window[.Send] - buf.n ||
-	   !pool_has(c, .Send, win_missing(c, buf, .Send, end, end + u64(len(data)))) {
+	has := len(data) <= c.streams.window[.Send] - buf.n
+	own := false
+
+	if has {
+		need := win_need(c, buf, .Send, end, end + u64(len(data)))
+		has, own = pool_has(c, .Send, need)
+	}
+
+	if !has {
 		if fresh {
 			unopen(c, buf)
 		}
@@ -765,7 +821,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 	}
 
 	buf.send_limit = limit
-	if !win_reserve(c, buf, .Send, end, end + u64(len(data))) {
+	if !win_fill(c, buf, .Send, end, end + u64(len(data)), own) {
 		fail(c, "stream send pool", 0x1)
 		return 0, .Failed
 	}
@@ -806,36 +862,19 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 	}
 
 	n := min(buf.recv_n, len(dst))
+	buf.delivered = false
 
 	if n > 0 {
-		released := true
+		released, e := stream_release(c, id, n)
 
-		if e := recovery_stream_receive_release(&c.model, id, n); e != .None {
-			if !c.model.closed && c.phase != .Draining && c.phase != .Closed {
-				return 0, false, map_recovery(e)
-			}
-
-			released = false
+		if e != .None {
+			return 0, false, e
 		}
 
 		win_read(c, buf, .Recv, buf.recv_base, dst[:n])
 		buf.recv_n -= n
 		buf.recv_held -= n
-		if buf.recv_held <= 0 {
-			win_clear(c, buf, .Recv)
-		} else {
-			win_advance(c, buf, .Recv, buf.recv_base + u64(n))
-		}
-
-		buf.recv_base += u64(n)
-		if released {
-			buf.recv_credit += u64(n)
-			if buf.recv_fin || buf.recv_reset {
-				c.max_data_dirty = true
-			} else {
-				buf.credit_dirty = true
-			}
-		}
+		stream_advance(c, buf, n, released)
 	}
 
 	fin := buf.recv_fin && buf.recv_base == buf.recv_final && buf.recv_n == 0
@@ -949,18 +988,13 @@ cancel :: proc(c: ^Connection) {
 	c.model.closed = true
 	closing_end(c)
 	handshake_fail(&c.hs)
-	one_rtt_ciphers_wipe(&c.ciphers)
-	crypto.zero_explicit(&c.shared, size_of(c.shared))
-	for slot in 0 ..< buf_slots(c) {
-		buf_at(c, slot)^ = {}
+	ciphers_give(c)
+
+	if own := c.spaces; own != nil {
+		crypto.zero_explicit(&own.material.shared, size_of(own.material.shared))
 	}
 
-	id_index_clear(&c.buf_index)
-	c.used_count = 0
-	c.used_mask = {}
-	c.reap_count = 0
-	c.reap_listed = {}
-	pool_reset(c)
+	streams_clear(c)
 }
 
 pacer_wake :: proc(c: ^Connection, now: i64) -> bool {
@@ -1003,12 +1037,63 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		got = { armed = true, at = at, kind = .Pacing, space = .Application }
 	}
 
-	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model));
-	   armed && (!got.armed || at < got.at) {
+	if at, armed := liveness_deadline(c); armed && (!got.armed || at < got.at) {
 		return { armed = true, at = at, idle = true }
 	}
 
 	return { armed = got.armed, at = got.at, kind = got.kind, space = got.space }
+}
+
+liveness_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
+	at, armed = idle_deadline(&c.idle, recovery_base_pto(&c.model))
+
+	if unacknowledged, held := ack_deadline(c); held && (!armed || unacknowledged < at) {
+		return unacknowledged, true
+	}
+
+	return at, armed
+}
+
+ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
+	m := &c.model
+	space := int(Space.Application)
+
+	if m.order_n[space] == 0 { return 0, false }
+	if !m.handshake_confirmed { return 0, false }
+	if !connection_confirmed(c) { return 0, false }
+
+	period := idle_period(&c.idle, recovery_base_pto(m))
+
+	if period == 0 {
+		return 0, false
+	}
+
+	oldest, held := ack_eliciting_oldest(c)
+
+	if !held {
+		return 0, false
+	}
+
+	if c.unacked_held {
+		oldest = min(oldest, c.unacked_since)
+	}
+
+	return idle_saturating_add(oldest, period), true
+}
+
+ack_eliciting_oldest :: proc(c: ^Connection) -> (sent_at: i64, held: bool) {
+	m := &c.model
+	space := int(Space.Application)
+
+	for k in 0 ..< m.order_n[space] {
+		p := &m.packets[space][m.order_slot[space][k]]
+
+		if p.ack_eliciting {
+			return p.sent_at, true
+		}
+	}
+
+	return 0, false
 }
 
 connection_held_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
@@ -1026,8 +1111,7 @@ connection_held_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		space = got.space,
 	}
 
-	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model));
-	   armed && (!held.armed || at < held.at) {
+	if at, armed := liveness_deadline(c); armed && (!held.armed || at < held.at) {
 		return { armed = true, at = at, idle = true }
 	}
 
@@ -1078,7 +1162,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	}
 
 	lost: [CONNECTION_PACKETS]u64
-	lost_n, _, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
+	lost_n, kind, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
 
 	if err == .Invalid_Input || err == .Invalid_State {
 		return 0, .Not_Ready
@@ -1088,9 +1172,20 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, map_recovery(err)
 	}
 
+	demoted := kind == .Probe && due.space == .Application && flight_silent(c)
+
+	if demoted {
+		lost_n += recovery_abandon_application(&c.model, now, lost[lost_n:])
+	}
+
 	app_lost := lost[:lost_n] if due.space == .Application else nil
 	journal_lost(c, app_lost)
 	post_handshake_lost(c, app_lost)
+
+	if demoted {
+		flight_demote(c)
+	}
+
 	if due.space == .Application {
 		retry_oldest(c)
 		if c.role == .Client && !c.seen_done {
@@ -1119,6 +1214,10 @@ take_ack :: proc(
 
 	if space == .Application {
 		acknowledge_tx(c, parsed^)
+	}
+
+	defer if space == .Application && c.unacked_held && flight_earned(c) {
+		c.unacked_held = false
 	}
 
 	peer_delay := ack_sample_delay(c, space, parsed^)
@@ -1209,9 +1308,11 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	e := ingest_datagram(c, now, path, datagram)
 
 	if c != nil {
-		stream_extension_settle(c)
 		post_handshake_settle(c)
-		flight_settle(c)
+
+		if c.model.closed {
+			flight_settle(c)
+		}
 	}
 
 	return e
@@ -1319,6 +1420,7 @@ ingest_datagram :: proc(
 
 	defer scratch_give(packet)
 	unprotected := consumed
+	ciphers := ciphers_take(c, level)
 
 	if level == .One_RTT {
 		unprotected = min(consumed, 1 + c.local_cid_len + 4 + 16)
@@ -1330,7 +1432,7 @@ ingest_datagram :: proc(
 		packet[:unprotected],
 		level,
 		c.local_cid_len,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	) != .None {
 		note_unparsed(c, path, len(datagram))
 		c.reason = "header protection"
@@ -1389,7 +1491,7 @@ ingest_datagram :: proc(
 		datagram[header_end:consumed],
 		level,
 		full,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	)
 	if oerr != .None {
 		if oerr == .Invalid_Header && fields.reserved_bits != 0 {
@@ -1446,25 +1548,21 @@ ingest_datagram :: proc(
 		return .Protocol
 	}
 
-	recv_blocks := 0
-	frontier_blocks := 0
-	streams_walk: Parsed_Walk = ---
-	walk_start(&streams_walk, &parsed)
-
-	for f in walk_streams(&streams_walk) {
-		fits, beyond_credit := stream_fits_recv(c, f, &recv_blocks, &frontier_blocks)
-
-		if beyond_credit {
-			fail(c, "stream flow control", 0x3)
-			return .Flow_Control
-		}
-
-		if !fits {
-			return .Discarded
-		}
+	if streams_beyond_credit(c, &parsed) {
+		fail(c, "stream flow control", 0x3)
+		return .Flow_Control
 	}
 
 	if !stream_room_for(c, &parsed) {
+		return .Discarded
+	}
+
+	if e := streams_deliver(c, &parsed); e != .None {
+		return e
+	}
+
+	if !streams_fit(c, &parsed) {
+		credit_refuse(c)
 		return .Discarded
 	}
 
@@ -1619,11 +1717,14 @@ ingest_datagram :: proc(
 }
 
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
-	stream_extension_settle(c)
+	stream_pages_settle(c)
 	post_handshake_settle(c)
-	flight_settle(c)
 	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
+
+	if n == 0 && e != .Congestion {
+		flight_settle(c)
+	}
 
 	if c.initialized && c.model.pacer_blocked && !c.model.pacer_probe && !blocked {
 		pacer_batch(&c.model, send_ready_bytes(c, PACER_BATCH * c.model.max_datagram_size))
@@ -1634,10 +1735,9 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 
 send_ready_bytes :: proc(c: ^Connection, limit: int) -> int {
 	ready := 0
+	walk: Used_Walk
 
-	for slot in used_records(c) {
-		b := buf_at(c, int(slot))
-
+	for b in used_records(c, &walk) {
 		if b.reset {
 			continue
 		}
@@ -1724,19 +1824,22 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		return send_close(c, now, dst)
 	}
 
-	if c.role == .Client && !c.accepted {
-		return send_crypto(c, now, dst, .Initial, c.material.client_hello, &c.ch_off)
-	}
+	if own := c.spaces; own != nil {
+		if c.role == .Client && !c.accepted {
+			return send_crypto(c, now, dst, .Initial, own.material.client_hello, &own.ch_off)
+		}
 
-	if c.role == .Server && c.server_keys && c.sh_off < len(c.material.server_hello) {
-		return send_crypto(c, now, dst, .Initial, c.material.server_hello, &c.sh_off)
-	}
+		if c.role == .Server && c.server_keys {
+			hello, flight := own.material.server_hello, own.material.server_flight
 
-	if c.role == .Server &&
-	   c.server_keys &&
-	   c.sh_off >= len(c.material.server_hello) &&
-	   c.flight_off < len(c.material.server_flight) {
-		return send_crypto(c, now, dst, .Handshake, c.material.server_flight, &c.flight_off)
+			if own.sh_off < len(hello) {
+				return send_crypto(c, now, dst, .Initial, hello, &own.sh_off)
+			}
+
+			if own.flight_off < len(flight) {
+				return send_crypto(c, now, dst, .Handshake, flight, &own.flight_off)
+			}
+		}
 	}
 
 	if c.role == .Client && c.authed && c.fin_off < c.hs.client_finished_len {
@@ -1757,55 +1860,87 @@ pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		}
 	}
 
+	held := Connection_Error.None
+
 	if c.phase == .Established || c.model.handshake_confirmed {
-		if !c.migration.enabled && c.path_response_pending {
-			return send_path_response(c, now, dst)
+		n, e, sent := pump_established(c, now, dst)
+
+		if sent && send_held(c, n, e) {
+			held = e
 		}
 
-		if n, e, sent := migration_control(c, now, dst); sent {
+		if sent && held == .None {
 			return n, e
-		}
-
-		if c.role == .Server && !c.done_sent {
-			return send_done(c, now, dst)
-		}
-
-		if n, e, sent := post_handshake_pump(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, e, sent := send_stop_progress(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, e, sent := pmtu_send(c, now, dst); sent {
-			return n, e
-		}
-
-		if n, err, sent := send_stream_progress(c, now, dst); sent {
-			if err == .Congestion && limits_due(c) {
-				if ln, le, alone := send_connection_limits(c, now, dst); alone {
-					return ln, le
-				}
-			}
-
-			return n, err
-		}
-
-		if n, e, sent := send_connection_limits(c, now, dst); sent {
-			return n, e
-		}
-
-		if c.pings > 0 || c.force_probe {
-			return send_ping(c, now, dst)
 		}
 	}
 
-	if n, err, sent := send_ack_only(c, now, dst); sent {
+	n, err, sent := send_ack_only(c, now, dst)
+
+	if held != .None && (!sent || err != .None) {
+		return 0, held
+	}
+
+	if sent {
 		return n, err
 	}
 
 	return 0, .None
+}
+
+send_held :: proc(c: ^Connection, n: int, e: Connection_Error) -> bool {
+	return n == 0 && c.phase != .Failed && (e == .Capacity || e == .Congestion)
+}
+
+pump_established :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	if !c.migration.enabled && c.path_responses.n > 0 {
+		n, e := send_path_response(c, now, dst)
+
+		return n, e, true
+	}
+
+	if n, e, sent := migration_control(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if c.role == .Server && !c.done_sent {
+		n, e := send_done(c, now, dst)
+
+		return n, e, true
+	}
+
+	if n, e, sent := post_handshake_pump(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, e, sent := send_stop_progress(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, e, sent := pmtu_send(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if n, err, sent := send_stream_progress(c, now, dst); sent {
+		if err == .Congestion && limits_due(c) {
+			if ln, le, alone := send_connection_limits(c, now, dst); alone {
+				return ln, le, true
+			}
+		}
+
+		return n, err, true
+	}
+
+	if n, e, sent := send_connection_limits(c, now, dst); sent {
+		return n, e, true
+	}
+
+	if c.pings > 0 || c.force_probe {
+		n, e := send_ping(c, now, dst)
+
+		return n, e, true
+	}
+
+	return 0, .None, false
 }
 
 usable :: proc(c: ^Connection) -> Connection_Error {
@@ -1847,22 +1982,18 @@ our_stream :: proc(c: ^Connection, id: u64) -> bool {
 }
 
 buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
-	at := uintptr(buf)
-	resident := uintptr(&c.bufs[0])
+	slot := int(buf.slot)
+	assert(buf.used && buf_at(c, slot) == buf, "a record in use stands at its number")
 
-	if at >= resident && at < resident + size_of(c.bufs) {
-		return int((at - resident) / size_of(Buf))
-	}
+	return slot
+}
 
-	assert(c.extension != nil)
-	extension := uintptr(&c.extension.bufs[0])
-	assert(at >= extension && at < extension + size_of(c.extension.bufs))
-
-	return STREAM_RESIDENT + int((at - extension) / size_of(Buf))
+buf_id :: proc(c: ^Connection, slot: int) -> u64 {
+	return buf_at(c, slot).id
 }
 
 find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
-	slot := id_index_find(&c.buf_index, id)
+	slot := id_index_find(&c.buf_index, c, id, buf_id)
 
 	if slot < 0 {
 		return nil
@@ -1878,25 +2009,36 @@ release_record :: proc(c: ^Connection, buf: ^Buf) {
 	assert(buf.held == {})
 
 	if buf.used {
-		id_index_remove(&c.buf_index, buf.id)
-		slot := u8(buf_index(c, buf))
-		at := c.used_at[slot]
-		last := c.used_slots[c.used_count - 1]
-		c.used_slots[at] = last
-		c.used_at[last] = at
+		id_index_remove(&c.buf_index, c, buf.id, buf_id)
+		used_mark(c, buf_index(c, buf), false)
 		c.used_count -= 1
-		used_mark(c, int(slot), false)
 	}
 
 	buf^ = {}
 }
 
-used_records :: proc(c: ^Connection) -> []u8 {
-	return c.used_slots[:c.used_count]
+Used_Walk :: struct {
+	word: int,
+	seen: u64,
+}
+
+used_records :: #force_inline proc(c: ^Connection, walk: ^Used_Walk) -> (^Buf, bool) {
+	for walk.word < USED_WORDS {
+		left := c.used_mask[walk.word] &~ walk.seen
+
+		if left != 0 {
+			walk.seen |= left ~ (left - 1)
+			return buf_at(c, walk.word * 64 + int(intrinsics.count_trailing_zeros(left))), true
+		}
+
+		walk.word, walk.seen = walk.word + 1, 0
+	}
+
+	return nil, false
 }
 
 stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
-	if c.extension != nil {
+	if c.page_count == STREAM_PAGES {
 		return true
 	}
 
@@ -1928,20 +2070,20 @@ stream_room_for :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 		return true
 	}
 
-	records := c.used_count + wanted <= STREAM_RESIDENT
-	streams := c.model.live_streams + wanted <= len(c.model.streams)
+	room := stream_pages_take(c, min(c.used_count + wanted, CONNECTION_STREAMS))
 
-	return records && streams || stream_extension_take(c)
+	when ODIN_TEST {
+		assert(c.model.live_streams <= c.used_count, "a stream in recovery without its record")
+		assert(room || !credit_grows(c), "a connection lacks a record its limits allow")
+	}
+
+	return room
 }
 
 records_reserve :: proc(c: ^Connection, wanted: int) -> bool {
 	assert(wanted > 0)
 
-	if c.used_count + wanted > buf_slots(c) {
-		_ = stream_extension_take(c)
-	}
-
-	return c.used_count + wanted <= buf_slots(c)
+	return stream_pages_take(c, c.used_count + wanted)
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
@@ -1954,20 +2096,14 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 
 		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
 
-		if i >= buf_slots(c) && i < CONNECTION_STREAMS {
-			_ = stream_extension_take(c)
-		}
-
-		if i >= buf_slots(c) {
+		if !stream_pages_take(c, i + 1) {
 			break
 		}
 
 		buf := buf_at(c, i)
 		assert(!buf.used)
-		buf^ = { used = true, id = id }
-		id_index_insert(&c.buf_index, id, i)
-		c.used_at[i] = u8(c.used_count)
-		c.used_slots[c.used_count] = u8(i)
+		buf^ = { used = true, id = id, slot = u8(i) }
+		id_index_insert(&c.buf_index, c, id, i, buf_id)
 		c.used_count += 1
 		used_mark(c, i, true)
 		return buf
@@ -1995,6 +2131,10 @@ open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
 
 	if id >> 2 > next {
 		return nil, .Stream_Order
+	}
+
+	if buf == nil && !credit_opens(c, id) {
+		return nil, .Capacity
 	}
 
 	if buf == nil {
@@ -2048,6 +2188,7 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 	}
 
 	c.opened[id & 3] = index + 1
+	credit_opened(c, int(id >> 1 & 1))
 	return buf, false, .None
 }
 
@@ -2098,55 +2239,55 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 }
 
 reap :: proc(c: ^Connection) {
-	for i in 0 ..< c.reap_count {
-		slot := c.reap_slots[i]
-		c.reap_listed[slot] = false
-		b := buf_at(c, int(slot))
+	for &marked, w in c.reap_mask {
+		for marked != 0 {
+			b := buf_at(c, w * 64 + int(intrinsics.count_trailing_zeros(marked)))
+			marked &= marked - 1
 
-		if !b.used {
-			continue
+			if reap_ready(c, b) {
+				reap_record(c, b)
+			}
 		}
-
-		if !reap_ready(c, b) {
-			continue
-		}
-
-		local := b.id % 2 == u64(c.role)
-
-		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
-			c.max_data_dirty = true
-		}
-
-		if kind := b.id >> 1 & 1;
-		   c.raise_stream_limits && !local && c.recv_streams[kind] < u64(1) << 60 {
-			c.recv_streams[kind] += 1
-			c.max_streams_dirty[kind] = true
-			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
-		}
-
-		win_clear(c, b, .Send)
-		win_clear(c, b, .Recv)
-		release_record(c, b)
 	}
 
-	c.reap_count = 0
-
 	when ODIN_TEST {
-		for slot in used_records(c) {
-			assert(!reap_ready(c, buf_at(c, int(slot))), "a record ready to release was not marked")
+		walk: Used_Walk
+
+		for b in used_records(c, &walk) {
+			assert(!reap_ready(c, b), "a record ready to release was not marked")
 		}
 	}
 }
 
-reap_mark :: proc(c: ^Connection, b: ^Buf) {
-	slot := buf_index(c, b)
+reap_record :: proc(c: ^Connection, b: ^Buf) {
+	local := b.id % 2 == u64(c.role)
+	kind := int(b.id >> 1 & 1)
 
-	if !c.reap_listed[slot] {
-		assert(c.reap_count < CONNECTION_STREAMS)
-		c.reap_listed[slot] = true
-		c.reap_slots[c.reap_count] = u8(slot)
-		c.reap_count += 1
+	if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
+		max_data_owe(c)
 	}
+
+	c.credit.reaped[b.id & 3] += 1
+
+	if c.raise_stream_limits &&
+	   !local &&
+	   c.recv_streams[kind] < u64(1) << 60 &&
+	   credit_reap_grants(c, kind) {
+		c.recv_streams[kind] += 1
+		c.max_streams_dirty[kind] = true
+		c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
+	}
+
+	win_clear(c, b, .Send)
+	win_clear(c, b, .Recv)
+	release_record(c, b)
+	assert(credit_covered(c), "a connection grants streams it holds no records for")
+}
+
+reap_mark :: proc(c: ^Connection, b: ^Buf) {
+	assert(b.used, "a free record was marked for release")
+	slot := buf_index(c, b)
+	c.reap_mask[slot / 64] |= 1 << uint(slot % 64)
 }
 
 reap_ready :: proc(c: ^Connection, b: ^Buf) -> bool {
@@ -2160,10 +2301,9 @@ reap_ready :: proc(c: ^Connection, b: ^Buf) -> bool {
 	}
 
 	if !uni || !local {
-		complete := b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
+		read := b.recv_reset && b.reset_read || b.recv_fin && b.fin_read
 
-		if !(b.recv_reset && (b.reset_read || b.want_stop) ||
-			   b.recv_fin && (b.fin_read || b.want_stop && complete)) {
+		if !read && !(b.want_stop && stream_whole(b)) {
 			return false
 		}
 	}
@@ -2278,7 +2418,11 @@ three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 previous_keys_tick :: proc(c: ^Connection, now: i64) {
 	if c.hs.one_rtt_read.has_prev && c.previous_keys_until != 0 && now >= c.previous_keys_until {
 		packet_keys_discard_previous(&c.hs.one_rtt_read)
-		packet_generations_discard_previous(&c.ciphers.read_generations)
+
+		if ciphers := ciphers_held(c); ciphers != nil {
+			packet_generations_discard_previous(&ciphers.read_generations)
+		}
+
 		c.previous_keys_until = 0
 	}
 }
@@ -2323,7 +2467,16 @@ closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
 	}
 
 	c.output_eliciting = false
-	return copy(dst, c.closing_packet[:c.closing_len]), true
+	return copy(dst, closing_octets(c)), true
+}
+
+closing_octets :: proc(c: ^Connection) -> []u8 {
+	if c.closing_len <= len(c.closing_packet) {
+		return c.closing_packet[:c.closing_len]
+	}
+
+	assert(c.spaces != nil, "a connection past its handshake sent a long CONNECTION_CLOSE")
+	return c.spaces.closing_packet[:c.closing_len]
 }
 
 closing_end :: proc(c: ^Connection) {
@@ -2332,26 +2485,30 @@ closing_end :: proc(c: ^Connection) {
 }
 
 closing_wipe :: proc(c: ^Connection) {
-	if c.closing_len > 0 {
-		crypto.zero_explicit(&c.closing_packet, c.closing_len)
-	}
-
+	octets := closing_octets(c)
+	crypto.zero_explicit(raw_data(octets), len(octets))
 	c.closing_len = 0
 }
 
 rewind :: proc(c: ^Connection, space: Space) {
+	own := c.spaces
+
 	switch space {
 	case .Initial:
-		if c.role == .Client && !c.accepted {
-			c.ch_off = 0
+		if own == nil {
+			return
 		}
 
-		if c.role == .Server && !c.got_handshake {
-			c.sh_off = 0
+		if c.role == .Client && !c.accepted {
+			own.ch_off = 0
+		}
+
+		if c.role == .Server {
+			own.sh_off = 0
 		}
 	case .Handshake:
-		if c.role == .Server && !c.got_finished {
-			c.flight_off = 0
+		if own != nil && c.role == .Server && !c.got_finished {
+			own.flight_off = 0
 		}
 
 		if c.role == .Client && !c.seen_done {
@@ -2367,10 +2524,16 @@ prefix_ok :: proc(buf, expect: []u8) -> bool {
 }
 
 advance_crypto :: proc(c: ^Connection) -> Connection_Error {
+	own := c.spaces
+
+	if own == nil {
+		return .None
+	}
+
 	if c.role == .Server && !c.server_keys {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 
-		if err == .None && prefix_ok(got, c.material.client_hello) {
+		if err == .None && prefix_ok(got, own.material.client_hello) {
 			if e := install_server_keys(c); e != .None {
 				return e
 			}
@@ -2380,18 +2543,19 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && !c.accepted {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 
-		if err == .None && prefix_ok(got, c.material.server_hello) {
-			keys_before := c.hs
+		if err == .None && prefix_ok(got, own.material.server_hello) {
+			keys_before: Handshake_Saved
+			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			he := handshake_accept_client_hello(
 				&c.hs,
-				c.shared,
-				c.material.client_hello,
-				c.material.server_hello,
-				c.material.params,
+				own.material.shared,
+				own.material.client_hello,
+				own.material.server_hello,
+				own.material.params,
 			)
 			if he != nil {
-				c.hs = keys_before
+				handshake_copy(&c.hs, &keys_before.handshake)
 				fail(c, "client hello", tls.quic_crypto_error(he))
 				return .Handshake
 			}
@@ -2408,26 +2572,27 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && c.accepted && !c.authed {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
 
-		if err == .None && prefix_ok(got, c.material.server_flight) {
-			keys_before := c.hs
+		if err == .None && prefix_ok(got, own.material.server_flight) {
+			keys_before: Handshake_Saved
+			handshake_save(&keys_before, &c.hs)
 			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			ae := handshake_authenticate_server(
 				&c.hs,
-				c.material.client_hello,
-				c.material.server_hello,
-				c.material.server_flight,
-				c.material.server_name,
-				c.material.roots,
-				c.material.now,
-				c.material.params,
+				own.material.client_hello,
+				own.material.server_hello,
+				own.material.server_flight,
+				own.material.server_name,
+				own.material.roots,
+				own.material.now,
+				own.material.params,
 			)
 			if ae != nil {
-				c.hs = keys_before
+				handshake_copy(&c.hs, &keys_before.handshake)
 				fail(c, "authenticate", tls.quic_crypto_error(ae))
 				return .Handshake
 			}
 
-			one_rtt_ciphers_key(&c.ciphers, &c.hs)
+			ciphers_renew(c)
 
 			c.authed = true
 		}
@@ -2435,7 +2600,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 
 	if c.role == .Server && c.server_keys && !c.got_finished {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
-		expect := c.expected_finished[:tls.FINISHED_MESSAGE_SIZE]
+		expect := own.expected_finished[:tls.FINISHED_MESSAGE_SIZE]
 
 		if err == .None && prefix_ok(got, expect) {
 			if recovery_confirm_handshake(&c.model) != .None {
@@ -2443,6 +2608,7 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				return .Handshake
 			}
 
+			handshake_server_confirm(&c.hs)
 			c.got_finished = true
 			if c.phase == .Handshake {
 				c.phase = .Established
@@ -2454,13 +2620,14 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 }
 
 install_server_keys :: proc(c: ^Connection) -> Connection_Error {
-	shared := c.shared
+	own := c.spaces
+	shared := own.material.shared
 	defer crypto.zero_explicit(&shared, size_of(shared))
 	hs, he := tls.quic_handshake_secrets(
 		shared,
-		c.material.client_hello,
-		c.material.server_hello,
-		c.material.params,
+		own.material.client_hello,
+		own.material.server_hello,
+		own.material.params,
 	)
 	defer tls.quic_handshake_keys_clear(&hs)
 	if he != nil {
@@ -2492,17 +2659,17 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 
 	c.hs.handshake_secret = hs.handshake_secret
 	c.hs.have_handshake = true
-	c.hs.local_parameters = c.material.params
+	c.hs.local_parameters = own.material.params
 	app, finished, ae := tls.quic_application_secrets(
 		hs.handshake_secret,
-		c.material.client_hello,
-		c.material.server_hello,
-		c.material.server_flight,
-		c.material.server_name,
-		c.material.roots,
-		c.material.now,
-		c.material.params,
-		c.material.params,
+		own.material.client_hello,
+		own.material.server_hello,
+		own.material.server_flight,
+		own.material.server_name,
+		own.material.roots,
+		own.material.now,
+		own.material.params,
+		own.material.params,
 	)
 	defer tls.quic_application_keys_clear(&app)
 	defer crypto.zero_explicit(&finished, size_of(finished))
@@ -2533,9 +2700,9 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 		return .Handshake
 	}
 
-	one_rtt_ciphers_key(&c.ciphers, &c.hs)
+	ciphers_renew(c)
 
-	c.expected_finished = finished
+	own.expected_finished = finished
 	c.hs.have_one_rtt = true
 	c.hs.peer_authenticated = true
 	c.hs.handshake_complete = true
@@ -2576,63 +2743,81 @@ shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 	return req
 }
 
-stream_fits_recv :: proc(
-	c: ^Connection,
-	f: Stream_Frame,
-	need: ^int,
-	frontier_need: ^int = nil,
-) -> (fits: bool, beyond_credit: bool) {
-	if u64(len(f.data)) > max(u64) - f.offset {
-		return false, false
-	}
+stream_news :: proc(c: ^Connection, f: Stream_Frame) -> (b: ^Buf, from, end: u64, fresh: bool) {
+	b = find_buf(c, f.id)
+	base := b.recv_base if b != nil else 0
+	from = max(f.offset, base)
+	end = f.offset + u64(len(f.data))
 
-	buf := find_buf(c, f.id)
-	base: u64
-	if buf != nil {
-		base = buf.recv_base
-	}
+	if end <= base { return }
+	if b != nil && b.recv_reset { return }
+	if b == nil && stream_closed(c, f.id) { return }
+	if f.id % 2 == u64(c.role) && f.id & 2 != 0 { return }
 
-	end := f.offset + u64(len(f.data))
+	return b, from, end, true
+}
 
-	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, f.id) {
-		return true, false
-	}
+streams_beyond_credit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
 
-	if !(f.id % 2 == u64(c.role) && f.id & 2 != 0) {
-		credit := c.model.max_stream_data_recv
-
-		if buf != nil && buf.recv_credit != 0 {
-			credit = buf.recv_credit
-		}
-
-		if end > credit {
-			return false, true
+	for f in walk_streams(&streams_walk) {
+		if stream_beyond_credit(c, f) {
+			return true
 		}
 	}
+
+	return false
+}
+
+stream_beyond_credit :: proc(c: ^Connection, f: Stream_Frame) -> bool {
+	b, _, end, fresh := stream_news(c, f)
+
+	if !fresh {
+		return false
+	}
+
+	if b != nil && b.recv_credit != 0 {
+		return end > b.recv_credit
+	}
+
+	return end > recovery_receive_start(&c.model, f.id)
+}
+
+streams_fit :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
+	need := 0
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, parsed)
+
+	for f in walk_streams(&streams_walk) {
+		blocks, fits := stream_need(c, f)
+
+		if !fits {
+			return false
+		}
+
+		need += blocks
+	}
+
+	has, _ := pool_has(c, .Recv, need)
+
+	return has
+}
+
+stream_need :: proc(c: ^Connection, f: Stream_Frame) -> (blocks: int, fits: bool) {
+	b, from, end, fresh := stream_news(c, f)
+
+	if !fresh || b != nil && b.want_stop {
+		return 0, true
+	}
+
+	base := b.recv_base if b != nil else 0
 
 	if end - base > u64(c.streams.window[.Recv]) {
-		return false, false
+		return 0, false
 	}
 
-	missing := win_missing(c, buf, .Recv, max(f.offset, base), end)
-	need^ += missing
-	frontier := base
-
-	if buf != nil {
-		frontier += u64(buf.recv_n)
-	}
-
-	floor := 0
-
-	if frontier_need != nil {
-		if f.offset <= frontier && end > frontier {
-			frontier_need^ += missing
-		}
-
-		floor = frontier_need^
-	}
-
-	return pool_has(c, .Recv, need^, floor), false
+	return win_need(c, b, .Recv, from, end), true
 }
 
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -> Connection_Error {
@@ -2641,23 +2826,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 
 	for f in walk_streams(&streams_walk) {
 		if e := receive_stream(c, f); e != .None {
-			if c.reason == "" {
-				c.reason = "receive stream"
-			}
-
-			if c.phase != .Failed && e != .Discarded {
-				code: u64 = 0xa
-				#partial switch e {
-				case .Flow_Control:
-					code = 0x3
-				case .Capacity, .Allocation:
-					code = 0x1
-				}
-
-				fail(c, c.reason, code)
-			}
-
-			return e
+			return stream_receive_failed(c, e)
 		}
 	}
 
@@ -2669,10 +2838,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				continue
 			}
 
-			if path_response_push(&c.path_response_queue, &c.path_response_n, frame.token) {
-				c.path_response_pending = true
-				c.path_response_token = c.path_response_queue[0]
-			}
+			_ = path_response_push(&c.path_responses, 0, frame.token)
 		}
 	}
 
@@ -2721,7 +2887,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				return e
 			}
 
-		} else if c.hs.crypto[int(level)].released {
+		} else if c.hs.levels == nil {
 			continue
 		} else {
 			if handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {
@@ -2756,12 +2922,17 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 				return .Protocol
 			}
 
-			if buf.recv_fin && buf.recv_base + u64(buf.recv_n) == buf.recv_final {
+			if buf.recv_fin && stream_whole(buf) {
 				continue
 			}
 
 			if e := recovery_stream_receive_reset(&c.model, f.id, f.final); e != .None {
-				credit := buf.recv_credit if buf.recv_credit != 0 else c.model.max_stream_data_recv
+				credit := buf.recv_credit
+
+				if credit == 0 {
+					credit = recovery_receive_start(&c.model, f.id)
+				}
+
 				code: u64 = 0x3 if e == .Flow_Control || f.final > credit else 0x6
 				fail(c, "RESET_STREAM", code)
 				return map_recovery(e)
@@ -2775,6 +2946,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 			buf.recv_held = 0
 			win_clear(c, buf, .Recv)
 		}
+	}
+
+	if parsed.data_blocked_frame {
+		credit_peer_waits(c)
 	}
 
 	blocked_walk: Parsed_Walk = ---
@@ -2997,10 +3172,6 @@ send_crypto :: proc(
 		}
 	}
 
-	if level == .Handshake && c.role == .Server {
-		c.got_handshake = true
-	}
-
 	return n, .None
 }
 
@@ -3036,10 +3207,8 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		return 0, err
 	}
 
-	if !record_tx(c, { pn = pn, done = true }) {
-		fail(c, "retention journal full", 0x1)
-		return 0, .Failed
-	}
+	recorded := record_tx(c, { pn = pn, done = true })
+	assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 	c.done_sent = true
 	c.force_probe = false
@@ -3122,7 +3291,7 @@ send_close_with :: proc(
 		connection_close = true,
 	}
 
-	frame: [32]u8
+	frame: [CLOSING_FRAME_MAX]u8
 	at, ok := encode_close(frame[:], 0, 0 if application else code)
 
 	if application {
@@ -3144,9 +3313,11 @@ send_close_with :: proc(
 	}
 
 	c.close_sent = true
+	sync_tx(c)
+	flight_settle(c)
 	closing_wipe(c)
-	assert(n <= len(c.closing_packet))
-	c.closing_len = copy(c.closing_packet[:], dst[:n])
+	c.closing_len = n
+	copy(closing_octets(c), dst[:n])
 	c.closing_received = 0
 	c.closing_due = false
 	if c.phase == .Failed {
@@ -3171,6 +3342,8 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_E
 		if !ready {
 			continue
 		}
+
+		assert(hi >= lo && hi - lo < K_RECV_WINDOW)
 
 		if space == .Application && !c.model.handshake_confirmed {
 			continue
@@ -3455,6 +3628,7 @@ seal_and_emit :: proc(
 		}
 	}
 
+	ciphers := ciphers_take(c, level)
 	sealed, serr := handshake_payload_seal(
 		&c.hs,
 		packet[header:],
@@ -3462,7 +3636,7 @@ seal_and_emit :: proc(
 		plaintext,
 		level,
 		full,
-		ciphers = &c.ciphers,
+		ciphers = ciphers,
 	)
 	crypto.zero_explicit(raw_data(plaintext), len(plaintext))
 	crypto.zero_explicit(raw_data(content), len(content))
@@ -3477,7 +3651,7 @@ seal_and_emit :: proc(
 		   packet,
 		   level,
 		   c.peer_cid_len,
-		   ciphers = &c.ciphers,
+		   ciphers = ciphers,
 	   ) !=
 	   .None {
 		fail(c, "header protection")
@@ -3666,7 +3840,9 @@ stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 
 	b.want_stop = true
 	b.stop_error = code
+	b.stop_acked = stream_whole(b)
 	c.stop_pending = true
+	stream_discard(c, b)
 	reap_mark(c, b)
 	reap(c)
 	return .None
@@ -3730,10 +3906,8 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		}
 
 		c.force_probe = false
-		if !record_tx(c, { pn = pn, id = b.id, stop = true }) {
-			fail(c, "stop retention", 0x1)
-			return 0, .Failed, true
-		}
+		recorded := record_tx(c, { pn = pn, id = b.id, stop = true })
+		assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
 		b.stop_sent = true
 		b.stop_retry = false
@@ -3819,9 +3993,16 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	}
 
 	pto := recovery_base_pto(&c.model)
+	reason := "idle timeout"
 
 	if !idle_expired(&c.idle, pto, now) {
-		return false
+		at, armed := ack_deadline(c)
+
+		if !armed || now < at {
+			return false
+		}
+
+		reason = "no acknowledgment"
 	}
 
 	clock := c.idle
@@ -3831,7 +4012,7 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	c.idle_expiry_pto = pto
 	c.initialized = true
 	c.phase = .Closed
-	c.reason = "idle timeout"
+	c.reason = reason
 	return true
 }
 
@@ -3843,7 +4024,7 @@ reset_now :: proc() -> i64 {
 	return time.to_unix_nanoseconds(turn_clock_wall()) / i64(time.Millisecond)
 }
 
-migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
+migration_release_local :: proc(c: ^Connection, entry: ^CID_Local) {
 	if c.migration.reset_secrets != nil && entry.reset_lease.held {
 		_ = reset_cid_release(c.migration.reset_secrets, &entry.reset_lease, reset_now())
 	}
@@ -3862,7 +4043,6 @@ reset_terminal :: proc(c: ^Connection) {
 	spaces_release(c)
 	flight_give(c)
 	early_controls_give(c)
-	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }
 

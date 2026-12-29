@@ -1224,6 +1224,7 @@ Optimal :: struct {
 	group_count:  int,
 	group_leads:  [256]u16,
 	recent_long:  int,
+	relaxed:      int,
 }
 
 optimal_make :: proc(
@@ -2284,6 +2285,7 @@ shortest_path :: proc(
 
 		cached := o.matches[o.match_start[at]:o.match_start[at + 1]]
 		o.recent_long = 0
+		o.relaxed += 1
 		relax(e, o, starts[:started], at, start + at, limit, cached)
 
 		if len(cached) == 1 && int(cached[0].length) > OPTIMAL_LONG {

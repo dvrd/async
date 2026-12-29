@@ -56,6 +56,7 @@ Exchange_Body :: struct {
 	_stream:          budget.Lease,
 	_charges:         []budget.Lease,
 	_admission_error: budget.Scope_Error,
+	_store:           ^Exchange_Store,
 	_notify:          Exchange_Notify,
 	_notify_user:     rawptr,
 }
@@ -64,6 +65,22 @@ Exchange_Notify :: #type proc(user: rawptr)
 
 exchange_notify_set :: proc(exchange: ^Exchange_Body, notify: Exchange_Notify, user: rawptr) {
 	exchange._notify, exchange._notify_user = notify, user
+}
+
+exchange_bind :: proc(exchange: ^Exchange_Body, store: ^Exchange_Store) {
+	assert(exchange_bindable(exchange))
+	assert(store != nil && !store.ended)
+	exchange._store = store
+
+	for exchange_release_body(exchange) {}
+}
+
+exchange_bindable :: proc(exchange: ^Exchange_Body) -> bool {
+	return exchange_serving(exchange) && exchange._store == nil
+}
+
+exchange_unbind :: proc(exchange: ^Exchange_Body) {
+	exchange._store = nil
 }
 
 exchange_notify :: proc(exchange: ^Exchange_Body) {
@@ -288,6 +305,10 @@ exchange_submit_backing :: proc(
 		return .Limit_Exceeded
 	}
 
+	if exchange._store != nil {
+		return exchange_submit_copy(exchange, chunk, backing)
+	}
+
 	if queue.count == len(queue.slots) { return .Backpressure }
 	if len(chunk.storage) > queue.byte_limit - queue.retained_bytes { return .Backpressure }
 
@@ -310,6 +331,45 @@ exchange_submit_backing :: proc(
 	exchange.produced_bytes += bytes
 	exchange_notify(exchange)
 	budget.release_scope(&admission.previous)
+
+	return .Accepted
+}
+
+exchange_submit_copy :: proc(
+	exchange: ^Exchange_Body,
+	chunk: ^owned.Chunk,
+	backing: Exchange_Backing,
+) -> Exchange_Submit_Result {
+	store, queue := exchange._store, &exchange._body
+	releases := chunk.release != nil
+
+	if _, _, error, _ := budget.admit_chunk({}, chunk.storage, chunk.allocator, releases, backing);
+	   error != .None {
+		return .Invalid
+	}
+
+	if len(chunk.data) > store.most { return .Limit_Exceeded }
+	if store.chunks >= len(queue.slots) { return .Backpressure }
+	if len(chunk.data) > queue.byte_limit - store.held { return .Backpressure }
+
+	if store.held > 0 && budget.block_tally_left(store.arena.pool) <= 0 {
+		return .Backpressure
+	}
+
+	if refused := exchange_store_add(store, chunk.data); refused != nil {
+		if rejection, scoped := refused.(budget.Scope_Error); scoped {
+			exchange._admission_error = rejection
+			return .Budget_Rejected
+		}
+
+		store.refused = true
+		exchange_notify(exchange)
+		return .Backpressure
+	}
+
+	exchange.produced_bytes += i64(len(chunk.data))
+	exchange_notify(exchange)
+	owned.destroy(chunk)
 
 	return .Accepted
 }
@@ -379,52 +439,6 @@ exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 	return released
 }
 
-exchange_body_chunk :: proc(exchange: ^Exchange_Body) -> (^owned.Chunk, bool) {
-	if !exchange_serving(exchange) || exchange._body.count == 0 {
-		return nil, false
-	}
-
-	return &exchange._body.slots[exchange._body.head], true
-}
-
-exchange_take_body :: proc(
-	exchange: ^Exchange_Body,
-	destination: ^owned.Chunk,
-) -> (
-	charge: budget.Lease,
-	ok: bool,
-) {
-	if !exchange_serving(exchange) || exchange._body.count == 0 {
-		return {}, false
-	}
-
-	index := exchange._body.head
-
-	if !owned.queue_take_front(&exchange._body, destination) {
-		return {}, false
-	}
-
-	if exchange._managed {
-		charge = exchange._charges[index]
-		exchange._charges[index] = {}
-	}
-
-	return charge, true
-}
-
-exchange_return_body :: proc(
-	exchange: ^Exchange_Body,
-	source: ^owned.Chunk,
-	charge: budget.Lease,
-) {
-	returned := owned.queue_return_front(&exchange._body, source)
-	assert(returned == .Accepted)
-
-	if exchange._managed {
-		exchange._charges[exchange._body.head] = charge
-	}
-}
-
 exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
 	return exchange != nil && (exchange.state == .Producing || exchange.state == .Finishing)
 }
@@ -432,6 +446,10 @@ exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
 exchange_retained_bytes :: proc(exchange: ^Exchange_Body) -> int {
 	if exchange == nil {
 		return 0
+	}
+
+	if exchange._store != nil {
+		return exchange._store.held
 	}
 
 	return exchange._body.retained_bytes
@@ -442,7 +460,7 @@ exchange_complete :: proc(exchange: ^Exchange_Body) -> Error {
 		return .Wrong_Phase
 	}
 
-	if exchange._body.count != 0 {
+	if exchange._body.count != 0 || exchange_store_waits(exchange._store) {
 		return .Wrong_Phase
 	}
 
@@ -508,6 +526,7 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	exchange._head_storage = nil
 	exchange._allocator = {}
 	exchange._charges = nil
+	exchange._store = nil
 	exchange._tree = {}
 	exchange._stream = {}
 	exchange._managed = false

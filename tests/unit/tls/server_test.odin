@@ -115,10 +115,12 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 		.Invalid_Owner,
 	)
 	for config in ([]Server_Handshake_Config {
-			{44, 128, nil, nil, .Compatible, nil},
-			{65537, 128, nil, nil, .Compatible, nil},
-			{65536, 0, nil, nil, .Compatible, nil},
-			{65536, 129, nil, nil, .Compatible, nil},
+			{44, 128, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE},
+			{65537, 128, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE},
+			{65536, 0, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE},
+			{65536, 129, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE},
+			{65536, 128, nil, nil, .Compatible, nil, 7},
+			{65536, 128, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE + 1},
 		}) {
 		testing.expect_value(t, engine_server_handshake_init(&o, config, context.allocator), .Invalid_Config)
 		testing.expect(t, o._self == nil)
@@ -204,7 +206,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	o: Server_Handshake
-	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible, nil}
+	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE}
 	engine_server_handshake_init(&o, config, owner_test_allocator(&a))
 	for i in 0 ..< len(wire) {
 		n, status, e := engine_server_handshake_feed(&o, .Initial, wire[i:i + 1])
@@ -232,7 +234,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 	b := Owner_Test_Audit {
 		backing = context.allocator,
 	}
-	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible, nil}, owner_test_allocator(&b))
+	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible, nil, MAX_CERTIFICATE_MESSAGE_SIZE}, owner_test_allocator(&b))
 	n, _, e := engine_server_handshake_feed(&p, .Initial, wire)
 	testing.expect_value(t, n, 4)
 	testing.expect_value(t, e, .Limit_Exceeded)
@@ -3737,7 +3739,10 @@ server_short_client_authentication_message_is_malformed :: proc(t: ^testing.T) {
 		{{11, 0, 0, 0}, .Malformed_Message},
 		{{11, 0x7f, 0xff, 0xff}, .Limit_Exceeded},
 		{{11, 0, 0, 4}, nil},
+		{{11, 0, 0xff, 0xfc}, nil},
+		{{11, 0, 0xff, 0xfd}, .Limit_Exceeded},
 	}
+	config.max_client_certificate_bytes = 0x10000
 	for row in rows {
 		owner: Server_Handshake
 		assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)

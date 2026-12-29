@@ -91,6 +91,15 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 	}
 }
 
+socket_has_room :: proc(socket: net.TCP_Socket) -> bool {
+	asked := posix.pollfd {
+		fd     = posix.FD(socket),
+		events = { .OUT },
+	}
+
+	return posix.poll(&asked, 1, 0) != 0
+}
+
 socket_probe_once :: proc(socket: net.TCP_Socket) -> (Stream_Probe, Error) {
 	byte: u8
 	count := posix.recv(posix.FD(socket), &byte, 1, { .PEEK })

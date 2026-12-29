@@ -7,11 +7,12 @@ import "core:sys/posix"
 import "core:time"
 
 Pool_Spec :: struct {
-	name:    string,
-	stride:  int,
-	count:   int,
-	align:   int,
-	sharded: bool,
+	name:      string,
+	stride:    int,
+	count:     int,
+	align:     int,
+	sharded:   bool,
+	on_demand: bool,
 }
 
 Memory_Plan :: struct {
@@ -46,6 +47,7 @@ pool_spec_bytes :: proc(spec: Pool_Spec) -> (i64, bool) {
 }
 
 pool_spec_align :: proc(spec: Pool_Spec) -> int {
+	if spec.on_demand do return REGION_PAGE_BYTES
 	return BLOCK_ALIGNMENT if spec.align == 0 else spec.align
 }
 
@@ -61,10 +63,11 @@ memory_plan_layout :: proc(plan: Memory_Plan, offsets: []i64) -> (i64, bool) {
 		bytes, valid := pool_spec_bytes(spec)
 
 		if !valid do return 0, false
-		if total > max(i64) - (align - 1) - bytes do return 0, false
+		if total > max(i64) - 2 * REGION_PAGE_BYTES - bytes do return 0, false
 		total = (total + align - 1) &~ (align - 1)
 		if len(offsets) > 0 do offsets[index] = total
 		total += bytes
+		if spec.on_demand do total = region_page_round(total)
 	}
 
 	return total, true
@@ -83,9 +86,10 @@ region_reserve :: proc(region: ^Region, plan: Memory_Plan) -> Error {
 	}
 
 	if carved > plan.region_bytes - plan.kernel_bytes do return Allocator_Error.Invalid_Config
+	if len(plan.specs) > REGION_MAX_POOLS do return Allocator_Error.Invalid_Config
 	region^ = {}
 	if carved == 0 do return nil
-	reserved := (carved + REGION_PAGE_BYTES - 1) &~ (REGION_PAGE_BYTES - 1)
+	reserved := region_page_round(carved)
 	flags := transmute(posix.Map_Flags)i32(REGION_MAP_NORESERVE)
 	flags += { .ANONYMOUS, .PRIVATE }
 	base := posix.mmap(nil, uint(reserved), { .READ, .WRITE }, flags)
@@ -93,15 +97,40 @@ region_reserve :: proc(region: ^Region, plan: Memory_Plan) -> Error {
 	if base == posix.MAP_FAILED || base == nil do return mem.Allocator_Error.Out_Of_Memory
 	assert(uintptr(base) % REGION_PAGE_BYTES == 0)
 	start := time.tick_now()
-	region_prefault(cast([^]u8)base, reserved)
+	prefaulted := region_prefault_plan(cast([^]u8)base, reserved, plan)
 	region^ = {
 		base              = cast([^]u8)base,
 		reserved_bytes    = reserved,
-		prefaulted_bytes  = reserved,
+		prefaulted_bytes  = prefaulted,
 		prefault_duration = time.tick_since(start),
 	}
 
 	return nil
+}
+
+region_page_round :: proc(bytes: i64) -> i64 {
+	return (bytes + REGION_PAGE_BYTES - 1) &~ (REGION_PAGE_BYTES - 1)
+}
+
+region_prefault_plan :: proc(base: [^]u8, reserved: i64, plan: Memory_Plan) -> i64 {
+	offsets: [REGION_MAX_POOLS]i64
+	_, valid := memory_plan_layout(plan, offsets[:len(plan.specs)])
+
+	assert(valid)
+	prefaulted, at: i64
+
+	for spec, index in plan.specs {
+		if !spec.on_demand do continue
+		bytes, _ := pool_spec_bytes(spec)
+
+		region_prefault(base[at:], offsets[index] - at)
+		prefaulted += offsets[index] - at
+		at = offsets[index] + region_page_round(bytes)
+		memory_small_pages(base[offsets[index]:at])
+	}
+
+	region_prefault(base[at:], reserved - at)
+	return prefaulted + reserved - at
 }
 
 region_prefault :: proc(base: [^]u8, bytes: i64) {
@@ -127,7 +156,7 @@ region_slice :: proc(region: ^Region, plan: Memory_Plan, index: int) -> []u8 {
 	carved, valid := memory_plan_layout(plan, offsets[:len(plan.specs)])
 
 	assert(valid)
-	assert(carved <= region.prefaulted_bytes)
+	assert(carved <= region.reserved_bytes)
 	bytes, _ := pool_spec_bytes(plan.specs[index])
 
 	return region.base[offsets[index]:][:bytes]
@@ -191,6 +220,28 @@ sharded_pool_init_shared :: proc(
 	return .None
 }
 
+sharded_pool_init_on_demand :: proc(
+	sharded: ^Sharded_Pool,
+	region: []u8,
+	stride: int,
+	pools: []Block_Pool,
+	next: []u32,
+	keep: int,
+	gauge: ^i64,
+) -> Allocator_Error {
+	if sharded == nil || len(pools) == 0 do return .Invalid_Argument
+	overflow := &sharded.overflow
+	block_overflow_init_on_demand(overflow, region, stride, next, keep, gauge) or_return
+	sharded.pools, sharded.count = pools, overflow.count
+	overflow.pools = pools
+
+	for &pool in pools {
+		block_pool_init_fixed(&pool, nil, stride, 0, overflow) or_return
+	}
+
+	return .None
+}
+
 sharded_pool_keep :: proc(count, workers: int) -> int {
 	share := count / (workers + 1)
 
@@ -202,6 +253,7 @@ sharded_pool_destroy :: proc(sharded: ^Sharded_Pool) {
 		block_pool_destroy(&pool)
 	}
 
+	block_demand_end(&sharded.overflow.demand)
 	sharded^ = {}
 }
 

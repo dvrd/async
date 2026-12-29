@@ -5,6 +5,7 @@ import "core:crypto/x509"
 import "core:io"
 import "core:net"
 import "core:testing"
+import "core:time"
 
 @(test)
 socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
@@ -247,4 +248,58 @@ client_handshake_reports_a_socket_that_cannot_be_made_blocking :: proc(t: ^testi
 
 	testing.expect(t, err != nil, "an invalid handle must not read as success")
 	testing.expect_value(t, err, Error(General_Error.Nonblocking_Socket))
+}
+
+@(test)
+socket_deadline_step_bounds_a_wait_by_the_nearer_of_deadline_and_caller_timeout :: proc(
+	t: ^testing.T,
+) {
+	now := time.unix(1_800_000_000, 0)
+	deadline := time.time_add(now, 2 * time.Second)
+
+	step, timeout := socket_deadline_step({}, now, 0)
+	testing.expect_value(t, step, Socket_Deadline_Step.Caller_Timeout)
+	testing.expect_value(t, timeout, time.Duration(0))
+
+	step, timeout = socket_deadline_step({}, now, 5 * time.Second)
+	testing.expect_value(t, step, Socket_Deadline_Step.Caller_Timeout)
+
+	step, timeout = socket_deadline_step(deadline, now, 0)
+	testing.expect_value(t, step, Socket_Deadline_Step.Deadline_Timeout)
+	testing.expect_value(t, timeout, 2 * time.Second)
+
+	step, timeout = socket_deadline_step(deadline, now, 5 * time.Second)
+	testing.expect_value(t, step, Socket_Deadline_Step.Deadline_Timeout)
+	testing.expect_value(t, timeout, 2 * time.Second)
+
+	step, timeout = socket_deadline_step(deadline, now, 2 * time.Second)
+	testing.expect_value(t, step, Socket_Deadline_Step.Caller_Timeout)
+
+	step, timeout = socket_deadline_step(deadline, now, time.Second)
+	testing.expect_value(t, step, Socket_Deadline_Step.Caller_Timeout)
+
+	almost := time.time_add(deadline, -time.Microsecond)
+	step, timeout = socket_deadline_step(deadline, almost, 0)
+	testing.expect_value(t, step, Socket_Deadline_Step.Deadline_Timeout)
+	testing.expect_value(t, timeout, time.Millisecond)
+
+	step, timeout = socket_deadline_step(deadline, deadline, 0)
+	testing.expect_value(t, step, Socket_Deadline_Step.Deadline_Passed)
+
+	step, timeout = socket_deadline_step(deadline, time.time_add(deadline, time.Second), time.Second)
+	testing.expect_value(t, step, Socket_Deadline_Step.Deadline_Passed)
+}
+
+@(test)
+client_handshake_refuses_a_negative_handshake_timeout :: proc(t: ^testing.T) {
+	socket: Socket
+	err := client_handshake(
+		&socket,
+		net.TCP_Socket(-1),
+		"localhost",
+		nil,
+		handshake_timeout = -time.Second,
+	)
+
+	testing.expect_value(t, err, Error(General_Error.Invalid_Config))
 }

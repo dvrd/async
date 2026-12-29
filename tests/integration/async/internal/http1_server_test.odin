@@ -40,6 +40,8 @@ Fixture :: struct {
 	deadline:    time.Duration,
 	deadline_error: Error,
 	slow_first:  time.Duration,
+	slow_until:  time.Tick,
+	queued:      string,
 	defer_it:    bool,
 	stream_total: int,
 	streamed:    int,
@@ -54,7 +56,9 @@ Fixture :: struct {
 	cut_error:   Error,
 	force_body:  bool,
 	bytes:       bool,
-	fitted:      [4]bool,
+	in_blocks:   [4]bool,
+	refused:     [4]Error,
+	small_send_buffer: bool,
 	hold_after:  bool,
 	duplex:      bool,
 	duplex_on:   bool,
@@ -84,6 +88,7 @@ Fixture :: struct {
 	begin_error: Error,
 	failure:     http.Error,
 	ended:       Error,
+	ended_at:    time.Tick,
 	ended_budget: Budget_Scope_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
@@ -104,6 +109,9 @@ Fixture :: struct {
 	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
 	resumes:     int,
+	squeeze:     bool,
+	squeezed_at: time.Tick,
+	others:      budget.Arena,
 
 	finished:    sync.Sema,
 }
@@ -177,6 +185,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.slow_first > 0 && f.requests == 1 {
 		time.sleep(f.slow_first)
 		f.slow_first = 0
+		f.slow_until = time.tick_now()
 	}
 	if f.duplex {
 		if !f.duplex_on {
@@ -299,18 +308,22 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
 	if f.bytes && length == i64(len(body)) {
-		fitted, error := h1_respond_bytes(c, HTTP_Status(f.status), f.headers, transmute([]u8)body)
-		assert(error == nil)
-		if f.requests <= len(f.fitted) {
-			f.fitted[f.requests - 1] = fitted
+		error := h1_respond_bytes(c, HTTP_Status(f.status), f.headers, transmute([]u8)body)
+		if f.requests <= len(f.in_blocks) {
+			f.in_blocks[f.requests - 1] = c._pieces.piece != nil
+			f.refused[f.requests - 1] = error
 		}
-		if fitted && f.hold_after {
+		if error != nil {
+			assert(h1_respond_bytes(c, .Service_Unavailable, nil, transmute([]u8)string("full")) == nil)
+		}
+		if f.squeeze {
+			fixture_squeeze(f, c)
+		}
+		if f.hold_after {
 			sync.atomic_store(&f.holding, true)
 			return .Waiting
 		}
-		if fitted {
-			return .Done
-		}
+		return .Done
 	}
 	assert(exchange_init(&f.x, method) == nil)
 	assert(exchange_respond(&f.x, {status = HTTP_Status(f.status), headers = f.headers, content_length = length}) == nil)
@@ -329,6 +342,17 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	assert(h1_respond(c, &f.x) == nil)
 
 	return .Done
+}
+
+fixture_squeeze :: proc(f: ^Fixture, c: ^H1_Server) {
+	assert(budget.arena_init(&f.others, c._blocks) == .None)
+
+	for budget.block_tally_left(c._blocks) >= c._tally.blocks / 2 {
+		_, failed := budget.arena_alloc(&f.others, 4000)
+		assert(failed == nil)
+	}
+
+	f.squeezed_at = time.tick_now()
 }
 
 fixture_resume :: proc(data: rawptr) -> Resume_Result {
@@ -359,6 +383,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		if result != .Done {
 			return result
 		}
+		f.ended_at = time.tick_now()
 		f.failure, f.ended, f.ended_budget = f.conn._failure, f.conn._error, f.conn._budget_failure
 		f.stats = h1_server_stats(&f.conn)
 		if up, ok := h1_server_detach(&f.conn); ok {
@@ -388,7 +413,15 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	if f.stream_total > 0 {
 		assert(net.set_option(client, .Receive_Buffer_Size, 4096) == .None)
+	}
+	if f.stream_total > 0 || f.small_send_buffer {
 		assert(net.set_option(accepted, .Send_Buffer_Size, 4096) == .None)
+	}
+	if f.queued != "" {
+		send_all(client, f.queued)
+		for client_test_tcp_queued(accepted) < len(f.queued) {
+			time.sleep(time.Millisecond)
+		}
 	}
 
 	f.r = r
@@ -567,32 +600,63 @@ h1_server_serves_a_later_minor_version_as_1_1 :: proc(t: ^testing.T) {
 @(test)
 h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	for partial in ([]bool{false, true}) {
-		f := new(Fixture, runtime.heap_allocator())
-		defer free(f, runtime.heap_allocator())
-		f.status, f.length, f.body = 200, -2, "hello"
-		f.slow_first = 300 * time.Millisecond
-		f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
-		run := proc(t: ^testing.T, client: net.TCP_Socket) {
-			send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
-			response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
-			expect_bytes(t, client, response)
-			expect_bytes(t, client, response)
-		}
-		if partial {
-			run = proc(t: ^testing.T, client: net.TCP_Socket) {
-				send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n")
-				response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
-				expect_bytes(t, client, response)
-				send_all(client, "Host: a\r\n\r\n")
-				expect_bytes(t, client, response)
-			}
-		}
-		with_server(t, f, run)
-		testing.expectf(t, f.requests == 2, "partial %v: %d requests", partial, f.requests)
-		testing.expect_value(t, f.paths[1], "/two")
-		testing.expect_value(t, f.stats.requests, u64(2))
-	}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.slow_first = 300 * time.Millisecond
+	f.config = h1_server_test_far_timeouts({head_timeout = 100 * time.Millisecond})
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[1], "/two")
+	testing.expect_value(t, f.stats.requests, u64(2))
+}
+
+@(test)
+h1_server_head_timeout_of_a_partly_buffered_pipelined_request_starts_after_a_slow_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	HEAD_TIMEOUT :: 100 * time.Millisecond
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.slow_first = 3 * HEAD_TIMEOUT
+	f.config = h1_server_test_far_timeouts({head_timeout = HEAD_TIMEOUT})
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		h1_server_test_guard_reads(client)
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 408"), "got %q", got)
+	})
+	waited := time.tick_diff(f.slow_until, f.ended_at)
+	testing.expectf(t, waited >= HEAD_TIMEOUT, "answered 408 %v after the slow handler ended", waited)
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+}
+
+@(test)
+h1_server_serves_a_pipelined_request_whose_head_ends_after_the_first_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = h1_server_test_far_timeouts({})
+	f.queued = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		send_all(client, "Host: a\r\n\r\n")
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[1], "/two")
+	testing.expect_value(t, f.stats.requests, u64(2))
 }
 
 @(test)
@@ -647,7 +711,7 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 		})
 		free_all(context.temp_allocator)
 		testing.expect_value(t, f.requests, 3)
-		testing.expect_value(t, f.fitted, [4]bool{bytes, bytes, bytes, false})
+		testing.expect_value(t, f.in_blocks, [4]bool{})
 		testing.expect(t, !f.closed_seen, "a finished request gets no closed call")
 		testing.expect_value(t, f.failure, nil)
 
@@ -658,7 +722,6 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 			send_all(client, "DELETE /x HTTP/1.1\r\nHost: a\r\n\r\n")
 			expect_bytes(t, client, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
 		})
-		testing.expect_value(t, g.fitted[0], bytes)
 	}
 
 	k := new(Fixture, runtime.heap_allocator())
@@ -673,7 +736,189 @@ h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
 	})
 	free_all(context.temp_allocator)
 	testing.expect_value(t, k.requests, 1)
-	testing.expect(t, !k.fitted[0], "a body past the response buffer fitted")
+	testing.expect(t, k.in_blocks[0], "a body past the response buffer is not in blocks")
+}
+
+h1_kept_answers :: proc(t: ^testing.T, count, body_bytes: int, taken: bool) {
+	region, reserved := mem.alloc_bytes(
+		count * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, runtime.heap_allocator())
+	}
+	blocks: budget.Block_Pool
+	fixed := budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, count, nil)
+	assert(fixed == .None)
+	defer budget.block_pool_destroy(&blocks)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.small_send_buffer = true
+	body := make([]u8, body_bytes, runtime.heap_allocator())
+	defer delete(body, runtime.heap_allocator())
+	for &octet, i in body do octet = u8('a' + (i * 7 + i / 251) % 26)
+	f.status, f.length, f.body, f.bytes = 200, -2, string(body), true
+	f.config = {blocks = &blocks, request_bytes = 2 * REQUEST_BLOCK_BYTES}
+	f.on_request = proc(c: ^H1_Server) {
+		assert(c._arena.limit_bytes == 2 * REQUEST_BLOCK_BYTES, "the limit of the last answer stayed")
+		assert(c._tally.blocks == 1 && c._tally.large == 0, "the last answer still counts")
+	}
+	head := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n", body_bytes)
+	answer := strings.concatenate({head, string(body)}, context.temp_allocator)
+	if !taken {
+		answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nfull"
+	}
+	context.user_ptr = &answer
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		for _ in 0 ..< 3 {
+			send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+			expect_bytes(t, client, (cast(^string)context.user_ptr)^)
+		}
+	})
+	testing.expect_value(t, f.requests, 3)
+	refused := Error{} if taken else Error(.Capacity)
+	testing.expect_value(t, f.refused, [4]Error{0 = refused, 1 = refused, 2 = refused})
+	in_blocks := taken && body_bytes > H1_OUT_START_BYTES
+	testing.expect_value(t, f.in_blocks, [4]bool{0 = in_blocks, 1 = in_blocks, 2 = in_blocks})
+	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+h1_server_keeps_a_whole_answer_in_the_blocks_of_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for body_bytes in ([4]int{800, 3000, 5000, 70_000}) {
+		h1_kept_answers(t, 64, body_bytes, true)
+	}
+	h1_kept_answers(t, 1024, (WRITE_PARTS_MAX + 40) * REQUEST_BLOCK_BYTES, true)
+}
+
+@(test)
+h1_server_refuses_an_answer_its_blocks_cannot_hold :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for body_bytes in ([2]int{25 * REQUEST_BLOCK_BYTES, 128 * REQUEST_BLOCK_BYTES}) {
+		h1_kept_answers(t, 64, body_bytes, false)
+	}
+}
+
+Squeeze :: struct {
+	f:      ^Fixture,
+	reads:  bool,
+	leaves: bool,
+	got:    int,
+	told:   int,
+}
+
+h1_squeezed_answer :: proc(t: ^testing.T, run: ^Squeeze) -> (cut: bool, after: time.Duration) {
+	BLOCKS :: 256
+	region, reserved := mem.alloc_bytes(
+		BLOCKS * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, runtime.heap_allocator())
+	}
+	blocks: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&blocks)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	body := make([]u8, 64 * REQUEST_BLOCK_BYTES, runtime.heap_allocator())
+	defer delete(body, runtime.heap_allocator())
+	f.status, f.length, f.body, f.bytes = 200, -2, string(body), true
+	f.small_send_buffer, f.squeeze, f.hold_after = true, true, !run.leaves
+	f.config = h1_server_test_far_timeouts({blocks = &blocks})
+	run.f = f
+	context.user_ptr = run
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		run := cast(^Squeeze)context.user_ptr
+		_ = net.set_option(client, .Receive_Buffer_Size, 4096)
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+
+		if run.reads {
+			answer := make([]u8, len(run.f.body) + 1000, runtime.heap_allocator())
+			defer delete(answer, runtime.heap_allocator())
+
+			for run.got < len(run.f.body) {
+				n, error := net.recv_tcp(client, answer[run.got:])
+				if error != nil || n <= 0 do break
+				run.got += n
+			}
+		}
+
+		if !run.leaves {
+			took := wait_for_server_end(run.f, time.tick_now(), 10 * time.Second)
+			testing.expect(t, took < 10 * time.Second, "the connection kept its memory")
+		}
+	})
+	budget.arena_destroy(&f.others)
+	testing.expect_value(t, f.refused[0], nil)
+	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
+	run.f, run.told = nil, f.closed_calls if f.reset_seen else 0
+	cut = f.failure == .Out_Of_Memory
+
+	if cut {
+		testing.expect_value(t, f.ended, Error(.Capacity))
+	}
+
+	return cut, time.tick_diff(f.squeezed_at, f.ended_at)
+}
+
+@(test)
+h1_an_answer_that_is_read_ends_although_memory_ran_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{ reads = true, leaves = true }
+	cut, after := h1_squeezed_answer(t, &run)
+
+	if cut {
+		testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+	} else {
+		testing.expectf(t, run.got >= 64 * REQUEST_BLOCK_BYTES, "%d octets came", run.got)
+	}
+}
+
+@(test)
+h1_an_answer_nobody_reads_is_cut_when_memory_runs_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{}
+	cut, after := h1_squeezed_answer(t, &run)
+	testing.expect(t, cut, "a client that reads nothing kept its memory")
+	testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+}
+
+@(test)
+h1_a_handler_that_waits_gives_its_memory_back_when_it_runs_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{ reads = true }
+	cut, after := h1_squeezed_answer(t, &run)
+	testing.expect(t, cut, "a handler that waits kept its memory")
+	testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+	testing.expect_value(t, run.told, 1)
+}
+
+@(test)
+h1_server_keeps_no_body_for_a_head_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.bytes = 200, -2, true
+	f.body = strings.repeat("a", 5000, runtime.heap_allocator())
+	defer delete(f.body, runtime.heap_allocator())
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "HEAD / HTTP/1.1\r\nHost: a\r\n\r\nHEAD / HTTP/1.1\r\nHost: a\r\n\r\n")
+		for _ in 0 ..< 2 {
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: keep-alive\r\n\r\n")
+		}
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.in_blocks, [4]bool{})
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -745,6 +990,58 @@ h1_server_frames_close_delimited :: proc(t: ^testing.T) {
 		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 	})
 	testing.expect_value(t, g.requests, 1)
+}
+
+@(test)
+h1_server_resets_a_cut_answer_that_only_the_connection_ends :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	Way :: enum {
+		Whole,
+		Chunks_Cancelled,
+		Handler_Cancels,
+		Deadline_Passes,
+		Task_Cancelled,
+	}
+	for way in Way {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -1, "legacy"
+		f.config = h1_server_test_far_timeouts({})
+		switch way {
+		case .Whole:
+		case .Chunks_Cancelled, .Handler_Cancels:
+			f.cut = .Cancel
+		case .Deadline_Passes:
+			f.hold, f.head_first, f.deadline = true, true, 100 * time.Millisecond
+		case .Task_Cancelled:
+			f.hold, f.head_first, f.use_cancel = true, true, true
+		}
+		context.user_ptr = f
+		context.user_index = int(way)
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			f, way := cast(^Fixture)context.user_ptr, Way(context.user_index)
+			chunked := way == .Chunks_Cancelled
+			send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n" if chunked else "GET / HTTP/1.0\r\n\r\n")
+			buffer: [256]u8
+			got: int
+			error: net.TCP_Recv_Error
+			for {
+				n: int
+				n, error = net.recv_tcp(client, buffer[got:])
+				if n <= 0 || error != nil do break
+				got += n
+				if way == .Task_Cancelled {
+					for state := Task_State.Queued; state != .Waiting; {
+						state, _ = task_state(f.r, &f.task)
+						time.sleep(time.Millisecond)
+					}
+					testing.expect_value(t, cancel(f.r, &f.task), nil)
+				}
+			}
+			ending := net.TCP_Recv_Error.None if way == .Whole || chunked else .Connection_Closed
+			testing.expectf(t, error == ending, "%v: %v after %q", way, error, string(buffer[:got]))
+		})
+	}
 }
 
 @(test)
@@ -1448,7 +1745,7 @@ h1_server_answered_request_is_not_watched :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "the request ended with its handler, not a closed call")
 	testing.expect_value(t, f.closed_calls, 0)
 	testing.expect_value(t, f.requests, 1)
-	testing.expect(t, f.fitted[0])
+	testing.expect(t, !f.in_blocks[0])
 }
 
 @(test)
@@ -1577,8 +1874,9 @@ h1_server_head_timeout_answers_408_inside_the_request_line :: proc(t: ^testing.T
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status = 200
-	f.config = {head_timeout = 100 * time.Millisecond}
+	f.config = h1_server_test_far_timeouts({head_timeout = 100 * time.Millisecond})
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		h1_server_test_guard_reads(client)
 		send_all(client, "GET /par")
 		buffer: [256]u8
 		got := read_to_end(client, buffer[:])
@@ -1685,13 +1983,17 @@ h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = time.Hour, body_timeout = time.Hour, write_timeout = time.Hour}
+	f.config = h1_server_test_far_timeouts({})
+	f.on_request = proc(c: ^H1_Server) {
+		c._config.idle_timeout = 100 * time.Millisecond
+	}
+	f.queued = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
-		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		h1_server_test_guard_reads(client)
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
-		assert(net.set_option(client, .Receive_Timeout, 30 * time.Second) == .None)
-		start := time.tick_now()
 		buffer: [256]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
@@ -2168,10 +2470,11 @@ h1_server_unused_connection_ends_at_max_connection_duration :: proc(t: ^testing.
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.config = h1_server_test_far_timeouts({max_connection_duration = 150 * time.Millisecond})
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
-		start := time.tick_now()
 		buffer: [64]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
@@ -2211,9 +2514,9 @@ h1_server_body_that_never_follows_100_continue_answers_408 :: proc(t: ^testing.T
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
+		start := time.tick_now()
 		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 100 Continue\r\n\r\n")
-		start := time.tick_now()
 		buffer: [256]u8
 		got := read_to_end(client, buffer[:])
 		elapsed = time.tick_since(start)
@@ -2230,10 +2533,11 @@ h1_server_fresh_silent_connection_closes_at_idle_timeout :: proc(t: ^testing.T) 
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.config = h1_server_test_far_timeouts({idle_timeout = 150 * time.Millisecond})
+	@(static) start: time.Tick
 	@(static) elapsed: time.Duration
+	start = time.tick_now()
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		h1_server_test_guard_reads(client)
-		start := time.tick_now()
 		buffer: [64]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
@@ -2250,11 +2554,15 @@ h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
-	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+	f.config = h1_server_test_far_timeouts({})
+	f.on_request = proc(c: ^H1_Server) {
+		c._idle = deadline_after(c._runtime, 100 * time.Millisecond)
+		c._head = deadline_after(c._runtime, 100 * time.Millisecond)
+	}
+	f.queued = "GET /held HTTP/1.1\r\nHost: a\r\n\r\n"
 	@(static) fixture: ^Fixture
 	fixture = f
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
-		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
 		for !sync.atomic_load(&fixture.holding) {
 			time.sleep(time.Millisecond)
 		}
@@ -2793,7 +3101,7 @@ h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
 			time.sleep(20 * time.Millisecond)
 		}
-		pool := &fixture.conn._own_blocks
+		pool := fixture.conn._own_blocks
 		for _ in 0 ..< 200 {
 			if block_pool_out_for_test(pool) == 0 do break
 			time.sleep(10 * time.Millisecond)
@@ -2802,7 +3110,7 @@ h1_server_standalone_pool_keeps_one_spare :: proc(t: ^testing.T) {
 		testing.expect_value(t, block_pool_out_for_test(pool), 0)
 		testing.expect(t, sync.atomic_load(&pool.spares) <= 1, "one spare at most")
 		fresh := sync.atomic_load(&pool.stats.fresh)
-		testing.expectf(t, fresh <= 3 + 1, "%d blocks from the backing", fresh)
+		testing.expectf(t, fresh <= 3 * 2 + 1, "%d blocks from the backing", fresh)
 		testing.expect_value(t, sync.atomic_load(&fixture.conn._arena.stats.blocks), 0)
 	})
 	testing.expect_value(t, fixture.requests, 3)
@@ -3006,7 +3314,7 @@ h1_server_waits_for_its_request_blocks :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	starving.f = f
-	f.status, f.length, f.body = 200, -2, "hello"
+	f.status, f.length, f.body, f.bytes = 200, -2, "hello", true
 	f.config = {blocks = &starving.pool}
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")

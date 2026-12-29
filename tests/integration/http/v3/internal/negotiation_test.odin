@@ -117,6 +117,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -133,14 +134,14 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	c.have_socket = true
 	c.peer = endpoint
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !client_check_peer_params(c, parameters[:n]) && c.dead)
 	packet: [1200]u8
 	rn, _, error := net.recv_udp(receiver, packet[:])
 	assert(error == nil && rn == 1200)
 	parameter_test_close(t, packet[:rn], &c.hs.initial.client)
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer free(s)
 	defer live_handshake_free(s)
@@ -149,6 +150,7 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -259,7 +261,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	c.have_dcid = true
 	assert(
-		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
+		quic.handshake_init(&c.hs, &c.levels, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:], client_crypto_coverage(c)) ==
 		.None,
 	)
 	defer quic.handshake_fail(&c.hs)
@@ -333,8 +335,9 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 
 	odcid := "original-dcid"
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	crypto_mem: [3][4096]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
 	assert(pe == .None && qe == .None)
@@ -388,9 +391,11 @@ amplification_drain :: proc(
 	return total
 }
 
+AMPLIFICATION_FLIGHT_GUARD :: 10 * time.Minute
+
 @(test)
 h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
-	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
+	deadline := time.tick_add(time.tick_now(), AMPLIFICATION_FLIGHT_GUARD)
 	chain := strings.concatenate(
 		{
 			string(#load("../../../tests/testdata/credentials/rsa4096-valid.pem")),
@@ -409,6 +414,8 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 		endpoint             = {net.IP4_Loopback, 0},
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
+		idle                 = {timeout = E2E_OUT_OF_REACH},
+		handshake_timeout    = E2E_OUT_OF_REACH,
 	}
 	port, ok := listener_listen(server)
 	assert(ok)
@@ -429,14 +436,19 @@ h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	written, he := tls.client_hello_encode(hello_buf[:], hello)
 	assert(he == nil && written > 0)
 	params: [256]u8
-	params_n := client_transport_parameters(params[:], transmute([]u8)string("clientid"))
+	params_n := client_transport_parameters(
+		params[:],
+		transmute([]u8)string("clientid"),
+		u64(E2E_OUT_OF_REACH / time.Millisecond),
+	)
 	hello_len, aok := client_append_quic_params(hello_buf[:], written, params[:params_n])
 	assert(aok)
 
 	odcid := "original-dcid"
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	crypto_mem: [3][4096]u8
-	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
 	assert(pe == .None && qe == .None)

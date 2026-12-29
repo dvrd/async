@@ -13,12 +13,14 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import "shared:async/owned"
 import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
 US_SLOW :: 100 * time.Millisecond
 US_LATE_HEAD :: UC_PACED_DOWNLOAD + UC_HEAD_SCALE * 2 * time.Second
 US_POLL :: time.Second
+US_WS_CLOSE :: 15 * time.Second
 
 US_Route :: enum {
 	Missing,
@@ -81,6 +83,7 @@ US_App :: struct {
 	handler:       async.Handler,
 	big:           []u8,
 	huge:          []u8,
+	shorter:       bool,
 	bytes_failed:  [async.Protocol]int,
 	wrong_phase:   [async.Protocol]int,
 	capacity:      [async.Protocol]int,
@@ -207,6 +210,8 @@ us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick,
 		free(job, runtime.heap_allocator())
 	})
 }
+
+US_LARGE_ANSWERS_MEMORY :: 1 << 30
 
 us_runtime :: proc(r: ^async.Runtime) {
 	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}) == nil)
@@ -461,6 +466,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
 		}
 		config := async.WS_Session_Config {
+			close_timeout = US_WS_CLOSE,
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
@@ -595,6 +601,10 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, .OK, app.big)
 	case .Huge:
 		error = async.response_bytes(w, .OK, app.huge)
+		if error == .Capacity && app.shorter {
+			intrinsics.atomic_add(&app.capacity[protocol], 1)
+			error = async.response_text(w, .Service_Unavailable, "shorter")
+		}
 	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Ws_Keep, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, .Not_Found, "missing")
 	}
@@ -1062,6 +1072,92 @@ server_h3_stats_report_the_receive_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.server_h3_stats(nil), async.H3_Server_Stats{})
 }
 
+US_SMALL_WINDOW :: 16 * 1024
+
+@(test)
+server_with_a_small_h3_window_takes_uploads_larger_than_it :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	us_runtime(&r)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
+	config := async.Server_Config {
+		tls       = us_tls(&site.app),
+		protocols = {.HTTP1, .HTTP3},
+		http3     = {listeners = 2, max_window_bytes = US_SMALL_WINDOW},
+	}
+	if !us_start_shared(t, &site.app, &r, config) {
+		uc_site_stop(t, site)
+		return
+	}
+	app := &site.app
+	slots := async.server_memory(&app.server).pools[async.SERVER_POOL_H3_CONNECTION]
+	testing.expect_value(t, slots.stride, async.server_h3_slot_bytes())
+	dial := uc_dial(app.port, &site.roots)
+	configs := [?]async.Client_Config{{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool}}
+	body := uc_payload(US_ECHO_BYTES)
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hello", timeout = UC_GUARD},
+		{client = 0, method = .POST, path = "/echo", body = body, timeout = UC_GUARD},
+	}
+	run := UC_Runner {
+		port    = app.port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		testing.expectf(t, j.error == nil, "%s: %v %v", j.path, j.error, j.failure)
+		testing.expectf(t, j.bound && j.protocol == .HTTP3, "%s ran on %v", j.path, j.protocol)
+		testing.expectf(t, j.status == 200, "%s: status %d", j.path, j.status)
+	}
+	testing.expect_value(t, string(jobs[0].received[:]), "H3 GET /hello")
+	testing.expectf(t, string(jobs[1].received[:]) == string(body), "echoed %d of %d bytes", len(jobs[1].received), len(body))
+	testing.expect(t, len(body) > US_SMALL_WINDOW, "the upload is larger than the window")
+	testing.expect_value(t, async.server_h3_stats(&app.server).packets_unstored, 0)
+	keys := async.server_memory(&app.server).pools[async.SERVER_POOL_QUIC_KEY]
+	testing.expect(t, keys.used > 0 && keys.used <= 2, "each of the two listeners takes the slots it needs")
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+@(test)
+server_begin_refuses_an_h3_window_that_cannot_work :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+
+	for bytes in ([]int{-1, 1, async.H3_MAX_WINDOW_BYTES + 1}) {
+		r: async.Runtime
+		us_runtime(&r)
+		app := new(US_App, runtime.heap_allocator())
+		config := async.Server_Config {
+			tls       = us_tls(app),
+			protocols = {.HTTP1, .HTTP3},
+			http3     = {max_window_bytes = bytes},
+		}
+		app.r = &r
+		app.config = config
+		app.config.endpoint.address = net.IP4_Loopback
+		app.task = {
+			data    = app,
+			resume  = us_resume,
+			on_done = proc(data: rawptr) {
+				sync.post(&(cast(^US_App)data).done)
+			},
+		}
+		assert(async.spawn(&r, &app.task) == nil)
+		testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "server_begin returned")
+		testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the task ended")
+		testing.expect_value(t, app.begin_error, async.Error(async.General_Error.Invalid_Config))
+		us_end(t, app)
+		free(app, runtime.heap_allocator())
+	}
+}
+
 @(test)
 server_cancel_waits_for_every_http3_listener :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1309,6 +1405,10 @@ usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
 	}
 }
 
+usw_session :: proc(c: ^USW_Client) -> async.WS_Session_Config {
+	return {events = usw_events(c), close_timeout = US_WS_CLOSE}
+}
+
 usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
 	return {
 		host     = "127.0.0.1",
@@ -1339,7 +1439,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			config := async.WS_Dial_Config {
 				dial    = usw_dial(c),
 				options = usw_options(c),
-				session = {events = usw_events(c)},
+				session = usw_session(c),
 			}
 			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 				c.error, c.failed = error, true
@@ -1406,7 +1506,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.h2_on = true
 		}
 		if !c.connected && !c.ended {
-			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, {events = usw_events(c)})
+			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, usw_session(c))
 			if error == .Pending {
 				return async.h2_client_resume(&c.h2)
 			}
@@ -1432,7 +1532,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 	case .HTTP3:
 		if !c.started {
 			c.started = true
-			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
+			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, usw_session(c))
 			if error != nil {
 				c.error, c.failed = error, true
 				return .Done
@@ -1749,6 +1849,7 @@ UB_ABANDONED :: 1 << 20
 UB_BIG :: 4 << 20
 UB_HUGE :: 6 << 20
 UB_REQUEST_BYTES :: 5 << 20
+UB_REFUSED :: 16 << 20
 
 ub_fill :: proc(n: int) -> []u8 {
 	body := make([]u8, n, runtime.heap_allocator())
@@ -1779,6 +1880,8 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	app.handler = ub_handler
 	app.big = ub_fill(UB_ABANDONED)
 	defer delete(app.big, runtime.heap_allocator())
+	app.huge, app.shorter = ub_fill(UB_REFUSED), true
+	defer delete(app.huge, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
 		protocols = {.HTTP1, .HTTP2, .HTTP3},
@@ -1820,10 +1923,16 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		}
 		code, output, ok = h3e_execute(big[:])
 		testing.expectf(t, ok && code == 63, "%v: curl gave up on /big (exit 63): %d %s", p, code, output)
+
+		huge := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/huge", base)}
+		code, output, ok = h3e_execute(huge[:])
+		testing.expectf(t, ok && code == 0, "%v /huge: %d %s", p, code, output)
+		testing.expectf(t, strings.contains(output, " 503") && strings.has_suffix(output, "\r\n\r\nshorter"), "%v: a shorter answer: %q", p, output)
 	}
 	us_stop(t, app)
 	for p in async.Protocol {
-		testing.expectf(t, us_count(&app.requests, p) == 3, "%v: three requests (%d)", p, us_count(&app.requests, p))
+		testing.expectf(t, us_count(&app.requests, p) == 4, "%v: four requests (%d)", p, us_count(&app.requests, p))
+		testing.expectf(t, us_count(&app.capacity, p) == 1, "%v: one answer too large (%d)", p, us_count(&app.capacity, p))
 		testing.expectf(t, us_count(&app.bytes_failed, p) == 0, "%v: every answer taken (%d refused)", p, us_count(&app.bytes_failed, p))
 		testing.expectf(t, us_count(&app.wrong_phase, p) == 2, "%v: both second answers refused (%d)", p, us_count(&app.wrong_phase, p))
 	}
@@ -1856,6 +1965,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		allocator         = mem.tracking_allocator(&tracking),
 		scope             = scope,
 		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
+		memory_limit      = US_LARGE_ANSWERS_MEMORY,
 		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}, write_timeout = 10 * time.Minute},
 	}
 	if !us_start(t, app, &r, config) {
@@ -2040,8 +2150,8 @@ early_tls_round :: proc(
 	if dialed != nil {
 		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
 	}
-	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(socket, .Send_Timeout, 10 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, UC_GUARD)
+	_ = net.set_option(socket, .Send_Timeout, UC_GUARD)
 	transport := new(net.TCP_Connection, allocator)
 	defer free(transport, allocator)
 	transport.socket = socket
@@ -2056,7 +2166,7 @@ early_tls_round :: proc(
 		return .Lost, 0, fmt.tprintf("client: %v", error)
 	}
 	defer tls.conn_close(conn)
-	if error := tls.handshake_until(conn, time.time_add(time.now(), 10 * time.Second)); error != nil {
+	if error := tls.handshake_until(conn, time.time_add(time.now(), UC_GUARD)); error != nil {
 		return .Lost, 0, fmt.tprintf("handshake: %v", error)
 	}
 	if _, error := tls.write(conn, transmute([]u8)head); error != nil {
@@ -2092,9 +2202,11 @@ early_tls_round :: proc(
 	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
 }
 
+US_EARLY_TLS_GUARD :: 2 * US_EARLY_ROUNDS * UC_GUARD
+
 @(test)
 server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, US_EARLY_TLS_GUARD)
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
@@ -2616,8 +2728,39 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+ua_later :: proc(r: ^async.Server_Request, w: ^async.Server_Response, app: ^US_App) -> async.Resume_Result {
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if q == nil {
+		intrinsics.atomic_add(&app.requests[protocol], 1)
+		q = new(US_Req, runtime.heap_allocator())
+		r.user = q
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = .OK, content_length = 100}) == nil)
+		assert(async.response_send(w, &q.x) == nil)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		return .Waiting
+	}
+	if !async.request_closed(r) && async.exchange_retained_bytes(&q.x) > 0 {
+		return .Waiting
+	}
+	if !async.request_closed(r) {
+		intrinsics.atomic_add(&app.cancelled[protocol], 1)
+	}
+	async.exchange_destroy(&q.x)
+	free(q, runtime.heap_allocator())
+	r.user = nil
+
+	return .Done
+}
+
 ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
+	if async.request_path(r) == "/later" {
+		return ua_later(r, w, app)
+	}
 	if async.request_closed(r) {
 		return .Done
 	}
@@ -2668,6 +2811,9 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
 		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
 		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 0, method = .GET, path = "/later", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/later", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/later", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -2684,7 +2830,8 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 	app := &site.app
 	for p in protocols {
-		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
+		testing.expectf(t, us_count(&app.requests, p) == 2, "%v: two requests", p)
+		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: one was given up on its way", p)
 		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
 	}
 }
@@ -2996,7 +3143,12 @@ server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
 	app.handler = ub_handler
 	app.big = ub_fill(UB_BIG)
 	defer delete(app.big, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
+	config := async.Server_Config {
+		tls          = us_tls(app),
+		protocols    = {.HTTP1, .HTTP2},
+		memory_limit = US_LARGE_ANSWERS_MEMORY,
+	}
+	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
@@ -3015,4 +3167,100 @@ server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
 	}
 	us_stop(t, app)
 	us_end(t, app)
+}
+
+UV_BYTES :: 8 << 20
+
+UV_App :: struct {
+	using app: US_App,
+	x:         async.Exchange_Body,
+	storage:   []u8,
+	calls:     int,
+	released:  bool,
+	failed:    sync.Sema,
+}
+
+uv_release :: proc(storage: []u8, user: rawptr) {
+	mem.set(raw_data(storage), 'Z', len(storage))
+	intrinsics.atomic_store(&(cast(^UV_App)user).released, true)
+}
+
+uv_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	v := cast(^UV_App)user
+	v.calls += 1
+	if v.calls == 1 {
+		config := async.Exchange_Config {
+			chunk_capacity          = 1,
+			max_retained_bytes      = UV_BYTES,
+			max_response_body_bytes = UV_BYTES,
+		}
+		assert(async.response_exchange_init(w, &v.x, config) == nil)
+		assert(async.exchange_respond(&v.x, {status = .OK, content_length = -1}) == nil)
+		assert(async.response_send(w, &v.x) == nil)
+		source := v.storage
+		chunk, taken := owned.take_custom(&source, UV_BYTES, uv_release, v)
+		assert(taken == nil)
+		assert(async.exchange_submit(&v.x, &chunk) == .Accepted)
+		return .Yield
+	}
+
+	if async.request_closed(r) {
+		async.exchange_destroy(&v.x)
+		return .Done
+	}
+
+	if v.calls == 3 {
+		assert(async.exchange_fail(&v.x, async.Error(.Host_Cancelled)))
+		sync.post(&v.failed)
+	}
+
+	return .Yield
+}
+
+@(test)
+server_http1_sends_nothing_of_a_chunk_its_handler_released :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	v := new(UV_App, runtime.heap_allocator())
+	defer free(v, runtime.heap_allocator())
+	v.storage = make([]u8, UV_BYTES, runtime.heap_allocator())
+	defer delete(v.storage, runtime.heap_allocator())
+	mem.set(raw_data(v.storage), 'A', UV_BYTES)
+	v.handler = uv_handler
+	if !us_start(t, &v.app, &r, {protocols = {.HTTP1}, memory_limit = 512 << 20}) {
+		us_stop(t, &v.app)
+		end_runtime(t, &r)
+		return
+	}
+
+	client, dialed := e2e_dial_tcp({net.IP4_Loopback, v.port})
+	testing.expectf(t, dialed == nil, "dial: %v", dialed)
+	_, sent := net.send_tcp(client, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+	testing.expectf(t, sent == nil, "the request went out: %v", sent)
+	testing.expect(t, sync.sema_wait_with_timeout(&v.failed, 30 * time.Second), "the handler failed its exchange")
+	testing.expect(t, intrinsics.atomic_load(&v.released), "the chunk was released")
+	scratch := make([]u8, 1 << 16, runtime.heap_allocator())
+	defer delete(scratch, runtime.heap_allocator())
+	total, kept, stale := 0, 0, 0
+
+	for {
+		n, error := net.recv_tcp(client, scratch)
+		if n <= 0 || error != nil {
+			testing.expectf(t, error == nil, "the end of a failed answer: %v", error)
+			break
+		}
+
+		total += n
+		for b in scratch[:n] {
+			kept += int(b == 'A')
+			stale += int(b == 'Z')
+		}
+	}
+
+	e2e_close_tcp(client)
+	testing.expect_value(t, stale, 0)
+	testing.expectf(t, kept > 0 && kept < UV_BYTES, "the body stopped short: %d of %d", kept, total)
+	us_stop(t, &v.app)
+	end_runtime(t, &r)
 }

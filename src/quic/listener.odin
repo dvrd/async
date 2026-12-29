@@ -3,6 +3,7 @@ package quic
 import "base:runtime"
 import "core:crypto"
 import "core:crypto/siphash"
+import "shared:async/budget"
 import async "shared:async/runtime"
 import "core:mem"
 import "core:net"
@@ -88,7 +89,7 @@ LISTENER_ADDRESS_REFUSAL_BURST :: 4
 LISTENER_ADDRESS_REFUSAL_PER_SECOND :: 1
 LISTENER_REFUSAL_ADDRESSES :: 64
 LISTENER_EVICT_QUIET :: time.Second
-LISTENER_RETRY_MAX_AGE :: i64(10)
+LISTENER_RETRY_MAX_AGE :: i64(30)
 
 Handshake_Admission :: enum u8 {
 	Admitted,
@@ -129,6 +130,7 @@ Server_Conn :: struct {
 Listener_Hooks :: struct {
 	user:                rawptr,
 	may_admit:           proc(user: rawptr, reserved: ^bool) -> Handshake_Admission,
+	pressed:             proc(user: rawptr) -> bool,
 	release_reservation: proc(user: rawptr, reserved: bool),
 	accept:              proc(
 		user: rawptr,
@@ -223,7 +225,10 @@ Listener :: struct {
 	shard, shards:         int,
 	inbox:                 ^Listener_Inbox,
 	inbox_next:            bool,
+	line:                  Listener_Line,
 	received:              ^Receive_Batch,
+	keys:                  Key_Cache,
+	key_pool:              ^budget.Block_Pool,
 }
 
 when ODIN_TEST {
@@ -630,10 +635,10 @@ listener_address_mark :: proc(address: net.Address) -> u32 {
 		crypto.rand_bytes(listener_address_key[:])
 	})
 
-	address := address
+	key := async.address_limit_key(address)
 	bytes: []u8
 
-	switch &a in address {
+	switch &a in key {
 	case net.IP4_Address:
 		bytes = a[:]
 	case net.IP6_Address:
@@ -695,10 +700,13 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 		return -1
 	}
 
+	key := async.address_limit_key(from.address)
+
 	for i := list_front(entry.unvalidated); i >= 0; i = s.slots[i].links[.Address].next {
 		listener_table_visit()
+		p := s.peers[i]
 
-		if p := s.peers[i]; p != nil && p.have_peer && p.peer.address == from.address {
+		if p != nil && p.have_peer && async.address_limit_key(p.peer.address) == key {
 			return int(i)
 		}
 	}
@@ -706,8 +714,24 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	return -1
 }
 
+listener_handshakes_pressed :: proc(s: ^Listener) -> bool {
+	return s.hooks.pressed != nil && s.hooks.pressed(s.hooks.user)
+}
+
 listener_pressed :: proc(s: ^Listener) -> bool {
-	return listener_occupied(s) >= s.capacity || 2 * listener_unvalidated(s) > s.capacity
+	if listener_occupied(s) >= s.capacity {
+		return true
+	}
+
+	return 2 * listener_unvalidated(s) > s.capacity || listener_handshakes_pressed(s)
+}
+
+listener_below_retry :: proc(s: ^Listener) -> bool {
+	if s.retry_above <= 0 || listener_occupied(s) >= min(s.retry_above, s.capacity) {
+		return false
+	}
+
+	return !listener_handshakes_pressed(s)
 }
 
 listener_class_of :: proc(s: ^Listener, i: int) -> Slot_Class {
@@ -1008,6 +1032,7 @@ listener_table_init :: proc(s: ^Listener) {
 	s.free = make([dynamic]i32, s.allocator)
 	s.addresses = make(map[u32]Listener_Address, 16, s.allocator)
 	index_init(&s.index, s.allocator)
+	key_cache_init(&s.keys, s.key_pool, s.allocator, s.capacity)
 	s.occupied = 0
 	s.unindexed = 0
 	s.retrying = { head = -1, tail = -1 }
@@ -1025,6 +1050,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	delete(s.addresses)
 	s.addresses = nil
 	index_destroy(&s.index)
+	key_cache_destroy(&s.keys)
 	s.occupied = 0
 	s.unindexed = 0
 	s.retrying = { head = -1, tail = -1 }
@@ -1039,8 +1065,9 @@ listener_table_bytes :: proc(s: ^Listener) -> int {
 	per_slot := size_of(^Server_Conn) + size_of(time.Tick) + size_of(Listener_Slot)
 	entries := len(s.index.current.entries) + len(s.index.old.entries) + len(s.index.spare)
 	index := entries * size_of(Index_Entry) + index_record_bytes(&s.index)
+	keys := s.keys.count * size_of(Key_Slot) if s.keys.pool == nil else 0
 
-	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index
+	return s.table_size * per_slot + cap(s.free) * size_of(i32) + index + keys
 }
 
 listener_table_free :: proc(s: ^Listener) {
@@ -1314,6 +1341,7 @@ listener_close :: proc(s: ^Listener) {
 		return
 	}
 
+	listener_line_end(s)
 	listener_table_destroy(s)
 
 	s.draining = false
@@ -1346,6 +1374,10 @@ listener_step :: proc(s: ^Listener) -> bool {
 }
 
 listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
+	if s != nil {
+		s.line.turn = !s.line.turn
+	}
+
 	for index in 0 ..< LISTENER_RECEIVE_STEPS {
 		step_alive, consumed, attempted := listener_step_once(
 			s,
@@ -1385,6 +1417,12 @@ listener_receive_datagram :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> ([]u8, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
+	if s.line.turn {
+		if n, from, local, metadata, taken := listener_line_take(s, buf); taken {
+			return buf[:n], from, local, metadata, nil
+		}
+	}
+
 	inbox_first := s.inbox_next
 	s.inbox_next = !s.inbox_next
 
@@ -1398,6 +1436,12 @@ listener_receive_datagram :: proc(
 
 	if e != nil && !inbox_first {
 		if held, sender, held_local, held_metadata, taken := listener_inbox_take(s, buf); taken {
+			return buf[:held], sender, held_local, held_metadata, nil
+		}
+	}
+
+	if e != nil {
+		if held, sender, held_local, held_metadata, taken := listener_line_take(s, buf); taken {
 			return buf[:held], sender, held_local, held_metadata, nil
 		}
 	}
@@ -1589,11 +1633,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 				relaxed :=
 					s.retry != nil &&
-					s.retry_above > 0 &&
 					authenticated &&
 					!at_limit &&
 					len(candidate.token) == 0 &&
-					listener_occupied(s) < min(s.retry_above, s.capacity)
+					listener_below_retry(s)
 
 				tokens := s.retry
 
@@ -1624,9 +1667,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						unpressed := false
 
 						if !at_limit && s.retry != nil {
-							unpressed =
-								s.retry_above > 0 &&
-								listener_occupied(s) < min(s.retry_above, s.capacity)
+							unpressed = listener_below_retry(s)
 						} else if !at_limit {
 							unpressed = !listener_pressed(s)
 						}
@@ -1727,14 +1768,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					verdict := Handshake_Admission.Admitted
 
 					if index >= 0 && s.hooks.may_admit != nil {
-						verdict = s.hooks.may_admit(s.hooks.user, &reserved)
+						verdict = listener_line_admits(s, admission.validated, &reserved)
 					}
 
 					if verdict != .Admitted {
 						assert(!reserved)
-						refusing := admission.validated || verdict == .Refused
 
-						if refusing && s.hooks.refuse != nil {
+						if verdict == .Deferred && admission.validated && !s.draining {
+							_ = listener_line_join(s, packet[:n], from, local, metadata)
+						}
+
+						if verdict == .Refused && s.hooks.refuse != nil {
 							s.hooks.refuse(
 								s.hooks.user,
 								packet[:n],
@@ -1872,6 +1916,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 		}
 	}
 
+	listener_line_settle(s)
+
 	if s.hooks.service != nil {
 		s.hooks.service(s, finish || !consumed || attempted)
 	}
@@ -2006,6 +2052,7 @@ listener_refusal_take :: proc(s: ^Listener, from: net.Endpoint, now_ms: i64) -> 
 
 listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64) -> ^Reset_Rate {
 	assert(address != nil)
+	key := async.address_limit_key(address)
 	oldest := 0
 
 	for &entry, i in s.refusal_addresses {
@@ -2014,7 +2061,7 @@ listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64
 			break
 		}
 
-		if entry.peer.address == address {
+		if entry.peer.address == key {
 			return &entry
 		}
 
@@ -2026,7 +2073,7 @@ listener_refusal_address :: proc(s: ^Listener, address: net.Address, now_ms: i64
 	entry := &s.refusal_addresses[oldest]
 	entry^ = {
 		used   = true,
-		peer   = { address = address },
+		peer   = { address = key },
 		tokens = u64(LISTENER_ADDRESS_REFUSAL_BURST) * 1000,
 		at     = now_ms,
 	}

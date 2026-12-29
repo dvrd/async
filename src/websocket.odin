@@ -192,6 +192,8 @@ WS_Session :: struct {
 	_frame_deadline:   Deadline,
 	_message_deadline: Deadline,
 	_write_deadline:   Deadline,
+	_write_blocked:    bool,
+	_confirmed:        int,
 	_close_deadline:   Deadline,
 	_teardown:         Deadline,
 	_h2_exchange:      ^H2_Exchange,
@@ -1090,8 +1092,12 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	r := s._runtime
 
 	if s._write_deadline != {} && deadline_expired(r, s._write_deadline) {
-		ws_fail(s, .Timeout, .Deadline_Exceeded)
-		return true
+		if !ws_write_confirmed(s) {
+			ws_fail(s, .Timeout, .Deadline_Exceeded)
+			return true
+		}
+
+		s._write_deadline = deadline_after(r, s._config.write_timeout)
 	}
 
 	if s._phase == .Closing &&
@@ -1528,17 +1534,18 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 		if n > 0 {
 			s._wire_at += n
 			s._write_deadline = deadline_after(s._runtime, s._config.write_timeout)
+			s._write_blocked = false
 			progress = true
 		}
 
 		switch error {
 		case nil:
 			if n == 0 {
-				s._want_write = true
+				ws_write_refused(s)
 				return progress
 			}
 		case .Pending:
-			s._want_write = true
+			ws_write_refused(s)
 			return progress
 		case:
 			ws_fail(s, .Transport, error)
@@ -1562,6 +1569,27 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 
 		s._wire_what = .None
 	}
+
+	return progress
+}
+
+ws_write_refused :: proc(s: ^WS_Session) {
+	s._want_write = true
+
+	if !s._write_blocked {
+		s._write_blocked = true
+		_ = ws_write_confirmed(s)
+	}
+}
+
+ws_write_confirmed :: proc(s: ^WS_Session) -> bool {
+	if s._transport != .Stream {
+		return false
+	}
+
+	confirmed := stream_confirmed(ws_stream(s))
+	progress := confirmed > s._confirmed
+	s._confirmed = confirmed
 
 	return progress
 }
@@ -1640,6 +1668,7 @@ ws_encode :: proc(
 	s._wire_high = max(s._wire_high, n)
 	s._wire_what = what
 	s._write_deadline = deadline_after(s._runtime, s._config.write_timeout)
+	s._write_blocked = false
 }
 
 ws_output_done :: proc(s: ^WS_Session) {

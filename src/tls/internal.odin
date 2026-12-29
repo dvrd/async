@@ -1113,6 +1113,7 @@ verify_connection_finished :: proc(
 	is_client: bool,
 ) -> bool {
 	tmp: [hash.MAX_DIGEST_SIZE]byte
+	defer crypto.zero_explicit(&tmp, size_of(tmp))
 
 	hash_len := hash.DIGEST_SIZES[secrets.hash]
 	derived := tmp[:hash_len]

@@ -106,6 +106,7 @@ quic_secret_errors_map_to_the_package_error :: proc(t: ^testing.T) {
 		{mem.Allocator_Error.Out_Of_Memory, mem.Allocator_Error.Out_Of_Memory},
 		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
 		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Internal_Error},
+		{Handshake_Error.Invalid_Shared_Secret, Protocol_Error.Illegal_Parameter},
 		{Handshake_Error.Invalid_Secret_Length, Protocol_Error.Internal_Error},
 	}
 	for c in cases {
@@ -507,4 +508,42 @@ quic_server_hello_decode_reports_invalid_retry :: proc(t: ^testing.T) {
 		_, err := quic_server_hello_decode(hello, false, transcript)
 		testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
 	}
+}
+
+@(test)
+quic_scope_identity_takes_the_precomputed_client_identity :: proc(t: ^testing.T) {
+	want: [32]u8
+	for &b, i in want {b = u8(0xa0 + i)}
+	scope := Quic_Session_Scope {
+		server_name             = "example.com",
+		port                    = 443,
+		has_client_identity     = true,
+		client_identity         = want,
+		client_identity_present = true,
+		client_identity_valid   = true,
+	}
+	identity, present, valid := quic_scope_identity(scope)
+	testing.expect(t, identity == want && present && valid)
+
+	master: [32]u8
+	for &b in master {b = 0x5a}
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 86400, []u8{1, 2, 3, 4}, 0)
+	testing.expect(t, nst != nil)
+	now := time.now()
+	scope.peer_not_after = time.time_add(now, time.Hour)
+	session: Session
+	defer session_clear(&session)
+	testing.expect_value(t, engine_quic_session_remember(&session, master, nst, scope, now), nil)
+	testing.expect(t, session.has_client_identity && session.client_identity == want)
+	testing.expect(t, quic_session_scope_matches(&session, scope, now))
+
+	scope.client_identity_valid = false
+	testing.expect(t, !quic_session_scope_matches(&session, scope, now))
+	anonymous := Quic_Session_Scope {
+		server_name    = "example.com",
+		port           = 443,
+		peer_not_after = scope.peer_not_after,
+	}
+	testing.expect(t, !quic_session_scope_matches(&session, anonymous, now))
 }

@@ -181,7 +181,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 		held   = listener.received,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.have_peer = true
 	peer.timeout_closing = true
 	peer.timeout_until = transport_now() - 1
@@ -192,8 +192,8 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 		probe.queued = batch_test_unhandled(probe.socket, probe.held)
 	}
 
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 	batch_test_queue(sender, port, queued)
@@ -288,7 +288,7 @@ batch_test_fail_setup :: proc(
 			probe.attempts += 1
 		}
 
-		if size == size_of(Live_Handshake) {
+		if size == live_handshake_bytes({}) {
 			probe.failures += 1
 			return nil, .Out_Of_Memory
 		}
@@ -318,7 +318,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 		backing = context.allocator,
 	}
 
-	peer := new(Live)
+	peer := live_alone()
 	peer.have_peer = true
 	peer.timeout_closing = true
 	peer.timeout_until = transport_now() - 1
@@ -329,8 +329,8 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 		probe.release_at_attempt = probe.attempts
 	}
 
-	_ = live_in_stream(peer, 0)
-	live_slot(peer, 0).dispatched = true
+	request := live_slot_claim(peer, 0)
+	request.dispatched = true
 	peer.conn.user = peer
 	listener_place(listener, peer)
 

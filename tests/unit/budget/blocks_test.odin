@@ -53,6 +53,35 @@ a_pool_reuses_its_blocks_and_calls_the_allocator_once_per_new_block :: proc(t: ^
 }
 
 @(test)
+a_pool_made_for_one_owner_is_released_with_its_blocks :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	config := Block_Pool_Config {
+		block_bytes = 4096,
+		keep        = 1,
+		backing     = mem.tracking_allocator(&track),
+	}
+	pool, error := block_pool_create(config, config.backing)
+	assert(error == .None)
+	block, taken := block_take(pool)
+	assert(taken == nil)
+	block_give(pool, block)
+	testing.expect_value(t, pool.spares, 1)
+	testing.expect(t, track.current_memory_allocated > 4096, "the pool and the block it keeps")
+	block_pool_release(&pool, config.backing)
+	testing.expect(t, pool == nil, "the owner holds no pool")
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	block_pool_release(&pool, config.backing)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	config.block_bytes = 100
+	pool, error = block_pool_create(config, config.backing)
+	testing.expect_value(t, error, Allocator_Error.Invalid_Argument)
+	testing.expect(t, pool == nil, "no pool of blocks it cannot align")
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
 a_pool_rejects_blocks_it_cannot_align :: proc(t: ^testing.T) {
 	pool: Block_Pool
 	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 100}), Allocator_Error.Invalid_Argument)
@@ -119,6 +148,40 @@ blocks_given_back_on_other_threads_return_to_the_owner :: proc(t: ^testing.T) {
 	block_pool_destroy(&pool)
 	testing.expect_value(t, gauge, i64(0))
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
+a_serialized_pool_serves_whichever_thread_has_its_turn :: proc(t: ^testing.T) {
+	Turn :: struct {
+		pool: ^Block_Pool,
+		held: [^]u8,
+	}
+	gauge: i64
+	pool: Block_Pool
+	config := Block_Pool_Config {
+		block_bytes = 256,
+		gauge       = &gauge,
+		serialized  = true,
+	}
+	assert(block_pool_init(&pool, config) == .None)
+	first, error := block_take(&pool)
+	testing.expect_value(t, error, nil)
+	turn := Turn{&pool, first}
+	worker := thread.create_and_start_with_poly_data(&turn, proc(turn: ^Turn) {
+		block_give(turn.pool, turn.held)
+		taken, failed := block_take(turn.pool)
+		assert(failed == nil)
+		turn.held = taken
+	})
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, block_pool_out(&pool), 1)
+	testing.expect_value(t, gauge, i64(256))
+	block_give(&pool, turn.held)
+	testing.expect_value(t, pool.stats, Block_Pool_Stats{fresh = 2, given_home = 2, freed = 2})
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	testing.expect_value(t, gauge, i64(0))
+	block_pool_destroy(&pool)
 }
 
 @(test)
@@ -905,7 +968,7 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 	Race :: struct {
 		pool:   Block_Pool,
 		waiter: Block_Waiter,
-		woken:  sync.Sema,
+		wakes:  int,
 		go_:    sync.Sema,
 		given:  sync.Sema,
 		block:  [^]u8,
@@ -923,33 +986,30 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 	assert(block_pool_init_fixed(&race.pool, region, 64, 1, nil) == .None)
 	race.waiter.user = race
 	race.waiter.wake = proc(user: rawptr) -> bool {
-		sync.sema_post(&(cast(^Race)user).woken)
+		sync.atomic_add(&(cast(^Race)user).wakes, 1)
 		return true
 	}
 	giver := thread.create_and_start_with_poly_data(race, proc(r: ^Race) {
-		for sync.sema_wait_with_timeout(&r.go_, BLOCK_RACE_TIMEOUT) {
+		for {
+			sync.sema_wait(&r.go_)
 			if sync.atomic_load(&r.done) do return
 			block_give(&r.pool, r.block)
 			sync.sema_post(&r.given)
 		}
 	})
-	give :: proc(r: ^Race) -> bool {
+	give :: proc(r: ^Race) {
 		sync.sema_post(&r.go_)
-		return sync.sema_wait_with_timeout(&r.given, BLOCK_RACE_TIMEOUT)
+		sync.sema_wait(&r.given)
 	}
 	for iteration in 0 ..< BLOCK_RACE_ITERATIONS {
 		at := Give_At(iteration % len(Give_At))
 		block, error := block_take(&race.pool)
 		assert(error == nil)
 		race.block = block
-		if at == .Before_Look {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-		}
+		if at == .Before_Look do give(race)
 		found := block_pool_ready(&race.pool, 1)
 		if !testing.expectf(t, found == (at == .Before_Look), "%v: found %v", at, found) do break
-		if at == .Before_Queueing {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-		}
+		if at == .Before_Queueing do give(race)
 		if at == .Before_Queueing {
 			queued := block_pool_wait(&race.pool, &race.waiter, 1)
 			message := "%v: queued, though the block given meanwhile is back: its wake is lost"
@@ -960,8 +1020,9 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 			if !testing.expectf(t, queued, "%v: not queued while the block is out", at) do break
 		}
 		if at == .After_Queueing {
-			if !testing.expectf(t, give(race), "%v: the giver did not give", at) do break
-			woken := sync.sema_wait_with_timeout(&race.woken, BLOCK_RACE_TIMEOUT)
+			wakes := sync.atomic_load(&race.wakes)
+			give(race)
+			woken := sync.atomic_load(&race.wakes) == wakes + 1
 			if !testing.expectf(t, woken, "%v: the give did not wake the waiter", at) do break
 		}
 		block_pool_wait_end(&race.pool, &race.waiter)
@@ -977,69 +1038,67 @@ a_fixed_pools_waiter_never_misses_a_block_given_meanwhile :: proc(t: ^testing.T)
 }
 
 BLOCK_RACE_ITERATIONS :: 3000
-BLOCK_RACE_TIMEOUT :: time.Second
+
+block_test_lock_awaited :: proc(lock: ^sync.Mutex) -> bool {
+	return sync.atomic_load(&lock.impl.mutex.state) == .Waiting
+}
 
 @(test)
 a_waiter_ending_its_wait_as_it_is_woken_passes_the_wake_on :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
-	End_Race :: struct {
+	testing.set_fail_timeout(t, 5 * time.Minute)
+	Handoff :: struct {
 		e:       Empty_Shards,
-		waiters: [2]Block_Waiter,
+		gone:    Block_Waiter,
+		leaving: Block_Waiter,
+		behind:  Block_Waiter,
 		wakes:   [2]int,
 		link:    ^Block_Link,
-		start:   sync.Barrier,
-		finish:  sync.Barrier,
-		done:    bool,
+		waking:  sync.Sema,
 	}
 	slot := fixed_region(1, 64)
 	defer fixed_region_free(slot)
-	r := new(End_Race, rt.heap_allocator())
-	defer free(r, rt.heap_allocator())
-	empty_shards(&r.e)
-	pool := &r.e.pools[0]
-	sync.barrier_init(&r.start, 2)
-	sync.barrier_init(&r.finish, 2)
-	for &w, index in r.waiters {
-		w.user = &r.wakes[index]
-		w.wake = proc(user: rawptr) -> bool {
-			sync.atomic_add(cast(^int)user, 1)
-			return true
+	h := new(Handoff, rt.heap_allocator())
+	defer free(h, rt.heap_allocator())
+	empty_shards(&h.e)
+	pool := &h.e.pools[0]
+	h.gone.user = h
+	h.gone.wake = proc(user: rawptr) -> bool {
+		h := cast(^Handoff)user
+		sync.sema_post(&h.waking)
+		for !block_test_lock_awaited(&h.e.pools[0].wait_mu) {
+			thread.yield()
 		}
+		return false
 	}
-	r.link, _ = block_slots_thread(slot, 64)
-	giver := thread.create_and_start_with_poly_data(r, proc(r: ^End_Race) {
-		for {
-			sync.barrier_wait(&r.start)
-			if sync.atomic_load(&r.done) do return
-			block_overflow_give(&r.e.overflow, r.link)
-			sync.barrier_wait(&r.finish)
-		}
+	counted :: proc(user: rawptr) -> bool {
+		sync.atomic_add(cast(^int)user, 1)
+		return true
+	}
+	h.leaving.user, h.leaving.wake = &h.wakes[0], counted
+	h.behind.user, h.behind.wake = &h.wakes[1], counted
+	h.link, _ = block_slots_thread(slot, 64)
+	assert(block_pool_wait(pool, &h.gone, 1))
+	assert(block_pool_wait(pool, &h.leaving, 1))
+	assert(block_pool_wait(pool, &h.behind, 1))
+	giver := thread.create_and_start_with_poly_data(h, proc(h: ^Handoff) {
+		block_overflow_give(&h.e.overflow, h.link)
 	})
-	lost := 0
-	for _ in 0 ..< BLOCK_END_RACE_ITERATIONS {
-		r.wakes = {}
-		assert(block_pool_wait(pool, &r.waiters[0], 1))
-		assert(block_pool_wait(pool, &r.waiters[1], 1))
-		sync.barrier_wait(&r.start)
-		block_pool_wait_end(pool, &r.waiters[0])
-		sync.barrier_wait(&r.finish)
-		stranded := r.waiters[1].queued && sync.atomic_load(&r.wakes[1]) == 0
-		if stranded && r.e.overflow.spares > 0 do lost += 1
-		block_pool_wait_end(pool, &r.waiters[1])
-		sync.mutex_lock(&r.e.overflow.mu)
-		r.e.overflow.spare = nil
-		sync.atomic_store(&r.e.overflow.spares, 0)
-		sync.mutex_unlock(&r.e.overflow.mu)
-	}
-	sync.atomic_store(&r.done, true)
-	sync.barrier_wait(&r.start)
+	sync.sema_wait(&h.waking)
+	block_pool_wait_end(pool, &h.leaving)
 	thread.join(giver)
 	thread.destroy(giver)
-	testing.expectf(t, lost == 0, "%d wakes were lost to a waiter ending its wait", lost)
-	for &p in r.e.pools do block_pool_destroy(&p)
+	testing.expect_value(t, sync.atomic_load(&h.wakes[0]), 1)
+	testing.expect_value(t, sync.atomic_load(&h.wakes[1]), 1)
+	testing.expect_value(t, h.behind.queued, false)
+	testing.expect_value(t, sync.atomic_load(&h.e.overflow.spares), 1)
+	block_pool_wait_end(pool, &h.behind)
+	block_pool_wait_end(pool, &h.gone)
+	sync.mutex_lock(&h.e.overflow.mu)
+	h.e.overflow.spare = nil
+	sync.atomic_store(&h.e.overflow.spares, 0)
+	sync.mutex_unlock(&h.e.overflow.mu)
+	for &p in h.e.pools do block_pool_destroy(&p)
 }
-
-BLOCK_END_RACE_ITERATIONS :: 300_000
 
 @(test)
 a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
@@ -1067,6 +1126,761 @@ a_hot_worker_reaches_all_but_the_idle_workers_caches :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sharded_pool_keep(1000, 8), 2 * BLOCK_STEAL_BATCH)
 	testing.expect_value(t, sharded_pool_keep(30, 8), 2)
+}
+
+@(test)
+a_promise_keeps_the_blocks_it_gathered_until_they_are_taken :: proc(t: ^testing.T) {
+	COUNT :: 1000
+	PROMISED :: 200
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:]), Allocator_Error.None)
+	defer sharded_pool_destroy(&sharded)
+	pool := &pools[0]
+	testing.expect(t, pool.keep < PROMISED)
+	given, _ := block_take(pool)
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	block_give(pool, given)
+	testing.expect_value(t, pool.spares, PROMISED)
+	shared := sharded.overflow.spares
+	taken: [PROMISED][^]u8
+
+	for &block, index in taken {
+		error: Error
+		block, error = block_take(pool)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, pool.promised, PROMISED - index - 1)
+	}
+
+	testing.expect_value(t, sharded.overflow.spares, shared)
+	for block in taken do block_give(pool, block)
+	testing.expect(t, pool.spares <= pool.keep, "blocks nobody was promised go back")
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	testing.expect(t, !block_pool_promise(pool, COUNT + 1))
+	testing.expect_value(t, pool.promised, 0)
+
+	testing.expect(t, block_pool_promise(pool, PROMISED))
+	_ = block_pool_spill_idle(pool, 0, true)
+	testing.expect_value(t, pool.promised, 0)
+	testing.expect(t, pool.spares <= pool.keep)
+}
+
+@(test)
+a_pool_reaches_its_spares_and_what_the_overflow_holds :: proc(t: ^testing.T) {
+	COUNT :: 100
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:]), Allocator_Error.None)
+	keep := sharded_pool_keep(COUNT, 2)
+	testing.expect_value(t, block_pool_reach(&pools[0]), COUNT - keep)
+	testing.expect_value(t, block_pool_reach(&pools[1]), COUNT - keep)
+	taken: [COUNT][^]u8
+	count := 0
+	for block_pool_reach(&pools[0]) > 0 {
+		block, error := block_take(&pools[0])
+		testing.expect_value(t, error, nil)
+		taken[count] = block
+		count += 1
+	}
+	testing.expect_value(t, count, COUNT - keep)
+	_, exhausted := block_take(&pools[0])
+	testing.expect_value(t, exhausted, Allocator_Error.Exhausted)
+	testing.expect_value(t, block_pool_reach(&pools[1]), keep)
+	for block in taken[:count] do block_give(&pools[0], block)
+	testing.expect_value(t, block_pool_reach(&pools[0]), COUNT - keep)
+	sharded_pool_destroy(&sharded)
+
+	alone: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&alone, region, 64, COUNT, nil), Allocator_Error.None)
+	testing.expect_value(t, block_pool_reach(&alone), COUNT)
+	block, _ := block_take(&alone)
+	testing.expect_value(t, block_pool_reach(&alone), COUNT - 1)
+	block_give(&alone, block)
+	block_pool_destroy(&alone)
+}
+
+@(test)
+a_spill_above_a_large_part_hands_back_the_excess_and_keeps_the_part :: proc(t: ^testing.T) {
+	COUNT :: 2000
+	PART :: 400
+	SPILL :: BLOCK_STEAL_BATCH + 1
+	region := fixed_region(COUNT, 64)
+	defer fixed_region_free(region)
+	pools: [4]Block_Pool
+	sharded: Sharded_Pool
+	testing.expect_value(t, sharded_pool_init(&sharded, region, 64, pools[:], PART), Allocator_Error.None)
+	pool := &pools[0]
+	testing.expect_value(t, pool.keep, PART)
+	testing.expect_value(t, pool.batch, BLOCK_STEAL_BATCH)
+	taken: [PART + 100][^]u8
+	for &block in taken {
+		got, error := block_take(pool)
+		testing.expect_value(t, error, nil)
+		block = got
+	}
+	testing.expect_value(t, pool.spares, 12)
+	testing.expect_value(t, sharded.overflow.spares, PART - 112)
+	for block in taken[:PART - 12] do block_give(pool, block)
+	testing.expect_value(t, pool.spares, PART)
+	testing.expect_value(t, pool.stats.spilled, 0)
+	block_give(pool, taken[PART - 12])
+	testing.expect_value(t, pool.spares, PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled, SPILL)
+	for block in taken[PART - 11:] do block_give(pool, block)
+	testing.expect_value(t, pool.spares, 393)
+	testing.expect_value(t, pool.stats.spilled, 7 * SPILL)
+	testing.expect_value(t, sharded.overflow.spares, 2 * PART - 393)
+
+	unit: [PART + 40][^]u8
+	testing.expect_value(t, block_take_all(pool, unit[:]), nil)
+	testing.expect_value(t, pool.spares, 0)
+	block_give_all(pool, unit[:])
+	testing.expect_value(t, pool.spares, PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled, 7 * SPILL + 40 + BLOCK_STEAL_BATCH)
+	testing.expect_value(t, sharded.overflow.spares, PART + BLOCK_STEAL_BATCH)
+
+	testing.expect_value(t, block_take_all(pool, unit[:PART + 30]), nil)
+	block_give_all(pool, unit[:PART])
+	testing.expect_value(t, pool.spares, PART)
+	Away :: struct {
+		pool:   ^Block_Pool,
+		blocks: [][^]u8,
+	}
+	away := Away{pool, unit[PART:][:30]}
+	giver := thread.create_and_start_with_poly_data(&away, proc(away: ^Away) {
+		for block in away.blocks do block_give(away.pool, block)
+	})
+	thread.join(giver)
+	thread.destroy(giver)
+	testing.expect_value(t, pool.spares, PART)
+	spilled := pool.stats.spilled
+	block_pool_drain(pool)
+	testing.expect_value(t, pool.spares, PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled - spilled, 30 + BLOCK_STEAL_BATCH)
+	testing.expect_value(t, sharded.overflow.spares, PART + BLOCK_STEAL_BATCH)
+	sharded_pool_destroy(&sharded)
+}
+
+@(test)
+a_part_of_two_batches_or_fewer_spills_down_to_one_batch :: proc(t: ^testing.T) {
+	Part :: struct {
+		keep, kept: int,
+	}
+	parts := []Part{{2, 1}, {31, 15}, {32, 16}, {33, 17}, {64, 48}}
+	for part in parts {
+		own := fixed_region(part.keep, 64)
+		defer fixed_region_free(own)
+		shared := fixed_region(BLOCK_STEAL_BATCH, 64)
+		defer fixed_region_free(shared)
+		overflow: Block_Overflow
+		assert(block_overflow_init(&overflow, shared, 64) == .None)
+		pool: Block_Pool
+		assert(block_pool_init_fixed(&pool, own, 64, part.keep, &overflow) == .None)
+		taken := make([][^]u8, part.keep + 1, rt.heap_allocator())
+		defer delete(taken, rt.heap_allocator())
+		for &block in taken {
+			got, error := block_take(&pool)
+			assert(error == nil)
+			block = got
+		}
+		kept := -1
+		for block in taken {
+			block_give(&pool, block)
+			if kept < 0 && pool.stats.spilled > 0 do kept = pool.spares
+		}
+		testing.expectf(t, kept == part.kept, "a part of %d blocks kept %d at its spill, not %d", part.keep, kept, part.kept)
+		testing.expect_value(t, pool.spares + overflow.spares, part.keep + BLOCK_STEAL_BATCH)
+		block_pool_destroy(&pool)
+	}
+}
+
+Counted_Waiter :: struct {
+	waiter: Block_Waiter,
+	wakes:  int,
+}
+
+counted_waiter :: proc(w: ^Counted_Waiter) {
+	w^ = {}
+	w.waiter.user = w
+	w.waiter.wake = proc(user: rawptr) -> bool {
+		(cast(^Counted_Waiter)user).wakes += 1
+		return true
+	}
+}
+
+@(test)
+a_give_to_a_full_large_part_goes_to_a_waiter_on_another_shard :: proc(t: ^testing.T) {
+	PART :: 64
+	region := fixed_region(3 * PART, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	assert(sharded_pool_init(&sharded, region, 64, pools[:], PART) == .None)
+	giver, other := &pools[0], &pools[1]
+	testing.expect_value(t, giver.keep, PART)
+	held: [2 * PART][^]u8
+	for &block in held {
+		got, error := block_take(giver)
+		assert(error == nil)
+		block = got
+	}
+	theirs: [PART + 2][^]u8
+	for &block in theirs[:PART] {
+		got, error := block_take(other)
+		assert(error == nil)
+		block = got
+	}
+	for block in held[:PART] do block_give(giver, block)
+	testing.expect_value(t, giver.spares, PART)
+	testing.expect_value(t, sharded.overflow.spares, 0)
+
+	waiter: Counted_Waiter
+	counted_waiter(&waiter)
+	testing.expect(t, block_pool_wait(other, &waiter.waiter, 2), "queued for two blocks")
+	block_give(giver, held[PART])
+	testing.expect_value(t, giver.spares, PART)
+	testing.expect_value(t, sharded.overflow.spares, 1)
+	testing.expect_value(t, waiter.wakes, 1)
+	testing.expect(t, block_pool_wait(other, &waiter.waiter, 2), "one block is not two")
+	block_give(giver, held[PART + 1])
+	testing.expect_value(t, giver.spares, PART)
+	testing.expect_value(t, giver.stats.spilled, 2)
+	testing.expect_value(t, waiter.wakes, 2)
+	testing.expect(t, !block_pool_wait(other, &waiter.waiter, 2), "its two blocks are in reach")
+	for &block in theirs[PART:] {
+		got, error := block_take(other)
+		testing.expect_value(t, error, nil)
+		block = got
+	}
+	block_pool_wait_end(other, &waiter.waiter)
+
+	block_give(giver, held[PART + 2])
+	testing.expect_value(t, giver.spares, PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, sharded.overflow.spares, BLOCK_STEAL_BATCH + 1)
+	for block in held[PART + 3:] do block_give(giver, block)
+	for block in theirs do block_give(other, block)
+	sharded_pool_destroy(&sharded)
+}
+
+@(test)
+a_spill_above_a_large_part_wakes_a_waiter_a_block_and_the_rest_follow :: proc(t: ^testing.T) {
+	PART :: 64
+	SPILL :: BLOCK_STEAL_BATCH + 1
+	LEFT :: 4
+	OWN :: PART + SPILL - 1 + LEFT
+	region := fixed_region(3 * PART, 64)
+	defer fixed_region_free(region)
+	pools: [2]Block_Pool
+	sharded: Sharded_Pool
+	assert(sharded_pool_init(&sharded, region, 64, pools[:], PART) == .None)
+	giver, other := &pools[0], &pools[1]
+	held: [2 * PART][^]u8
+	for &block in held {
+		got, error := block_take(giver)
+		assert(error == nil)
+		block = got
+	}
+	theirs: [PART + 1][^]u8
+	for &block in theirs[:PART] {
+		got, error := block_take(other)
+		assert(error == nil)
+		block = got
+	}
+	elsewhere: Counted_Waiter
+	counted_waiter(&elsewhere)
+	testing.expect(t, block_pool_wait(other, &elsewhere.waiter, 1), "the other shard's waiter is the oldest")
+	own := make([]Counted_Waiter, OWN, rt.heap_allocator())
+	defer delete(own, rt.heap_allocator())
+	for &w in own {
+		counted_waiter(&w)
+		assert(block_pool_wait(giver, &w.waiter, 1))
+	}
+
+	for block in held[:PART] do block_give(giver, block)
+	testing.expect_value(t, giver.spares, PART)
+	testing.expect_value(t, giver.waiting, OWN - PART)
+	testing.expect_value(t, elsewhere.wakes, 0)
+	block_give(giver, held[PART])
+	testing.expect_value(t, giver.spares, PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, sharded.overflow.spares, SPILL)
+	testing.expect_value(t, elsewhere.wakes, 1)
+	testing.expect_value(t, giver.waiting, LEFT)
+	testing.expect_value(t, own[OWN - LEFT - 1].wakes, 1)
+	testing.expect_value(t, own[OWN - LEFT].wakes, 0)
+
+	testing.expect(t, block_pool_has(other, 1), "the other shard's waiter finds its block")
+	got, error := block_take(other)
+	testing.expect_value(t, error, nil)
+	theirs[PART] = got
+	block_pool_wait_end(other, &elsewhere.waiter)
+	served: [LEFT][^]u8
+	ends := 0
+	for giver.waiting > 0 && ends < LEFT {
+		queued := giver.waiting
+		block, taken := block_take(giver)
+		testing.expect_value(t, taken, nil)
+		served[ends] = block
+		block_pool_wait_end(giver, &own[ends].waiter)
+		testing.expect(t, giver.waiting < queued, "a woken waiter that ends its wait wakes the next")
+		ends += 1
+	}
+	testing.expect_value(t, giver.waiting, 0)
+	testing.expect_value(t, sharded.overflow.waiting, 0)
+	woken := 0
+	for &w in own do woken += w.wakes
+	testing.expect_value(t, woken, OWN)
+
+	for &w in own do block_pool_wait_end(giver, &w.waiter)
+	for block in served[:ends] do block_give(giver, block)
+	for block in held[PART + 1:] do block_give(giver, block)
+	for block in theirs do block_give(other, block)
+	sharded_pool_destroy(&sharded)
+}
+
+IDLE_COUNT :: 2000
+IDLE_PART :: 400
+IDLE_START :: i64(5_000_000)
+
+Idle_Store :: struct {
+	region:  []u8,
+	pools:   [4]Block_Pool,
+	sharded: Sharded_Pool,
+}
+
+idle_store :: proc(s: ^Idle_Store) {
+	s.region = fixed_region(IDLE_COUNT, 64)
+	assert(sharded_pool_init(&s.sharded, s.region, 64, s.pools[:], IDLE_PART) == .None)
+	assert(s.pools[0].keep == IDLE_PART && s.pools[0].batch == BLOCK_STEAL_BATCH)
+}
+
+idle_store_end :: proc(s: ^Idle_Store) {
+	sharded_pool_destroy(&s.sharded)
+	fixed_region_free(s.region)
+}
+
+@(test)
+an_untouched_pool_hands_back_half_of_its_idle_blocks_a_period :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	testing.expect_value(t, pool.idle, IDLE_PART)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, false), 200)
+	testing.expect_value(t, pool.spares, 200)
+	testing.expect_value(t, s.sharded.overflow.spares, IDLE_PART + 200)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + BLOCK_IDLE_PERIOD / 2, false), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + BLOCK_IDLE_PERIOD - 1, false), 0)
+	testing.expect_value(t, pool.spares, 200)
+	later := []int{100, 50, 25, 9, 0, 0}
+	for count, period in later {
+		now := IDLE_START + i64(period + 1) * BLOCK_IDLE_PERIOD
+		testing.expect_value(t, block_pool_spill_idle(pool, now, false), count)
+	}
+	testing.expect_value(t, pool.spares, BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled_idle, IDLE_PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled, 0)
+	testing.expect_value(t, s.sharded.overflow.spares, 2 * IDLE_PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, BLOCK_IDLE_PERIOD, 1_000_000)
+}
+
+@(test)
+a_pool_keeps_the_blocks_it_used_within_the_period :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	used: [300][^]u8
+	for &block in used {
+		got, error := block_take(pool)
+		assert(error == nil)
+		block = got
+	}
+	testing.expect_value(t, pool.idle, 100)
+	for block in used do block_give(pool, block)
+	testing.expect_value(t, pool.spares, IDLE_PART)
+	testing.expect_value(t, pool.idle, 100)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, false), 50)
+	testing.expect_value(t, pool.spares, 350)
+	testing.expect_value(t, pool.idle, 350)
+	testing.expect(t, s.sharded.overflow.spare == cast(^Block_Link)used[299], "the block given last goes first")
+	late := IDLE_START + BLOCK_IDLE_PERIOD + BLOCK_IDLE_PERIOD / 2
+	testing.expect_value(t, block_pool_spill_idle(pool, late, false), 175)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + 2 * BLOCK_IDLE_PERIOD, false), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, late + BLOCK_IDLE_PERIOD, false), 88)
+	testing.expect_value(t, pool.spares, 87)
+}
+
+@(test)
+a_pool_that_ran_empty_within_the_period_hands_back_nothing :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	all: [IDLE_PART][^]u8
+	testing.expect_value(t, block_take_all(pool, all[:]), nil)
+	testing.expect_value(t, pool.idle, 0)
+	block_give_all(pool, all[:])
+	testing.expect_value(t, pool.spares, IDLE_PART)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, false), 0)
+	testing.expect_value(t, pool.spares, IDLE_PART)
+	testing.expect_value(t, pool.idle, IDLE_PART)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + BLOCK_IDLE_PERIOD, false), 200)
+}
+
+@(test)
+a_vacant_pool_hands_back_all_but_a_batch_at_once :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, true), IDLE_PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.spares, BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.idle_due, IDLE_START + BLOCK_IDLE_PERIOD)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, true), 0)
+	used: [30][^]u8
+	for &block in used {
+		got, error := block_take(pool)
+		assert(error == nil)
+		block = got
+	}
+	for block in used do block_give(pool, block)
+	testing.expect_value(t, pool.spares, 2 * BLOCK_STEAL_BATCH)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + 1, true), BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.spares, BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.spilled_idle, IDLE_PART)
+}
+
+@(test)
+blocks_another_thread_gave_back_are_handed_back_with_the_rest :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	lent: [100][^]u8
+	testing.expect_value(t, block_take_all(pool, lent[:]), nil)
+	Away :: struct {
+		pool:   ^Block_Pool,
+		blocks: [][^]u8,
+	}
+	away := Away{pool, lent[:]}
+	giver := thread.create_and_start_with_poly_data(&away, proc(away: ^Away) {
+		for block in away.blocks do block_give(away.pool, block)
+	})
+	thread.join(giver)
+	thread.destroy(giver)
+	testing.expect_value(t, pool.spares, IDLE_PART - 100)
+	testing.expect_value(t, block_pool_out(pool), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, true), IDLE_PART - BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.spares, BLOCK_STEAL_BATCH)
+	testing.expect_value(t, pool.stats.drained, 100)
+	testing.expect_value(t, s.sharded.overflow.spares, 2 * IDLE_PART - BLOCK_STEAL_BATCH)
+}
+
+@(test)
+a_pool_with_nothing_out_that_is_not_vacant_hands_back_half_not_all :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	testing.expect_value(t, block_pool_out(pool), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, false), IDLE_PART / 2)
+	testing.expect_value(t, pool.spares, IDLE_PART / 2)
+	testing.expect_value(t, block_pool_out(pool), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + BLOCK_IDLE_PERIOD, false), IDLE_PART / 4)
+	testing.expect_value(t, pool.spares, IDLE_PART / 4)
+}
+
+@(test)
+idle_blocks_handed_back_wake_a_waiter_on_another_pool :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	idle, busy := &s.pools[0], &s.pools[1]
+	held: [2 * IDLE_PART][^]u8
+	testing.expect_value(t, block_take_all(busy, held[:]), nil)
+	testing.expect_value(t, s.sharded.overflow.spares, 0)
+	waiter: Counted_Waiter
+	counted_waiter(&waiter)
+	testing.expect(t, block_pool_wait(busy, &waiter.waiter, 1), "queued with every block in reach out")
+	testing.expect_value(t, block_pool_spill_idle(idle, IDLE_START, false), IDLE_PART / 2)
+	testing.expect_value(t, waiter.wakes, 1)
+	testing.expect(t, block_pool_has(busy, 1), "a block the idle pool handed back")
+	block, error := block_take(busy)
+	testing.expect_value(t, error, nil)
+	block_pool_wait_end(busy, &waiter.waiter)
+	block_give(busy, block)
+	block_give_all(busy, held[:])
+}
+
+@(test)
+idle_blocks_handed_back_to_an_ordered_store_wake_one_waiter_in_turn :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	idle, first, second := &s.pools[0], &s.pools[1], &s.pools[2]
+	held: [3 * IDLE_PART][^]u8
+	testing.expect_value(t, block_take_all(first, held[:2 * IDLE_PART]), nil)
+	testing.expect_value(t, block_take_all(second, held[2 * IDLE_PART:]), nil)
+	log: Wake_Log
+	older, newer: Logged_Waiter
+	logged_waiter(&older, &log, 1)
+	logged_waiter(&newer, &log, 2)
+	testing.expect(t, block_pool_wait(first, &older.waiter, 1, ordered = true), "the older queued")
+	testing.expect(t, block_pool_wait(second, &newer.waiter, 1, ordered = true), "the newer queued")
+	testing.expect_value(t, block_pool_spill_idle(idle, IDLE_START, false), IDLE_PART / 2)
+	testing.expect_value(t, log.count, 1)
+	testing.expect_value(t, log.order[0], 1)
+	testing.expect(t, block_pool_has(first, 1), "the older's block")
+	one, taken := block_take(first)
+	testing.expect_value(t, taken, nil)
+	block_pool_wait_end(first, &older.waiter)
+	testing.expect_value(t, log.count, 2)
+	testing.expect_value(t, log.order[1], 2)
+	testing.expect(t, block_pool_has(second, 1), "the newer's block")
+	block_pool_wait_end(second, &newer.waiter)
+	block_give(first, one)
+	block_give_all(first, held[:2 * IDLE_PART])
+	block_give_all(second, held[2 * IDLE_PART:])
+}
+
+@(test)
+a_pool_with_a_waiter_of_its_own_hands_back_nothing :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	waiter: Counted_Waiter
+	counted_waiter(&waiter)
+	testing.expect(t, block_pool_wait(pool, &waiter.waiter, 3 * IDLE_PART), "more than is in reach")
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, false), 0)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START, true), 0)
+	testing.expect_value(t, pool.spares, IDLE_PART)
+	testing.expect_value(t, waiter.wakes, 0)
+	block_pool_wait_end(pool, &waiter.waiter)
+	testing.expect_value(t, block_pool_spill_idle(pool, IDLE_START + BLOCK_IDLE_PERIOD, false), IDLE_PART / 2)
+}
+
+@(test)
+an_idle_block_handed_back_stays_poisoned_until_it_is_taken :: proc(t: ^testing.T) {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		s: Idle_Store
+		idle_store(&s)
+		defer idle_store_end(&s)
+		idle, busy := &s.pools[0], &s.pools[1]
+		top := cast([^]u8)idle.spare
+		testing.expect_value(t, block_pool_spill_idle(idle, IDLE_START, false), IDLE_PART / 2)
+		testing.expect(t, s.sharded.overflow.spare == cast(^Block_Link)top, "the top block went to the shared part")
+		testing.expect(t, sanitizer.address_is_poisoned(&top[size_of(Block_Link)]), "poisoned in the shared part")
+		testing.expect(t, !sanitizer.address_is_poisoned(&top[0]), "its link is not")
+		own: [IDLE_PART][^]u8
+		testing.expect_value(t, block_take_all(busy, own[:]), nil)
+		testing.expect(t, block_pool_ready(busy, 1), "a batch fetched")
+		testing.expect(t, sanitizer.address_is_poisoned(&top[size_of(Block_Link)]), "poisoned in the pool that fetched it")
+		fetched: [BLOCK_STEAL_BATCH][^]u8
+		for &block in fetched {
+			got, error := block_take(busy)
+			assert(error == nil)
+			block = got
+		}
+		testing.expect(t, fetched[BLOCK_STEAL_BATCH - 1] == top, "the block handed back")
+		testing.expect(t, sanitizer.address_region_is_poisoned(top[:64]) == nil, "addressable once taken")
+		for index in 0 ..< 64 do top[index] = u8(index)
+		for block in fetched do block_give(busy, block)
+		block_give_all(busy, own[:])
+	}
+}
+
+@(test)
+a_pools_mark_is_the_fewest_spares_it_had_since_its_last_return :: proc(t: ^testing.T) {
+	s: Idle_Store
+	idle_store(&s)
+	defer idle_store_end(&s)
+	pool := &s.pools[0]
+	held := make([dynamic][^]u8, rt.heap_allocator())
+	defer delete(held)
+	unit: [64][^]u8
+	seed := u64(154)
+	low := pool.spares
+	now := IDLE_START
+	returned := 0
+	for step in 0 ..< 40_000 {
+		roll := int(block_stress_next(&seed) % 104)
+		count := int(block_stress_next(&seed) % 64) + 1
+		rising := (step / 400) % 2 == 0
+		take_one := 40 if rising else 15
+		take_many := take_one + (30 if rising else 5)
+		give_many := take_many + (8 if rising else 40)
+		switch {
+		case roll >= 103:
+			returned += block_pool_spill_idle(pool, now, true)
+			low = pool.spares
+		case roll >= 100:
+			now += BLOCK_IDLE_PERIOD / 3
+			due := now >= pool.idle_due
+			returned += block_pool_spill_idle(pool, now, false)
+			if due do low = pool.spares
+		case roll < take_one:
+			block, error := block_take(pool)
+			if error == nil do append(&held, block)
+		case roll < take_many:
+			if block_take_all(pool, unit[:count]) == nil do append(&held, ..unit[:count])
+		case roll < give_many:
+			count = min(count, len(held))
+			block_give_all(pool, held[len(held) - count:])
+			rt.resize(&held, len(held) - count)
+		case len(held) > 0:
+			block_give(pool, pop(&held))
+		}
+		low = min(low, pool.spares)
+		if !testing.expectf(t, pool.idle == low, "step %d: the mark is %d, the fewest spares since the last return %d", step, pool.idle, low) do break
+		if !testing.expectf(t, pool.idle >= 0 && pool.idle <= pool.spares, "step %d: a mark of %d with %d spares", step, pool.idle, pool.spares) do break
+	}
+	testing.expect(t, returned > 0, "idle blocks were handed back on the way")
+	testing.expect_value(t, pool.stats.spilled_idle, returned)
+	testing.expect(t, pool.stats.spilled > 0, "the pool spilled above its part on the way")
+	testing.expect(t, pool.stats.stolen > 0, "and fetched from the shared part")
+	block_give_all(pool, held[:])
+}
+
+@(test)
+a_pool_hands_back_its_idle_blocks_on_its_own_thread_only :: proc(t: ^testing.T) {
+	when !testing.INLINE {
+		e: Empty_Shards
+		empty_shards(&e)
+		owner := thread.create_and_start_with_poly_data(&e.pools[0], proc(pool: ^Block_Pool) {
+			block_claim(pool)
+		})
+		thread.join(owner)
+		thread.destroy(owner)
+		testing.expect_assert(t, "budget: a block pool taken from by a second thread")
+		_ = block_pool_spill_idle(&e.pools[0], IDLE_START, false)
+	}
+}
+
+@(test)
+a_pool_without_a_shared_part_has_nowhere_to_hand_blocks_back :: proc(t: ^testing.T) {
+	region := fixed_region(64, 64)
+	defer fixed_region_free(region)
+	alone: Block_Pool
+	assert(block_pool_init_fixed(&alone, region, 64, 64, nil) == .None)
+	testing.expect_value(t, block_pool_spill_idle(&alone, IDLE_START, true), 0)
+	testing.expect_value(t, alone.spares, 64)
+	block_pool_destroy(&alone)
+	growing: Block_Pool
+	assert(block_pool_init(&growing, {block_bytes = 64, keep = 8}) == .None)
+	block, error := block_take(&growing)
+	assert(error == nil)
+	block_give(&growing, block)
+	testing.expect_value(t, block_pool_spill_idle(&growing, IDLE_START, true), 0)
+	testing.expect_value(t, growing.spares, 1)
+	block_pool_destroy(&growing)
+}
+
+Plain_Model :: struct {
+	spare:   [dynamic]uintptr,
+	shared:  [dynamic]uintptr,
+	keep:    int,
+	batch:   int,
+	sharded: bool,
+	stats:   Block_Pool_Stats,
+}
+
+plain_model_fill :: proc(stack: ^[dynamic]uintptr, region: []u8) {
+	for index := len(region) / 64 - 1; index >= 0; index -= 1 {
+		append(stack, uintptr(raw_data(region[index * 64:])))
+	}
+}
+
+plain_model_take :: proc(m: ^Plain_Model) -> uintptr {
+	if len(m.spare) == 0 {
+		fetched := min(m.batch, len(m.shared)) if m.sharded else 0
+		for _ in 0 ..< fetched do append(&m.spare, pop(&m.shared))
+		m.stats.stolen += fetched
+		if fetched == 0 {
+			m.stats.exhausted += 1
+			return 0
+		}
+	}
+	m.stats.reused += 1
+	return pop(&m.spare)
+}
+
+plain_model_give :: proc(m: ^Plain_Model, block: uintptr) {
+	m.stats.given_home += 1
+	append(&m.spare, block)
+	if !m.sharded || len(m.spare) <= m.keep do return
+	kept := m.keep - m.batch if m.keep > 2 * BLOCK_STEAL_BATCH else min(m.keep, m.batch)
+	m.stats.spilled += len(m.spare) - kept
+	append(&m.shared, ..m.spare[kept:])
+	rt.resize(&m.spare, kept)
+}
+
+@(test)
+a_pool_that_never_hands_back_idle_blocks_takes_and_gives_as_before :: proc(t: ^testing.T) {
+	Shape :: struct {
+		count, pools, keep_each: int,
+	}
+	shapes := []Shape{{count = 48}, {count = 100, pools = 2}, {count = 300, pools = 2, keep_each = 100}}
+	for shape, which in shapes {
+		region := fixed_region(shape.count, 64)
+		defer fixed_region_free(region)
+		pools: [2]Block_Pool
+		sharded: Sharded_Pool
+		model: Plain_Model
+		model.spare = make([dynamic]uintptr, rt.heap_allocator())
+		model.shared = make([dynamic]uintptr, rt.heap_allocator())
+		defer delete(model.spare)
+		defer delete(model.shared)
+		pool := &pools[0]
+		if shape.pools == 0 {
+			assert(block_pool_init_fixed(pool, region, 64, shape.count, nil) == .None)
+			plain_model_fill(&model.spare, region)
+		} else {
+			assert(sharded_pool_init(&sharded, region, 64, pools[:shape.pools], shape.keep_each) == .None)
+			model.sharded = true
+			plain_model_fill(&model.spare, region[:pool.keep * 64])
+			plain_model_fill(&model.shared, region[shape.pools * pool.keep * 64:])
+		}
+		model.keep, model.batch = pool.keep, pool.batch
+		held := make([dynamic]uintptr, rt.heap_allocator())
+		defer delete(held)
+		seed := u64(which + 1)
+		same := true
+		for step := 0; same && step < 30_000; step += 1 {
+			roll := int(block_stress_next(&seed) % 100)
+			if roll < (70 if (step / 2000) % 2 == 0 else 30) {
+				block, _ := block_take(pool)
+				expected := plain_model_take(&model)
+				same = testing.expectf(t, uintptr(block) == expected, "shape %d step %d: took %x, not %x", which, step, uintptr(block), expected)
+				if block != nil do append(&held, uintptr(block))
+			} else if len(held) > 0 {
+				index := int(block_stress_next(&seed) % u64(len(held)))
+				block := held[index]
+				unordered_remove(&held, index)
+				block_give(pool, cast([^]u8)block)
+				plain_model_give(&model, block)
+			}
+			same &&= testing.expectf(t, pool.spares == len(model.spare), "shape %d step %d: %d spares, not %d", which, step, pool.spares, len(model.spare))
+			same &&= testing.expectf(t, pool.stats == model.stats, "shape %d step %d: counted %v, not %v", which, step, pool.stats, model.stats)
+			if model.sharded {
+				same &&= testing.expectf(t, sharded.overflow.spares == len(model.shared), "shape %d step %d: %d shared, not %d", which, step, sharded.overflow.spares, len(model.shared))
+			}
+		}
+		testing.expectf(t, pool.stats.exhausted > 0, "shape %d: the pool ran empty on the way", which)
+		testing.expectf(t, shape.pools == 0 || pool.stats.spilled > 0, "shape %d: the pool spilled on the way", which)
+		for block in held do block_give(pool, cast([^]u8)block)
+		if shape.pools == 0 {
+			block_pool_destroy(pool)
+		} else {
+			sharded_pool_destroy(&sharded)
+		}
+	}
 }
 
 @(test)
@@ -1220,12 +2034,8 @@ an_overflow_counts_its_queued_waiters_by_class :: proc(t: ^testing.T) {
 	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued")
 	testing.expect(t, block_pool_wait(&e.pools[1], &waiters[1].waiter, 1, ordered = true), "queued")
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 0})
-	skip :: proc(waiter: ^Block_Waiter) -> bool { return false }
-	act :: proc(waiter: ^Block_Waiter) {}
-	testing.expect(t, !block_pool_newest(&e.pools[0], 1, skip, act), "no newcomer to shed")
 	testing.expect(t, block_pool_wait(&e.pools[2], &waiters[2].waiter, 1, ordered = true), "queued")
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{2, 1})
-	testing.expect(t, block_pool_newest(&e.pools[0], 1, skip, act), "the newcomer found")
 	testing.expect_value(t, block_pool_wake(&e.pools[0], 1), 1)
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 1})
 	block_pool_wait_end(&e.pools[2], &waiters[2].waiter)
@@ -1234,4 +2044,152 @@ an_overflow_counts_its_queued_waiters_by_class :: proc(t: ^testing.T) {
 	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
 	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{0, 0})
 	for &p in e.pools do block_pool_destroy(&p)
+}
+
+logged_shed :: proc(waiter: ^Block_Waiter) {
+	w := cast(^Logged_Waiter)waiter.user
+	index := sync.atomic_add(&w.log.count, 1)
+	w.log.order[index] = w.id
+}
+
+@(test)
+a_shed_takes_the_newest_waiter_of_a_class_out_of_the_queue :: proc(t: ^testing.T) {
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	waiters: [4]Logged_Waiter
+	homes := [4]int{0, 1, 2, 1}
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		w.waiter.class = 0 if i == 0 else 1
+		testing.expect(t, block_pool_wait(&e.pools[homes[i]], &w.waiter, 1, ordered = true), "queued")
+	}
+	testing.expect_value(t, e.overflow.waiting, 4)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 3})
+
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the newest newcomer shed")
+	testing.expect_value(t, log.count, 1)
+	testing.expect_value(t, log.order[0], 3)
+	testing.expect(t, !waiters[3].waiter.queued && !waiters[3].waiter.woken, "the shed waiter left the queue")
+	testing.expect(t, waiters[1].waiter.queued, "an older waiter of the shard shed with it")
+	testing.expect_value(t, e.overflow.waiting, 3)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 2})
+	testing.expect_value(t, e.pools[1].waiting, 1)
+	testing.expect_value(t, block_pool_least(&e.pools[1]), waiters[1].waiter.ticket)
+
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the next newest shed")
+	testing.expect_value(t, log.order[1], 2)
+	testing.expect_value(t, block_pool_least(&e.pools[2]), max(u64))
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "the last newcomer shed")
+	testing.expect_value(t, log.order[2], 1)
+	testing.expect_value(t, e.overflow.classes, [BLOCK_WAIT_CLASSES]int{1, 0})
+	testing.expect(t, !block_pool_shed(&e.pools[0], 1, logged_shed), "no newcomer to shed")
+	testing.expect_value(t, log.count, 3)
+	testing.expect(t, waiters[0].waiter.queued, "a waiter of another class shed")
+	testing.expect(t, block_pool_turn(&e.pools[0], &waiters[0].waiter), "the waiter left has the turn")
+
+	block_pool_wait_end(&e.pools[1], &waiters[3].waiter)
+	testing.expect_value(t, waiters[3].waiter.ticket, u64(0))
+	testing.expect_value(t, e.overflow.waiting, 1)
+	block_pool_wait_end(&e.pools[2], &waiters[2].waiter)
+	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
+	block_pool_wait_end(&e.pools[0], &waiters[0].waiter)
+	testing.expect_value(t, e.overflow.waiting, 0)
+	testing.expect_value(t, log.count, 3)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
+@(test)
+a_shed_waiter_that_waits_again_takes_its_old_place :: proc(t: ^testing.T) {
+	e := new(Empty_Shards, rt.heap_allocator())
+	defer free(e, rt.heap_allocator())
+	empty_shards(e)
+	log: Wake_Log
+	waiters: [2]Logged_Waiter
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		w.waiter.class = 1
+	}
+	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued")
+	testing.expect(t, block_pool_shed(&e.pools[1], 1, logged_shed), "shed")
+	ticket := waiters[0].waiter.ticket
+	testing.expect(t, block_pool_wait(&e.pools[1], &waiters[1].waiter, 1, ordered = true), "queued")
+	testing.expect(t, block_pool_wait(&e.pools[0], &waiters[0].waiter, 1, ordered = true), "queued again")
+	testing.expect_value(t, waiters[0].waiter.ticket, ticket)
+	testing.expect_value(t, e.overflow.waiting, 2)
+	testing.expect(t, block_pool_turn(&e.pools[0], &waiters[0].waiter), "the older ticket lost its turn")
+	testing.expect(t, block_pool_shed(&e.pools[0], 1, logged_shed), "shed")
+	testing.expect_value(t, log.order[1], 1)
+	block_pool_wait_end(&e.pools[0], &waiters[0].waiter)
+	block_pool_wait_end(&e.pools[1], &waiters[1].waiter)
+	testing.expect_value(t, e.overflow.waiting, 0)
+	for &p in e.pools do block_pool_destroy(&p)
+}
+
+@(test)
+a_shed_in_a_pool_of_its_own_takes_its_newest_waiter :: proc(t: ^testing.T) {
+	region := fixed_region(1, 64)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init_fixed(&pool, region, 64, 1, nil), Allocator_Error.None)
+	block, error := block_take(&pool)
+	testing.expect_value(t, error, nil)
+	log: Wake_Log
+	waiters: [2]Logged_Waiter
+	for &w, i in waiters {
+		logged_waiter(&w, &log, i)
+		testing.expect(t, block_pool_wait(&pool, &w.waiter, 1), "queued")
+	}
+	testing.expect(t, !block_pool_shed(&pool, 1, logged_shed), "a waiter of another class shed")
+	testing.expect(t, block_pool_shed(&pool, 0, logged_shed), "shed")
+	testing.expect_value(t, log.order[0], 1)
+	testing.expect_value(t, pool.waiting, 1)
+	block_give(&pool, block)
+	testing.expect_value(t, log.count, 2)
+	testing.expect_value(t, log.order[1], 0)
+	block_pool_wait_end(&pool, &waiters[0].waiter)
+	block_pool_wait_end(&pool, &waiters[1].waiter)
+	block_pool_destroy(&pool)
+}
+
+@(test)
+a_fixed_pool_s_capacity_is_its_own_blocks_and_the_overflow_s :: proc(t: ^testing.T) {
+	whole := fixed_region(4, 64)
+	defer fixed_region_free(whole)
+	own := fixed_region(4, 64)
+	defer fixed_region_free(own)
+	shared := fixed_region(10, 64)
+	defer fixed_region_free(shared)
+	alone: Block_Pool
+	assert(block_pool_init_fixed(&alone, whole, 64, 4, nil) == .None)
+	testing.expect_value(t, block_pool_capacity(&alone), 4)
+	overflow: Block_Overflow
+	assert(block_overflow_init(&overflow, shared, 64) == .None)
+	pools: [2]Block_Pool
+	overflow.pools = pools[:]
+	assert(block_pool_init_fixed(&pools[0], own, 64, 4, &overflow) == .None)
+	assert(block_pool_init_fixed(&pools[1], nil, 64, 8, &overflow) == .None)
+	testing.expect_value(t, block_pool_capacity(&pools[0]), 14)
+	testing.expect_value(t, block_pool_capacity(&pools[1]), 10)
+	taken: [6][^]u8
+
+	for &block in taken {
+		got, error := block_take(&pools[1])
+		assert(error == nil)
+		block = got
+	}
+
+	testing.expect_value(t, block_pool_capacity(&pools[0]), 14)
+	testing.expect_value(t, block_pool_capacity(&pools[1]), 10)
+
+	for block in taken {
+		block_give(&pools[1], block)
+	}
+
+	block_pool_destroy(&alone)
+
+	for &pool in pools {
+		block_pool_destroy(&pool)
+	}
 }

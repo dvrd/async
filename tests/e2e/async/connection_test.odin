@@ -6,6 +6,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:strconv"
 import "core:sys/posix"
 import "core:sync"
 import "core:testing"
@@ -732,9 +733,17 @@ lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.General_Erro
 	}
 }
 lease_fd_count :: proc(client, peer: net.Endpoint) -> int {
+	open_descriptors := posix.opendir("/dev/fd")
+	assert(open_descriptors != nil)
+	defer posix.closedir(open_descriptors)
 	n := 0
 
-	for fd in 0 ..< 1024 {
+	for entry := posix.readdir(open_descriptors); entry != nil; entry = posix.readdir(open_descriptors) {
+		fd, numeric := strconv.parse_int(string(cstring(raw_data(entry.d_name[:]))), 10)
+		if !numeric {
+			continue
+		}
+
 		storage: posix.sockaddr_storage
 		size := posix.socklen_t(size_of(storage))
 		if posix.getsockname(posix.FD(fd), cast(^posix.sockaddr)&storage, &size) != .OK {

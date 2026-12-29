@@ -250,7 +250,7 @@ long_copy_bytes :: proc(state: ^u64, out: []u8) {
 	}
 }
 
-long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
+long_copy_input :: proc(n: int) -> []u8 {
 	state := u64(0x9e3779b97f4a7c15)
 	data := make([]u8, 4096 + 6 * n + 400)
 	at := 0
@@ -260,13 +260,9 @@ long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
 	at = 4096 + 200 + n
 	for i in 0 ..< 3 {
 		d := data[at:][:n]
-		if decoys {
-			copy(d, s)
-			for j := 100 * i; j < n; j += 300 {
-				d[j] ~= 0xff
-			}
-		} else {
-			long_copy_bytes(&state, d)
+		copy(d, s)
+		for j := 100 * i; j < n; j += 300 {
+			d[j] ~= 0xff
 		}
 		at += n
 	}
@@ -279,25 +275,32 @@ long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
 
 @(test)
 optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
-	timed :: proc(t: ^testing.T, input: []u8) -> time.Duration {
-		out: [dynamic]u8
-		defer delete(out)
-		start := time.tick_now()
-		testing.expect_value(t, brotli_compress_to_dynamic(&out, input, .Optimal), nil)
-		return time.tick_since(start)
-	}
+	COPY :: 12_000
+	input := long_copy_input(COPY)
+	defer delete(input)
+	e := new(Brotli_Encoder)
+	defer free(e)
+	brotli_encoder_begin(e, input, .Optimal)
+	e.allocator = context.allocator
+	defer delete(e.commands)
+	e.huffman = new(Huffman_Scratch)
+	defer free(e.huffman)
+	block, block_error := block_make(context.allocator)
+	defer block_destroy(block, context.allocator)
+	testing.expect_value(t, block_error, nil)
+	o, make_error := optimal_make(e, len(input), context.allocator)
+	defer optimal_destroy(o, context.allocator)
+	testing.expect_value(t, make_error, nil)
+	testing.expect_value(t, parse_optimal(e, o, block, 0, len(input)), nil)
 
-	long := long_copy_input(12_000, true)
-	defer delete(long)
-	control := long_copy_input(12_000, false)
-	defer delete(control)
-
-	long_time, control_time := max(time.Duration), max(time.Duration)
-	for _ in 0 ..< 3 {
-		long_time = min(long_time, timed(t, long))
-		control_time = min(control_time, timed(t, control))
-	}
-	testing.expectf(t, long_time < 2 * control_time, "long copy %v, control %v", long_time, control_time)
+	most := OPTIMAL_ITERATIONS * (len(input) - COPY + 1)
+	testing.expectf(
+		t,
+		o.relaxed > 0 && o.relaxed <= most,
+		"%d nodes looked at, %d without those inside the long copy",
+		o.relaxed,
+		most,
+	)
 }
 
 collect_matches_expect_caps :: proc(t: ^testing.T, data: []u8, name: string) -> (widest: int) {

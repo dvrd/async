@@ -918,12 +918,15 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	if consumed != len(packet) { return false }
 	if view.kind != .Initial { return false }
 	if len(view.invariant.destination_id) < 8 { return false }
+	if len(packet) - view.packet_number_offset < INITIAL_PROTECTED_LEAST { return false }
 
 	handshake: quic.Handshake
+	levels: quic.Handshake_Levels
 	buffers: [3][1]u8
 
 	if quic.handshake_init(
 		&handshake,
+		&levels,
 		.Server,
 		[]string{ "h3" },
 		buffers[0][:],
@@ -988,6 +991,8 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	return open_error == .None
 }
 
+INITIAL_PROTECTED_LEAST :: 4 + 16
+INITIAL_ATTEMPTS :: 2
 RECEIVE_DATAGRAM_CAP :: quic.CONNECTION_MAX_RECEIVE
 PEER_MAX_UDP_PAYLOAD :: 65527
 initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, bool) {
@@ -996,6 +1001,7 @@ initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, boo
 	}
 
 	at := 0
+	attempts := 0
 	first_destination: []u8
 
 	for at < len(datagram) {
@@ -1016,8 +1022,18 @@ initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, boo
 			continue
 		}
 
-		if view.kind == .Initial && initial_packet_authenticated(packet, len(datagram)) {
+		if view.kind != .Initial {
+			continue
+		}
+
+		if initial_packet_authenticated(packet, len(datagram)) {
 			return view, true
+		}
+
+		attempts += 1
+
+		if attempts == INITIAL_ATTEMPTS {
+			return {}, false
 		}
 	}
 
@@ -1158,6 +1174,8 @@ pending_datagram :: proc(pending: ^Pending_Datagram) -> []u8 {
 		return pending.large[:pending.n]
 	}
 
+	assert(pending.n == 0 || pending.bytes != nil, "a waiting datagram has no buffer")
+
 	return pending.bytes[:pending.n]
 }
 
@@ -1167,7 +1185,8 @@ pending_release :: proc(pending: ^Pending_Datagram) {
 		pending.large = nil
 	}
 
-	pending_settle(pending, true)
+	pending.n = 0
+	pending_settle(pending)
 }
 
 pending_hold :: proc(pending: ^Pending_Datagram) -> bool {
@@ -1200,10 +1219,10 @@ pending_hold :: proc(pending: ^Pending_Datagram) -> bool {
 	return true
 }
 
-pending_settle :: proc(pending: ^Pending_Datagram, always := false) {
+pending_settle :: proc(pending: ^Pending_Datagram) {
 	held := pending.bytes
 
-	if held == nil || pending.n > 0 && !always {
+	if held == nil || pending.n > 0 {
 		return
 	}
 
@@ -1612,9 +1631,24 @@ live_timing_start :: proc(s: ^Live, now: i64) {
 		_ = quic.idle_configure(&s.idle, idle_config_ms(s.config.idle), s.peer_idle_ms, now)
 		s.handshake_deadline = quic.idle_saturating_add(
 			now,
-			handshake_budget_ms(s.config.handshake_timeout),
+			handshake_budget_ms(live_handshake_timeout(s)),
 		)
 	}
+}
+
+live_handshake_timeout :: proc(s: ^Live) -> time.Duration {
+	timeout := s.config.handshake_timeout
+	limit := s.config.handshake_limit
+
+	if limit == nil || timeout <= 0 {
+		return timeout
+	}
+
+	limited := limit(s.config.handshake_user, timeout)
+	assert(limited > 0)
+	assert(limited <= timeout)
+
+	return limited
 }
 
 live_timing_tick :: proc(s: ^Live) -> bool {
@@ -1649,7 +1683,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		return true
 	}
 
-	if s.phase_hold {
+	if s.phase_hold && !s.transport.idle_expired {
 		live_duration_tick(s)
 		return true
 	}
@@ -1716,7 +1750,7 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 		return true
 	}
 
-	limit := request_idle_ms(s.config)
+	limit := request_idle_ms(s.config^)
 
 	if limit <= 0 || now - s.request_quiet_at < limit {
 		return true
@@ -1758,8 +1792,7 @@ live_deadline_close :: proc(s: ^Live) {
 	s.timeout_closing = true
 	s.draining = true
 
-	for slot_at in 0 ..< LIVE_STREAMS {
-		slot := live_slot_at(s, slot_at) or_continue
+	for slot := s.requests.first; slot != nil; slot = slot.next {
 		live_release(s, slot, .Deadline)
 	}
 
@@ -2063,13 +2096,13 @@ live_retry_initial :: proc(state: ^Live, view: quic.Packet_View, datagram_size: 
 		return false
 	}
 
-	if state.installed || state.config.retry == nil {
+	if state.installed || state.retry_tokens == nil {
 		return true
 	}
 
 	if !state.retry.validated {
 		admission, ok := retry_admit(
-			state.config.retry,
+			state.retry_tokens,
 			state.socket,
 			view,
 			state.peer,
@@ -2156,6 +2189,7 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 	quic.handshake_fail(&c.hs)
 	if quic.handshake_init(
 		   &c.hs,
+		   &c.levels,
 		   .Client,
 		   []string{ "h3" },
 		   c.crypto_buf[0][:],
@@ -2345,14 +2379,15 @@ client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Sessio
 	return {
 		server_name = c.name,
 		roots = c.roots,
-		certificates = c.client_certificates[:c.client_certificate_count],
-		get_client_certificate = c.get_client_certificate,
-		get_client_certificate_user = c.get_client_certificate_user,
 		profile = profile,
 		local_profile = c.early_local_profile[:],
 		port = u16(c.peer.port),
 		has_roots_identity = true,
 		roots_identity = c.roots_identity,
+		has_client_identity = true,
+		client_identity = c.client_identity,
+		client_identity_present = c.client_identity_present,
+		client_identity_valid = c.client_identity_valid,
 	}
 }
 
@@ -2419,16 +2454,16 @@ client_early_setup :: proc(c: ^Client) -> bool {
 		{ SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes) },
 	}
 
-	n, e, _ := encode_control(c.control.data[:], settings[:])
+	n, e, _ := encode_control(c.control.small[:], settings[:])
 
 	if e != nil {
 		return client_fail(c, .Protocol, "early control")
 	}
 
 	c.control.n = n
-	c.encoder_out.data[0] = 2
+	c.encoder_out.small[0] = u8(STREAM_ENCODER)
 	c.encoder_out.n = 1
-	c.decoder_out.data[0] = 3
+	c.decoder_out.small[0] = u8(STREAM_DECODER)
 	c.decoder_out.n = 1
 
 	return true
@@ -2473,6 +2508,7 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 		peer_uni = c.peer_uni,
 		peer_bidi_streams = c.peer_bidi_n,
 		peer_uni_streams = c.peer_uni_n,
+		keys = client_keys(c),
 	}
 }
 
@@ -2684,9 +2720,6 @@ client_early_retry :: proc(c: ^Client) -> bool {
 	if !c.early_started {
 		return true
 	}
-
-	c.hs.zero_rtt_write = c.transport.hs.zero_rtt_write
-	c.hs.have_zero_rtt = true
 
 	if e := quic.early_update_peer_id(&c.transport, c.dcid[:c.dcid_len]); e != .None {
 		return client_fail(c, .Protocol, "early retry cid")

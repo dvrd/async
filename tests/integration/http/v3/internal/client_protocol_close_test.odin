@@ -23,11 +23,7 @@ Control_Fault_Server :: struct {
 
 control_fault_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Control_Fault_Server)user
-	live := goaway_server_live(&s.goaway, r)
-
-	if live == nil {
-		return .Failed
-	}
+	live := r.live
 
 	if s.injected != live {
 		s.injected = live

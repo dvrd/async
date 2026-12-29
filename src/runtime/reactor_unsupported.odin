@@ -43,6 +43,18 @@ reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> 
 
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
+socket_unconfirmed :: proc(_: net.TCP_Socket) -> (int, Error) {
+	return 0, .Unsupported_Operation
+}
+
+socket_limit_unsent :: proc(_: net.TCP_Socket, _: int) -> Error {
+	return .Unsupported_Operation
+}
+
+socket_give_up :: proc(_: net.TCP_Socket, _: time.Duration) -> (bool, Error) {
+	return false, .Unsupported_Operation
+}
+
 set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 	return {}
 }
@@ -71,6 +83,10 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 	}
 
 	return total, {}
+}
+
+socket_has_room :: proc(_: net.TCP_Socket) -> bool {
+	return true
 }
 
 socket_probe_once :: proc(_: net.TCP_Socket) -> (Stream_Probe, Error) {

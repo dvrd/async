@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto/aes"
 import "core:mem"
+import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
@@ -158,6 +159,42 @@ h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 	clients[2].dead = true
 	index, reuse := pool_pick(&pool, "e.invalid", 443)
 	testing.expect(t, index == 2 && !reuse)
+	pool_close(&pool)
+}
+
+@(test)
+pool_drain_patience_counts_from_the_earliest_drain :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, _ := pool_pick(&pool, origin, 443)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	client_begin_shutdown(clients[0])
+	client_begin_shutdown(clients[1])
+	clients[0].drain_started = time.tick_add(time.tick_now(), -2 * POOL_DRAIN_PATIENCE)
+	clients[1].drain_started = time.tick_now()
+
+	index, _ := pool_pick(&pool, "e.invalid", 443)
+	testing.expect_value(t, index, -1)
+	draining := 0
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+		}
+	}
+
+	testing.expect_value(t, draining, 3)
 	pool_close(&pool)
 }
 
@@ -466,6 +503,7 @@ grammar_test_client :: proc() -> ^Client {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -483,7 +521,7 @@ grammar_test_client :: proc() -> ^Client {
 	return c
 }
 grammar_test_live :: proc() -> ^Live {
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	copy(s.scid[:], "serverid")
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -493,6 +531,7 @@ grammar_test_live :: proc() -> ^Live {
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -646,6 +685,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -672,7 +712,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	copy(coalesced[1200:], good[:])
 	testing.expect(t, client_ingest(c, coalesced[:]) && !c.dead && c.have_dcid)
 	testing.expect_value(t, string(c.dcid[:c.dcid_len]), "serverid")
-	s := new(Live)
+	s := live_alone()
 	assert(live_handshake_claim(s))
 	defer {
 		quic.handshake_fail(&s.hs)
@@ -683,6 +723,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	assert(
 		quic.handshake_init(
 			&s.hs,
+			&s.levels,
 			.Server,
 			[]string{"h3"},
 			s.initial_mem[0][:],
@@ -811,6 +852,7 @@ h3_coalesced_client_discards_bad_tag_and_different_destination :: proc(t: ^testi
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -854,11 +896,11 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	live_put_param_int(parameters[:], &n, 0x04, 1234)
 	testing.expect(t, !client_check_peer_params(c, parameters[:n]) && c.dead)
 	testing.expect(t, c.peer_data == 0 && !c.saw_odcid)
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -881,7 +923,7 @@ live_takes_transport_parameters_up_to_their_bound :: proc(t: ^testing.T) {
 	}
 
 	for total in ([]int{PEER_TRANSPORT_PARAMETERS_MAX, PEER_TRANSPORT_PARAMETERS_MAX + 1}) {
-		s := new(Live)
+		s := live_alone()
 		defer free(s)
 		defer live_slots_free(s)
 		s.client_scid_len = copy(s.client_scid[:], "clientid")
@@ -901,6 +943,7 @@ negotiation_test_client :: proc() -> ^Client {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -956,7 +999,7 @@ h3_preferred_address_parameter_retains_declined_cid_identity :: proc(t: ^testing
 	c.odcid_len = copy(c.odcid[:], "original")
 	c.dcid_len = copy(c.dcid[:], "serverid")
 	parameters: [512]u8
-	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len], 30000, live_credit({}).start)
 	preferred: [49]u8
 	preferred[0] = 127
 	preferred[3] = 1
@@ -1002,10 +1045,11 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 	assert(quic.packet_keys_from_tls(&c.hs.handshake_read, secret, .Handshake) == .None)
 	assert(quic.handshake_discard_initial(&c.hs) == .None)
 	testing.expect(t, !c.hs.have_largest[0])
+	peer_levels := quic.Handshake_Levels { handshake_write = c.hs.handshake_read }
 	peer := quic.Handshake {
-		role            = .Server,
-		have_handshake  = true,
-		handshake_write = c.hs.handshake_read,
+		levels         = &peer_levels,
+		role           = .Server,
+		have_handshake = true,
 	}
 
 	defer quic.handshake_fail(&peer)
@@ -1053,8 +1097,9 @@ auth_test_initial :: proc(
 	payload: []u8 = nil,
 ) -> [1200]u8 {
 	h: quic.Handshake
+	levels: quic.Handshake_Levels
 	buffers: [3][64]u8
-	assert(quic.handshake_init(&h, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
+	assert(quic.handshake_init(&h, &levels, role, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
 	defer quic.handshake_fail(&h)
 	p, e := quic.handshake_install_initial(&h, original)
 	assert(p == .None && e == .None)
@@ -1115,6 +1160,7 @@ h3_unauthenticated_initial_does_not_poison_client :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -1163,6 +1209,7 @@ h3_reserved_bits_checked_only_after_authentication :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],
@@ -1402,7 +1449,7 @@ h3_tunnel_frame_header_at_the_end_of_input_is_not_backpressure :: proc(t: ^testi
 
 @(test)
 h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
-	s := new(Live)
+	s := live_alone()
 	defer free(s)
 	defer live_slots_free(s)
 	c := Connect_Stream {
@@ -1871,5 +1918,98 @@ h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
 	testing.expect(t, index == -1 && !reuse, "nothing is picked")
 	testing.expect(t, !stale.dead, "the stale lane is not closed")
 	testing.expect(t, !stale.shutdown.local_draining, "the stale lane is not drained")
+	pool_close(&pool)
+}
+
+H3_Lane_Policy_Seen :: struct {
+	host:    string,
+	address: net.Endpoint,
+	calls:   int,
+	admit:   bool,
+}
+
+h3_lane_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
+	seen := cast(^H3_Lane_Policy_Seen)user
+	seen.host = host
+	seen.address = addresses[0]
+	seen.calls += len(addresses)
+
+	return seen.admit
+}
+
+@(test)
+h3_lane_route_identity_tells_dial_hosts_apart :: proc(t: ^testing.T) {
+	name := "a.example"
+	testing.expect_value(t, lane_route_identity({}, name), [32]u8{})
+	testing.expect_value(t, lane_route_identity({host = name}, name), [32]u8{})
+	first := lane_route_identity({host = "10.0.0.1"}, name)
+	testing.expect(t, first != {}, "another host is not the server name")
+	testing.expect_value(t, lane_route_identity({host = "10.0.0.1"}, "b.example"), first)
+	testing.expect(t, lane_route_identity({host = "10.0.0.2"}, name) != first, "two hosts are told apart")
+	testing.expect(t, lane_route_identity({host = "A.example"}, name) != {}, "a host is compared octet by octet")
+}
+
+@(test)
+h3_pool_pick_keys_a_lane_by_its_dial_host :: proc(t: ^testing.T) {
+	pool: Pool
+	lane := new(Client)
+	lane.authed = true
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.client = lane
+
+	index, reuse := pool_pick(&pool, "a.example", 443, reuse_only = true)
+	testing.expect(t, index == 0 && reuse, "an empty dial host is the server name")
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = {host = "a.example"})
+	testing.expect(t, index == 0 && reuse, "the same dial host shares the lane")
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = {host = "10.0.0.1"})
+	testing.expect(t, index == -1 && !reuse, "another dial host does not ride the lane")
+	index, reuse = pool_pick(&pool, "a.example", 443, route = {host = "10.0.0.1"})
+	testing.expect(t, index == 1 && !reuse, "another dial host opens its own lane")
+	testing.expect(t, !lane.shutdown.local_draining, "the first lane is left alone")
+	pool_close(&pool)
+}
+
+@(test)
+h3_pool_pick_asks_the_address_policy_about_the_lane :: proc(t: ^testing.T) {
+	pool: Pool
+	lane := new(Client)
+	lane.authed = true
+	lane.peer = {net.IP4_Address{10, 0, 0, 1}, 443}
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.host_identity = lane_route_identity({host = "dial.example"}, "a.example")
+	slot.client = lane
+
+	seen := H3_Lane_Policy_Seen{admit = true}
+	route := Lane_Route {
+		host                = "dial.example",
+		address_policy      = h3_lane_policy,
+		address_policy_user = &seen,
+	}
+	index, reuse := pool_pick(&pool, "a.example", 443, reuse_only = true, route = route)
+	testing.expect(t, index == 0 && reuse, "an admitted lane is reused")
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.host, "dial.example")
+	testing.expect_value(t, seen.address, lane.peer)
+
+	seen.admit = false
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = route)
+	testing.expect(t, index == -1 && !reuse, "a refused lane is not reused")
+	testing.expect_value(t, seen.calls, 2)
+	index, reuse = pool_pick(&pool, "a.example", 443, route = route)
+	testing.expect(t, index == 1 && !reuse, "a refused lane leaves the dial a slot of its own")
+	testing.expect(t, !lane.shutdown.local_draining, "the refused lane is left alone")
+	testing.expect_value(t, seen.calls, 3)
+
+	mismatch := route
+	mismatch.host = "other.example"
+	index, reuse = pool_pick(&pool, "a.example", 443, reuse_only = true, route = mismatch)
+	testing.expect(t, index == -1 && !reuse, "another dial host is not asked about the lane")
+	testing.expect_value(t, seen.calls, 3)
 	pool_close(&pool)
 }

@@ -11,6 +11,7 @@ Application_Probe :: struct {
 	calls, releases:  int,
 	valid:            bool,
 	headers:          [3]Field,
+	body:             [dynamic]u8,
 	stream_at, drops: int,
 }
 Application_Server :: struct {
@@ -19,7 +20,13 @@ Application_Server :: struct {
 }
 application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
 	p := cast(^Application_Probe)user
+
+	if status := e2e_collect(r, &p.body); status != .Done {
+		return .Pending if status == .Pending else .Failed
+	}
+
 	p.calls += 1
+	defer clear(&p.body)
 	auth := false
 
 	for f in r.headers {
@@ -34,13 +41,13 @@ application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Respo
 			r.method == "POST" &&
 			r.target == "/private?q=1" &&
 			r.authority == "synthetic.invalid:9443" &&
-			string(r.body) == "request body"
+			string(p.body[:]) == "request body"
 	}
 
 	if r.target == "/upload" {
-		valid := len(r.body) == 5000
+		valid := len(p.body) == 5000
 
-		for b, i in r.body {
+		for b, i in p.body {
 			if b != u8(i % 251) {
 				valid = false
 			}
@@ -113,6 +120,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	p := Application_Probe {
 		headers = {{"set-cookie", "a=1", false}, {"set-cookie", "b=2", false}, {"x-received", "yes", false}},
 	}; server := new(Application_Server); defer free(server)
+	defer delete(p.body)
 	server.listener.config = {
 		qpack = qpack,
 		endpoint = {net.IP4_Loopback, 0},

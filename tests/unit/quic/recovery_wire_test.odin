@@ -1,5 +1,6 @@
 package quic
 
+import "core:mem"
 import "core:testing"
 
 @(test)
@@ -97,9 +98,50 @@ emit_and_receive_refuse_an_uninitialised_model :: proc(t: ^testing.T) {
 	testing.expect(t, cid_equal(h.m.peer_cid[:h.m.peer_cid_len], []u8{2}))
 	testing.expect(t, !cid_equal(h.m.peer_cid[:h.m.peer_cid_len], []u8{2, 0}))
 	testing.expect(t, storage_alias(&h.m, mem_bytes_of(&h.ip[0])))
+	page: Stream_Page
+	pages := [1]^Stream_Page{&page}
+	testing.expect(t, !storage_alias(&h.m, mem.ptr_to_bytes(&page.model[7])))
+	h.m.pages = pages[:]
+	testing.expect(t, storage_alias(&h.m, mem.ptr_to_bytes(&page.model[7])))
 	testing.expect(t, !storage_alias(&h.m, buf[:]))
 	testing.expect(t, !storage_alias(&h.m, nil))
 	testing.expect_value(t, free_packet(&h.m, 0), 0)
+}
+
+@(test)
+receive_refuses_a_body_shorter_than_its_flags :: proc(t: ^testing.T) {
+	Case :: struct {
+		flag: u8,
+		size: int,
+	}
+
+	cases := [?]Case{{RECOVERY_FLAG_ACK, 33}, {RECOVERY_FLAG_STREAM, 19}, {RECOVERY_FLAG_RESET, 16}}
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	pn := u32(0)
+
+	for c in cases {
+		for extra in 0 ..< c.size {
+			datagram: [96]u8
+			n, _, err := long_header_encode_v1(datagram[:], {
+				kind = .Initial,
+				destination_id = []u8{1},
+				source_id = []u8{2},
+				packet_number = pn,
+				packet_number_length = 1,
+				ciphertext_length = u64(6 + extra),
+			})
+			testing.expect_value(t, err, Error.None)
+			put_u32(datagram[n:], RECOVERY_WIRE_MAGIC)
+			datagram[n + 4] = RECOVERY_WIRE_VERSION
+			datagram[n + 5] = c.flag
+			got := recovery_receive(&h.m, i64(pn), 1, datagram[:n + 6 + extra])
+			testing.expectf(t, got == .Protocol, "flag %d with %d octets: %v", c.flag, extra, got)
+			pn += 1
+		}
+	}
+
+	testing.expect(t, !h.m.ack_pending[0])
 }
 
 mem_bytes_of :: proc(p: ^Recovery_Packet) -> []u8 {
@@ -123,6 +165,54 @@ receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
 	slot := alloc_stream(&h.m, 2)
 	testing.expect_value(t, recovery_stream_receive_reset(&h.m, 2, 0), Recovery_Error.Protocol)
 	testing.expect(t, h.m.streams[slot].recv != .Reset_Recvd)
+}
+
+@(test)
+receive_discard_gives_back_the_credit_of_all_that_was_not_read :: proc(t: ^testing.T) {
+	Row :: struct {
+		highest, kept, read: int,
+		fin:                 bool,
+		withheld:            u64,
+		granted:             u64,
+		state:               Recovery_Recv_State,
+	}
+
+	for row, index in ([]Row {
+		{0, 0, 0, false, 0, 0, .Recv},
+		{900, 300, 0, false, 0, 900, .Recv},
+		{900, 300, 200, false, 0, 700, .Recv},
+		{900, 300, 200, false, 500, 200, .Recv},
+		{900, 300, 200, false, 900, 0, .Recv},
+		{900, 300, 0, true, 0, 900, .Data_Recvd},
+	}) {
+		h: Unit_Hold
+		unit_boot(t, &h, .Server)
+		m := &h.m
+		m.max_streams_recv = 1
+		m.max_stream_data_recv, m.recv_max_data = 1000, 1000
+		admitted := recovery_stream_receive_admit(m, 0, 0, row.highest, row.kept, u64(row.read), row.fin)
+		testing.expect_value(t, admitted, Recovery_Error.None)
+		testing.expect_value(t, recovery_stream_receive_release(m, 0, row.read), Recovery_Error.None)
+		recovery_receive_withhold(m, row.withheld)
+		limit := m.recv_max_data
+
+		for expected in ([]u64{row.granted, 0}) {
+			highest, granted := recovery_stream_receive_discard(m, 0)
+			testing.expectf(t, highest == u64(row.highest) && granted == expected, "row %d: %d of %d", index, granted, highest)
+			testing.expectf(t, m.recv_max_data == limit + row.granted, "row %d: %d", index, m.recv_max_data - limit)
+		}
+
+		s := stream_at(m, find_stream(m, 0))
+		testing.expectf(t, s.recv == row.state, "row %d: %v", index, s.recv)
+		testing.expectf(t, s.recv_retained == 0 && s.recv_got == s.recv_highest, "row %d: %d kept", index, s.recv_retained)
+		credit, released := recovery_stream_release(m, 0)
+		testing.expectf(t, credit == 0 && released == .None, "row %d: %d given back twice", index, credit)
+	}
+
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	highest, granted := recovery_stream_receive_discard(&h.m, 4)
+	testing.expect(t, highest == 0 && granted == 0, "a stream nothing came for has nothing to give back")
 }
 
 @(test)
@@ -253,7 +343,7 @@ stream_release_detaches_its_packets_in_flight :: proc(t: ^testing.T) {
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
-	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4}
+	limits := Recovery_Limits{1000, 1000, 4, 1000, 1000, 4, 0}
 	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
 	dst: [1200]u8
 	req := Recovery_Emit {

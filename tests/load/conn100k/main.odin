@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 import async "shared:async"
 
@@ -13,26 +14,45 @@ CERT :: #load("../../testdata/credentials/p256-valid.pem")
 KEY :: #load("../../testdata/credentials/p256.pem")
 BODY :: "hello, world 16\n"
 IDLE :: 30 * time.Minute
+PAGE_BYTES :: 30 * 1024
+PAGE_RESOURCES :: 30
+PAGE_HEAD :: "<!doctype html><html><head><title>page</title></head><body>\n"
+PAGE_TAIL :: "</p></body></html>\n"
+RESOURCE_BYTES :: 2 * 1024
+RESOURCE_PREFIX :: "/r/"
+UPLOAD_CHUNK :: 16 * 1024
+STREAM_CHUNK :: 16 * 1024
 
 Options :: struct {
-	port:        int,
-	workers:     int,
-	connections: int,
-	h3:          int,
-	limit:       i64,
-	stop:        string,
-	protocols:   bit_set[async.Protocol],
-	derive:      bool,
+	port:            int,
+	workers:         int,
+	connections:     int,
+	h3:              int,
+	limit:           i64,
+	stop:            string,
+	protocols:       bit_set[async.Protocol],
+	derive:          bool,
+	idle:            time.Duration,
+	request_timeout: time.Duration,
+	body:            i64,
+	max_window:      int,
+	large:           int,
 }
 
 Site :: struct {
-	task:        async.Task,
-	server:      async.Server,
-	options:     Options,
-	certificate: [1]^async.Certificate,
-	begun:       bool,
-	error:       async.Error,
-	ready, done: sync.Sema,
+	task:         async.Task,
+	server:       async.Server,
+	options:      Options,
+	certificate:  [1]^async.Certificate,
+	begun:        bool,
+	error:        async.Error,
+	ready, done:  sync.Sema,
+	page:         [PAGE_BYTES]u8,
+	resource:     [RESOURCE_BYTES]u8,
+	large:        []u8,
+	uploads:      i64,
+	upload_bytes: i64,
+	requests:     i64,
 }
 
 handle :: proc(
@@ -40,8 +60,138 @@ handle :: proc(
 	w: ^async.Server_Response,
 	user: rawptr,
 ) -> async.Resume_Result {
-	_ = async.response_text(w, .OK, BODY)
+	site := cast(^Site)user
+	path := async.request_path(r)
+
+	switch {
+	case path == "/page":
+		_ = async.response_bytes(w, .OK, site.page[:], { { "content-type", "text/html" } })
+	case strings.has_prefix(path, RESOURCE_PREFIX):
+		_ = async.response_bytes(w, .OK, site.resource[:])
+	case path == "/up":
+		return upload(site, r, w)
+	case path == "/hold":
+		return .Done if async.request_closed(r) else .Waiting
+	case path == "/stream":
+		return stream(site, r, w)
+	case path == "/large":
+		if async.response_bytes(w, .OK, site.large) == .Capacity {
+			_ = async.response_text(w, .Service_Unavailable, BODY)
+		}
+	case:
+		_ = async.response_text(w, .OK, BODY)
+	}
+
+	sync.atomic_add(&site.requests, 1)
 	return .Done
+}
+
+upload :: proc(
+	site: ^Site,
+	r: ^async.Server_Request,
+	w: ^async.Server_Response,
+) -> async.Resume_Result {
+	chunk: [UPLOAD_CHUNK]u8
+
+	for {
+		n, error := async.request_body_read(r, chunk[:])
+
+		switch error {
+		case nil:
+			sync.atomic_add(&site.upload_bytes, i64(n))
+		case .Pending:
+			return .Waiting
+		case .EOF:
+			sync.atomic_add(&site.uploads, 1)
+			sync.atomic_add(&site.requests, 1)
+			_ = async.response_text(w, .OK, BODY)
+			return .Done
+		case:
+			return .Done
+		}
+	}
+}
+
+Stream :: struct {
+	body: async.Exchange_Body,
+	made: int,
+}
+
+stream :: proc(
+	site: ^Site,
+	r: ^async.Server_Request,
+	w: ^async.Server_Response,
+) -> async.Resume_Result {
+	s := cast(^Stream)r.user
+
+	if async.request_closed(r) {
+		if s != nil {
+			async.exchange_destroy(&s.body)
+		}
+
+		return .Done
+	}
+
+	if s == nil {
+		made, failed := new(Stream, async.request_allocator(r))
+		size := i64(len(site.large))
+
+		if failed != nil ||
+		   async.response_exchange_init(w, &made.body) != nil ||
+		   async.exchange_respond(&made.body, { status = .OK, content_length = size }) != nil ||
+		   async.response_send(w, &made.body) != nil {
+			return .Done
+		}
+
+		r.user, s = made, made
+	}
+
+	for s.made < len(site.large) {
+		size := min(len(site.large) - s.made, STREAM_CHUNK)
+		chunk, failed := async.owned_copy_bounded(site.large[s.made:][:size], size)
+
+		if failed != nil {
+			return .Done
+		}
+
+		if async.exchange_submit(&s.body, &chunk) != .Accepted {
+			async.owned_destroy(&chunk)
+			return .Waiting
+		}
+
+		s.made += size
+	}
+
+	_ = async.exchange_finish(&s.body)
+	return .Waiting
+}
+
+page_fill :: proc(site: ^Site) {
+	b := strings.builder_from_bytes(site.page[:])
+	strings.write_string(&b, PAGE_HEAD)
+
+	for index in 0 ..< PAGE_RESOURCES {
+		fmt.sbprintf(&b, "<img src=\"%s%d\" alt=\"\">\n", RESOURCE_PREFIX, index)
+	}
+
+	strings.write_string(&b, "<p>")
+
+	for strings.builder_len(b) < PAGE_BYTES - len(PAGE_TAIL) {
+		strings.write_byte(&b, 'p')
+	}
+
+	strings.write_string(&b, PAGE_TAIL)
+	assert(strings.builder_len(b) == PAGE_BYTES)
+
+	for &octet in site.resource {
+		octet = 'r'
+	}
+
+	site.large = make([]u8, site.options.large)
+
+	for &octet in site.large {
+		octet = 'l'
+	}
 }
 
 options_parse :: proc() -> Options {
@@ -52,6 +202,7 @@ options_parse :: proc() -> Options {
 		h3          = 100_000,
 		stop        = "/tmp/conn100k.stop",
 		protocols   = { .HTTP1, .HTTP2, .HTTP3 },
+		idle        = IDLE,
 	}
 
 	for arg in os.args[1:] {
@@ -73,6 +224,16 @@ options_parse :: proc() -> Options {
 			o.stop = value
 		case "derive":
 			o.derive = number != 0
+		case "idle":
+			o.idle = time.Duration(number) * time.Second
+		case "request_timeout":
+			o.request_timeout = time.Duration(number) * time.Second
+		case "body":
+			o.body = number
+		case "max_window":
+			o.max_window = int(number)
+		case "large":
+			o.large = int(max(number, 0))
 		case "protocols":
 			o.protocols = {}
 			if strings.contains(value, "h1") do o.protocols += { .HTTP1 }
@@ -102,18 +263,23 @@ server_config :: proc(site: ^Site) -> async.Server_Config {
 		memory_limit = o.limit,
 	}
 
-	config.http1.idle_timeout = IDLE
-	config.http2.idle_timeout = IDLE
-	config.http3.idle = { timeout = IDLE }
+	config.http1.idle_timeout = o.idle
+	config.http2.idle_timeout = o.idle
+	config.http3.idle = { timeout = o.idle }
+	config.http1.max_request_body_bytes = o.body
+	config.http2.max_request_body_bytes = o.body
+	config.http3.max_request_body_bytes = o.body
+	config.http3.request_timeout = o.request_timeout
 	config.http3.max_connections = per_listener * 5 / 4
 	config.http3.listeners = listeners
+	config.http3.max_window_bytes = o.max_window
 
 	return config
 }
 
 memory_shape :: proc(site: ^Site) -> async.Server_Memory_Shape {
-	config := server_config(site)
-	config.request_bytes = async.SERVER_DEFAULT_REQUEST_BYTES
+	config, valid := async.server_config_resolve(nil, server_config(site))
+	fmt.assertf(valid, "the options make no valid configuration: %v", site.options)
 
 	return async.server_memory_shape(config, site.options.workers)
 }
@@ -155,6 +321,48 @@ rss_bytes :: proc() -> i64 {
 
 	pages, _ := strconv.parse_i64(fields[1])
 	return pages * 4096
+}
+
+cpu_microseconds :: proc() -> i64 {
+	usage: posix.rusage
+
+	if posix.getrusage(.SELF, &usage) != .OK {
+		return 0
+	}
+
+	user := i64(usage.ru_utime.tv_sec) * 1_000_000 + i64(usage.ru_utime.tv_usec)
+	system := i64(usage.ru_stime.tv_sec) * 1_000_000 + i64(usage.ru_stime.tv_usec)
+
+	return user + system
+}
+
+Store_Traffic :: struct {
+	taken, stolen, spilled, exhausted, given_away: int,
+}
+
+store_traffic :: proc(s: ^async.Server) -> Store_Traffic {
+	traffic: Store_Traffic
+
+	for &pool in s._h3_requests.streams.pools {
+		traffic.taken += pool.stats.reused
+		traffic.stolen += pool.stats.stolen
+		traffic.spilled += pool.stats.spilled
+		traffic.exhausted += pool.stats.exhausted
+		traffic.given_away += sync.atomic_load(&pool.stats.given_away)
+	}
+
+	return traffic
+}
+
+store_free :: proc(b: ^strings.Builder, s: ^async.Server) {
+	streams := &s._h3_requests.streams
+
+	for &pool, index in streams.pools {
+		separator := "," if index > 0 else " store_spares="
+		fmt.sbprintf(b, "%s%d", separator, sync.atomic_load(&pool.spares))
+	}
+
+	fmt.sbprintf(b, " store_shared=%d", sync.atomic_load(&streams.overflow.spares))
 }
 
 h3_connections :: proc(s: ^async.Server) -> int {
@@ -206,12 +414,36 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 
 	fmt.sbprintf(
 		&b,
-		" waits=%d evictions=%d cuts=%d sheds=%d",
+		" waits=%d evictions=%d cuts=%d sheds=%d uploads=%d upload_bytes=%d",
 		m.record_waits,
 		m.record_evictions,
 		m.record_wait_cuts,
 		m.record_wait_sheds,
+		sync.atomic_load(&site.uploads),
+		sync.atomic_load(&site.upload_bytes),
 	)
+	traffic := store_traffic(&site.server)
+	fmt.sbprintf(
+		&b,
+		" requests=%d cpu_us=%d store_taken=%d store_stolen=%d store_spilled=%d",
+		sync.atomic_load(&site.requests),
+		cpu_microseconds(),
+		traffic.taken,
+		traffic.stolen,
+		traffic.spilled,
+	)
+	fmt.sbprintf(
+		&b,
+		" store_exhausted=%d store_given_away=%d",
+		traffic.exhausted,
+		traffic.given_away,
+	)
+	fmt.sbprintf(
+		&b,
+		" packets_unstored=%d",
+		async.server_h3_stats(&site.server).packets_unstored,
+	)
+	store_free(&b, &site.server)
 	fmt.println(strings.to_string(b))
 	free_all(context.temp_allocator)
 }
@@ -219,6 +451,7 @@ report :: proc(site: ^Site, label: string, started: time.Tick) {
 main :: proc() {
 	site := new(Site)
 	site.options = options_parse()
+	page_fill(site)
 	o := site.options
 	certificate, cert_error := async.certificate_from_pem(CERT, KEY)
 

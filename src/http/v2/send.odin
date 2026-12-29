@@ -1,5 +1,6 @@
 package http2
 
+import "shared:async/budget"
 import "shared:async/owned"
 import "shared:async/http/hpack"
 import "core:bytes"
@@ -23,6 +24,7 @@ Send_State :: struct {
 	sweep_pending, sweep_done: bool,
 	blocked:                   bool,
 	data_frames:               u64,
+	data_framed:               i64,
 	watch:                     Output_Watch,
 	watch_user:                rawptr,
 	watched:                   ^Connection,
@@ -30,8 +32,32 @@ Send_State :: struct {
 
 Output_Watch :: #type proc(user: rawptr, stream: Stream_Handle)
 
+Data_Rest :: struct {
+	piece:  ^budget.Arena_Piece,
+	octets: int,
+}
+
+data_range :: proc(data: []u8, rest: Data_Rest, offset, octets: int) -> ([]u8, Data_Rest) {
+	assert(offset >= 0 && octets >= 0 && octets <= len(data) + rest.octets - offset)
+	part, next, at := data, rest.piece, offset
+
+	for at >= len(part) && next != nil {
+		at -= len(part)
+		part, next = next.data, next.next
+	}
+
+	first := part[at:][:min(octets, len(part) - at)]
+
+	if len(first) == octets {
+		return first, {}
+	}
+
+	return first, { next, octets - len(first) }
+}
+
 Send_Stream_State :: struct {
 	offset:       int,
+	rest:         Data_Rest,
 	final_queued: bool,
 	framed:       i64,
 }
@@ -147,19 +173,13 @@ connection_open :: proc(
 	handle, encoded := send_header_group(s, {}, id, fields, end_stream, options, lifetime, &cleanup)
 
 	if encoded == nil {
-		runtime := s._runtime[handle.slot]
-		runtime._handle = handle
+		window := s._local_settings._acknowledged.initial_window_size
+		runtime := connection_runtime_open(s, handle, window)
 		runtime._output_frames = 1
 		runtime._lifetime = cleanup.base
 		cleanup.base = nil
 		runtime._lifecycle.retirement = cleanup.witness
 		cleanup.witness = nil
-		runtime._send = {}
-		runtime._promise = {}
-		runtime._send_window = i64(s._peer.initial_window_size)
-		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
-		runtime._receive_held = 0
-		runtime._receive_grown = 0
 		runtime._send_message = message
 		runtime._receive_message = response
 		s._send.wake = true
@@ -282,6 +302,7 @@ connection_send_data :: proc(
 	source: ^owned.Chunk,
 	end_stream: bool,
 	backing: Chunk_Backing = {},
+	rest: Data_Rest = {},
 ) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -307,7 +328,15 @@ connection_send_data :: proc(
 		return .Invalid_Input
 	}
 
+	if rest != {} && (rest.octets < 1 || rest.piece == nil || len(source.data) == 0) {
+		return .Invalid_Input
+	}
+
 	if runtime._send.final_queued {
+		return .Invalid_State
+	}
+
+	if rest != {} && runtime._send_queue._count > 0 {
 		return .Invalid_State
 	}
 
@@ -325,8 +354,9 @@ connection_send_data :: proc(
 	}
 
 	message := runtime._send_message
+	octets := len(source.data) + rest.octets
 
-	if error := message_data(&message, u64(len(source.data)), end_stream); error != nil {
+	if error := message_data(&message, u64(octets), end_stream); error != nil {
 		return send_local_error(error, violation_scope(error, .Stream))
 	}
 
@@ -356,10 +386,15 @@ connection_send_data :: proc(
 		source,
 		runtime._lifetime,
 		backing,
+		rest.octets,
 	);
 	   error != nil {
 		c._busy = false
 		return error
+	}
+
+	if rest != {} {
+		runtime._send.rest = rest
 	}
 
 	runtime._send_message = message
@@ -436,20 +471,22 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	return id, {}
 }
 
+SEND_HEADER_STAGE :: 4000
+
 send_header_block_bound :: proc(fields: []hpack.Field, options: Send_Header_Options) -> int {
-	INTEGER :: 11
+	INTEGER :: 6
 	bound := 2 * INTEGER
 
 	for field in fields {
-		bound += INTEGER
+		bound += 3 * INTEGER
 		for text in ([2]string{ field.name, field.value }) {
-			n := len(text)
+			octets := len(text)
 
 			if options.use_huffman {
-				n = (len(text) * 30 + 7) / 8
+				octets, _ = hpack.huffman_encoded_size(transmute([]u8)text, hpack.MAX_STRING_BYTES)
 			}
 
-			bound += INTEGER + n
+			bound += octets
 		}
 	}
 
@@ -473,14 +510,7 @@ send_header_group :: proc(
 		return {}, HTTP2_Error.Invalid_Config
 	}
 
-	maximum := min(s._config.limits.header_block_bytes, send_header_block_bound(fields, options))
-	frames := max(1, (maximum + int(s._peer.max_frame_size) - 1) / int(s._peer.max_frame_size))
-
-	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - frames * FRAME_HEADER_SIZE {
-		return {}, HTTP2_Error.Invalid_Config
-	}
-
-	capacity := maximum + frames * FRAME_HEADER_SIZE
+	capacity := send_header_wire_bound(s, s._config.limits.header_block_bytes)
 	reservation, preflight := output_group_preflight(s, handle, capacity)
 
 	if preflight != nil {
@@ -509,25 +539,11 @@ send_header_group :: proc(
 		}
 	}
 
-	if wire_size, inline := send_header_inline(s, reservation, id, fields, end_stream, options);
-	   inline != .Destination_Undersized {
-		if inline != nil {
-			return {}, send_encoding_error(inline)
-		}
+	draft: hpack.Encoder_Block
 
-		slot := s._output._storage[reservation.index * s._output._slot_bytes:]
-		cleanup.backing = { chunk = { data = slot[:wire_size] } }
-		return send_header_commit(s, handle, id, end_stream, reservation, wire_size, cleanup)
-	}
-
-	storage, allocation := connection_bytes(s, capacity, align_of(u8))
-
-	if allocation != nil {
-		return {}, allocation
-	}
-
-	cleanup.backing = {
-		chunk = { storage = storage, data = storage, allocator = s._stream_allocator },
+	if error := send_header_draft(s, &draft, id, fields, end_stream, options, cleanup);
+	   error != nil {
+		return {}, error
 	}
 
 	check, checked := output_group_preflight(s, handle, capacity)
@@ -540,62 +556,77 @@ send_header_group :: proc(
 		return {}, .Invalid_State
 	}
 
-	encoded, error := hpack.encoder_encode(
-		&s._encoder,
-		storage[:maximum],
-		fields,
-		options.use_huffman,
-		options.indexing,
-	)
-	if error != nil {
-		return {}, send_encoding_error(error)
-	}
-
-	wire_size := output_headers_frame(storage, encoded, id, s._peer.max_frame_size, end_stream)
-	cleanup.backing.chunk.data = storage[:wire_size]
-
-	return send_header_commit(s, handle, id, end_stream, reservation, wire_size, cleanup)
+	hpack.encoder_block_commit(&s._encoder, &draft)
+	return send_header_commit(s, handle, id, end_stream, reservation, cleanup)
 }
 
-send_header_inline :: proc(
+send_header_wire_bound :: proc(s: ^Connection_State, block: int) -> int {
+	return block + (1 + block / int(s._peer.max_frame_size)) * FRAME_HEADER_SIZE
+}
+
+send_header_draft :: proc(
 	s: ^Connection_State,
-	reservation: Output_Reservation,
+	draft: ^hpack.Encoder_Block,
 	id: u32,
 	fields: []hpack.Field,
 	end_stream: bool,
 	options: Send_Header_Options,
-) -> (
-	int,
-	hpack.Error,
-) {
-	output := &s._output
-	slot := output._storage[reservation.index * output._slot_bytes:][:output._slot_bytes]
-	room := min(
-		len(slot) - FRAME_HEADER_SIZE,
-		int(s._peer.max_frame_size),
-		s._config.limits.header_block_bytes,
-	)
-	assert(room > 0)
-	encoded, error := hpack.encoder_encode(
-		&s._encoder,
-		slot[FRAME_HEADER_SIZE:][:room],
-		fields,
-		options.use_huffman,
-		options.indexing,
-	)
+	cleanup: ^Send_Header_Cleanup,
+) -> Error {
+	encoder, huffman, indexing := &s._encoder, options.use_huffman, options.indexing
+	limit := s._config.limits.header_block_bytes
+	stage: [SEND_HEADER_STAGE]u8 = ---
+	staged := stage[:min(len(stage), limit)]
+	size, error := hpack.encoder_draft(encoder, draft, staged, fields, huffman, indexing)
+
+	if error == nil {
+		place := send_header_place(s, FRAME_HEADER_SIZE + size, cleanup) or_return
+		flags := FLAG_END_HEADERS | FLAG_END_STREAM if end_stream else FLAG_END_HEADERS
+		output_header_write(place, u32(size), .Headers, flags, id)
+		copy(place[FRAME_HEADER_SIZE:], staged[:size])
+		return {}
+	}
+
+	if error != .Destination_Undersized || len(staged) == limit {
+		return send_encoding_error(error)
+	}
+
+	most := min(limit, send_header_block_bound(fields, options))
+	place := send_header_place(s, send_header_wire_bound(s, most), cleanup) or_return
+	size, error = hpack.encoder_draft(encoder, draft, place[:most], fields, huffman, indexing)
 
 	if error != nil {
-		return 0, error
+		return send_encoding_error(error)
 	}
 
-	flags := FLAG_END_HEADERS
+	wire := output_headers_frame(place, size, id, s._peer.max_frame_size, end_stream)
+	cleanup.backing.chunk.data = place[:wire]
+	return {}
+}
 
-	if end_stream {
-		flags |= FLAG_END_STREAM
+send_header_place :: proc(
+	s: ^Connection_State,
+	octets: int,
+	cleanup: ^Send_Header_Cleanup,
+) -> ([]u8, Error) {
+	_, slot := output_place(&s._output)
+
+	if octets <= len(slot) {
+		cleanup.backing = { chunk = { data = slot[:octets] } }
+		return slot[:octets], {}
 	}
 
-	output_header_write(slot, u32(encoded), .Headers, flags, id)
-	return FRAME_HEADER_SIZE + encoded, nil
+	storage, error := connection_bytes(s, octets, align_of(u8))
+
+	if error != nil {
+		return nil, error
+	}
+
+	cleanup.backing = {
+		chunk = { storage = storage, data = storage, allocator = s._stream_allocator },
+	}
+
+	return storage, {}
 }
 
 send_header_commit :: proc(
@@ -604,7 +635,6 @@ send_header_commit :: proc(
 	id: u32,
 	end_stream: bool,
 	reservation: Output_Reservation,
-	wire_size: int,
 	cleanup: ^Send_Header_Cleanup,
 ) -> (
 	Stream_Handle,
@@ -627,7 +657,8 @@ send_header_commit :: proc(
 
 	reservation := reservation
 	reservation.stream = result
-	output_group_publish(s, reservation, &cleanup.backing, wire_size, &cleanup.wire_lifetime, true)
+	wire := len(cleanup.backing.chunk.data)
+	output_group_publish(s, reservation, &cleanup.backing, wire, &cleanup.wire_lifetime, true)
 	return result, {}
 }
 
@@ -946,14 +977,7 @@ control_submit_settings_state :: proc(
 		return {}, .Overlapping_Buffers
 	}
 
-	if bytes.alias(source, output._storage) { return {}, .Overlapping_Buffers }
-
-	if bytes.alias(
-		source,
-		mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry)),
-	) {
-		return {}, .Overlapping_Buffers
-	}
+	if output_alias(output, source) { return {}, .Overlapping_Buffers }
 
 	if bytes.alias(
 		source,
@@ -997,8 +1021,7 @@ control_submit_settings_state :: proc(
 		return {}, issued
 	}
 
-	index := (output._head + output._count) % len(output._entries)
-	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
+	place, wire := output_place(output)
 	n, encoded := settings_frame_encode(wire, entries)
 	assert(encoded == nil)
 	at := (pending._head + pending._count) % len(pending._records)
@@ -1006,7 +1029,7 @@ control_submit_settings_state :: proc(
 	pending._count += 1
 	pending._advertised = preview.next
 	output._group += 1
-	output._entries[index] = {
+	place^ = {
 		wire = wire[:n],
 		header = { length = u32(len(entries) * 6), kind = .Settings },
 		payload = wire[FRAME_HEADER_SIZE:n],
@@ -1031,7 +1054,7 @@ Flush_Result :: struct {
 }
 
 Output_Reservation :: struct {
-	index:    int,
+	entry:    ^Output_Entry,
 	group:    u64,
 	stream:   Stream_Handle,
 	max_wire: int,
@@ -1063,9 +1086,9 @@ output_group_preflight :: proc(
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
-	index := (output._head + output._count) % len(output._entries)
+	entry, _ := output_place(output)
 
-	return { index, output._group + 1, stream, max_wire }, {}
+	return { entry, output._group + 1, stream, max_wire }, {}
 }
 
 output_headers_frame :: proc(
@@ -1086,10 +1109,7 @@ output_headers_frame :: proc(
 		payload := min(int(peer_max), encoded_len - source)
 		destination := source + (number + 1) * FRAME_HEADER_SIZE
 
-		for at := payload - 1; at >= 0; at -= 1 {
-			storage[destination + at] = storage[source + at]
-		}
-
+		copy(storage[destination:][:payload], storage[source:][:payload])
 		kind := Frame_Type.Headers if number == 0 else .Continuation
 		flags := u8(0)
 
@@ -1131,10 +1151,11 @@ output_group_publish :: proc(
 		wire_len <= reservation.max_wire &&
 		wire_len <= len(backing.chunk.data),
 	)
+	entry, _ := output_place(output)
 	assert(
 		output._reserved == 0 &&
-		output._count < len(output._entries) &&
-		reservation.index == (output._head + output._count) % len(output._entries) &&
+		output._count < output._limit &&
+		reservation.entry == entry &&
 		reservation.group == output._group + 1,
 	)
 	primary := lifetime^
@@ -1156,7 +1177,7 @@ output_group_publish :: proc(
 		)
 	}
 
-	output._entries[reservation.index] = {
+	entry^ = {
 		wire                  = backing.chunk.data[:wire_len],
 		backing               = backing^,
 		_lifetime             = primary,
@@ -1176,7 +1197,7 @@ output_group_publish :: proc(
 	output._group = reservation.group
 	output._count += 1
 	output._queued += 1
-	output_entry_note(s, &output._entries[reservation.index], 1)
+	output_entry_note(s, entry, 1)
 }
 
 output_header_write :: proc(dst: []u8, length: u32, kind: Frame_Type, flags: u8, stream_id: u32) {
@@ -1291,9 +1312,8 @@ output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runt
 	index := registry._index[low]
 	slot := registry._slots[index]
 	handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
-	assert(int(index) < len(s._runtime))
 
-	return handle, s._runtime[index]
+	return handle, &slot.runtime
 }
 
 output_sweep_result :: proc(
@@ -1325,14 +1345,15 @@ output_sweep_dispose :: proc(
 ) -> Owned_Buffer {
 	dispose, found := owned_queue_take(&runtime._send_queue)
 	assert(found)
-	runtime._send.offset = 0
+	framed := runtime._send.offset
+	runtime._send.offset, runtime._send.rest = 0, {}
 	s._send.cursor_id = handle.stream_id
 	s._send.sweep_left = s._streams._occupied
 	s._send.sweep_pending = false
 	result.work_used += 1
 	result.status = .Yield
 	send_watch_note(s, handle)
-	_ = output_hold_body(&s._output, handle, &dispose)
+	_ = output_hold_body(&s._output, handle, &dispose, framed)
 	return dispose
 }
 
@@ -1437,12 +1458,13 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			continue
 		}
 
+		size := len(data) + runtime._send.rest.octets
 		assert(
 			runtime._handle == handle &&
 				runtime._send.offset >= 0 &&
-				runtime._send.offset <= len(data),
+				runtime._send.offset <= size,
 		)
-		remaining := len(data) - runtime._send.offset
+		remaining := size - runtime._send.offset
 
 		if remaining > 0 &&
 		   (
@@ -1509,8 +1531,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		assert(lifetime != nil)
-		index := (output._head + output._count) % len(output._entries)
-		wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
+		entry, wire := output_place(output)
 		flags := u8(0)
 
 		if end_stream {
@@ -1518,15 +1539,16 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		output_header_write(wire, u32(payload), .Data, flags, handle.stream_id)
-		tail := data[runtime._send.offset:runtime._send.offset + payload]
+		tail, rest := data_range(data, runtime._send.rest, runtime._send.offset, payload)
 		s._inbound._send_window -= i64(payload)
 		runtime._send_window -= i64(payload)
 		_, map_error, _ := stream_map_step(&s._streams, handle, .Send_Data, end_stream)
 		assert(map_error == nil && transition.disposition == .Process)
 		output._group += 1
-		output._entries[index] = {
+		entry^ = {
 			wire      = wire[:FRAME_HEADER_SIZE],
 			tail      = tail,
+			rest      = rest,
 			header    = { u32(payload), .Data, flags, handle.stream_id },
 			payload   = tail,
 			_lifetime = lifetime,
@@ -1539,6 +1561,8 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		runtime._output_frames += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
+		send.data_framed += i64(payload)
+		assert(send.data_framed >= runtime._send.framed)
 		send.data_frames += u64(
 			max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)),
 		)
@@ -1553,12 +1577,12 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		send.sweep_pending = false
 		result.work_used += u32(min(max(1, payload), int(work - result.work_used)))
 
-		if present && runtime._send.offset == len(data) {
+		if present && runtime._send.offset == size {
 			dispose, found := owned_queue_take(&runtime._send_queue)
 			assert(found)
-			runtime._send.offset = 0
+			runtime._send.offset, runtime._send.rest = 0, {}
 
-			if output_hold_body(output, handle, &dispose) {
+			if output_hold_body(output, handle, &dispose, size) {
 				continue
 			}
 
@@ -1573,6 +1597,7 @@ Stream_Output :: struct {
 	end:    bool,
 	frames: int,
 	data_sent: i64,
+	connection_data_sent: i64,
 	lookahead: bool,
 	room:      bool,
 	pool_free: int,
@@ -1596,6 +1621,7 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		chunks    = runtime._send_queue._count,
 		end               = runtime._send.final_queued && runtime._handle == handle,
 		data_sent         = runtime._send.framed,
+		connection_data_sent = s._send.data_framed,
 		window            = runtime._send_window,
 		connection_window = s._inbound._send_window,
 	}
@@ -1605,7 +1631,7 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		chunk := s._config.limits.frame_payload_bytes
 		wanted := streams.active + 1
 		chunks, bytes := send_pool_held(pool)
-		chunk_limit := len(pool.records)
+		chunk_limit := pool.chunk_limit
 		result.lookahead =
 			chunks + wanted <= chunk_limit && bytes <= pool.byte_limit - wanted * chunk
 		result.room = chunks < chunk_limit && bytes <= pool.byte_limit - chunk

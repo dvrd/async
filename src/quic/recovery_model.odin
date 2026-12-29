@@ -74,66 +74,68 @@ Recovery_Recv_State :: enum u8 {
 }
 
 Recovery_Packet :: struct {
- path_epoch:u64, path:u32, ecn_mark:u8,
-	active:        bool,
-	number:        u64,
-	sent_at:       i64,
-	sent_bytes:    int,
-	ack_eliciting: bool,
-	in_flight:     bool,
-	zero_rtt:      bool,
-	stream_slot:   int,
-	stream_bytes:  int,
-	retires_reset: bool,
-	acked_after:    bool,
+	path_epoch:     u64,
+	number:         u64,
+	sent_at:        i64,
+	sent_bytes:     int,
+	stream_slot:    int,
+	stream_bytes:   int,
 	acked_after_at: i64,
+	path:           u32,
+	ecn_mark:       u8,
+	active:         bool,
+	ack_eliciting:  bool,
+	in_flight:      bool,
+	zero_rtt:       bool,
+	retires_reset:  bool,
+	acked_after:    bool,
 	mtu_probe:      bool,
 	off_network:    bool,
 }
 
 Recovery_Stream :: struct {
-	active:                       bool,
 	id:                           u64,
-	send:                         Recovery_Send_State,
-	recv:                         Recovery_Recv_State,
 	max_send:                     u64,
 	next_offset:                  u64,
 	acked:                        u64,
-	fin_sent:                     bool,
 	recv_max:                     u64,
 	recv_got:                     u64,
 	recv_final:                   u64,
-	recv_fin:                     bool,
+	recv_highest:                 u64,
+	consumed:                     u64,
 	retained:                     int,
 	send_retained, recv_retained: int,
-	recv_highest:                 u64,
-	fin_acked:                    bool,
+	active:                       bool,
+	send:                         Recovery_Send_State,
+	recv:                         Recovery_Recv_State,
+	fin_sent, fin_acked:          bool,
+	recv_fin:                     bool,
 	externally_owned:             bool,
 	packets:                      u8,
-	consumed:                     u64,
 }
 
 Recovery_Space_State :: struct {
-	discarded:             bool,
 	next_send:             u64,
 	largest_acked:         u64,
-	has_largest_acked:     bool,
+	acked_eliciting_end:   u64,
 	largest_recv:          u64,
-	has_largest_recv:      bool,
 	largest_recv_at:       i64,
-	has_largest_recv_at:   bool,
 	last_ack_eliciting_at: i64,
 	ack_eliciting_flight:  int,
 	loss_at:               i64,
-	has_loss_at:           bool,
 	recv_base:             u64,
 	recv_bits:             u64,
-	has_recv:              bool,
 	path_first:            u64,
+	discarded:             bool,
+	has_largest_acked:     bool,
+	has_largest_recv:      bool,
+	has_largest_recv_at:   bool,
+	has_loss_at:           bool,
+	has_recv:              bool,
 }
 
 Recovery :: struct {
- path_epoch:u64,
+	path_epoch:               u64,
 	initialized:              bool,
 	role:                     Recovery_Role,
 	local_cid, peer_cid:      [20]u8,
@@ -147,7 +149,7 @@ Recovery :: struct {
 	order_slot:               [3][K_MAX_PACKETS_PER_SPACE]u8,
 	order_n:                  [3]int,
 	streams:                  []Recovery_Stream,
-	streams_extension:        []Recovery_Stream,
+	pages:                    []^Stream_Page,
 	streams_limit:            int,
 	extend:                   proc(m: ^Recovery) -> bool,
 	packets_take:             proc(m: ^Recovery) -> bool,
@@ -187,11 +189,13 @@ Recovery :: struct {
 	max_data:                 u64,
 	data_sent:                u64,
 	recv_max_data:            u64,
+	recv_withheld:            u64,
 	recv_data:                u64,
 	max_streams_send:         u64,
 	max_streams_recv:         u64,
 	max_stream_data_send:     u64,
 	max_stream_data_recv:     u64,
+	max_uni_stream_data_recv: u64,
 	next_send_stream:         u64,
 	next_recv_stream:         u64,
 	path:                     u32,
@@ -216,6 +220,7 @@ RECOVERY_FIRST_UNSET :: max(u64)
 Recovery_Limits :: struct {
 	max_data, max_stream_data, max_streams:                u64,
 	recv_max_data, recv_max_stream_data, recv_max_streams: u64,
+	recv_max_uni_stream_data:                              u64,
 }
 
 Recovery_Stats :: struct {
@@ -291,9 +296,7 @@ recovery_init :: proc(
 	if len(peer_cid) > 20 { return .Invalid_Input }
 	if max_datagram_size < K_MIN_INITIAL_DATAGRAM { return .Invalid_Input }
 	if max_datagram_size > K_MAX_DATAGRAM { return .Invalid_Input }
-	if len(initial_packets) == 0 { return .Capacity }
 	if len(initial_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
-	if len(handshake_packets) == 0 { return .Capacity }
 	if len(handshake_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
 	if len(application_packets) == 0 { return .Capacity }
 	if len(application_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
@@ -354,7 +357,7 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
-	m.streams_extension = nil
+	m.pages = nil
 	m.streams_limit = len(streams)
 	m.stream_active = {}
 	m.packet_active = {}
@@ -363,7 +366,7 @@ recovery_init :: proc(
 }
 
 stream_slots :: #force_inline proc(m: ^Recovery) -> int {
-	return len(m.streams) + len(m.streams_extension)
+	return len(m.streams) + len(m.pages) * STREAM_PAGE
 }
 
 stream_at :: #force_inline proc(m: ^Recovery, slot: int) -> ^Recovery_Stream {
@@ -371,23 +374,9 @@ stream_at :: #force_inline proc(m: ^Recovery, slot: int) -> ^Recovery_Stream {
 		return &m.streams[slot]
 	}
 
-	return &m.streams_extension[slot - len(m.streams)]
-}
+	paged := slot - len(m.streams)
 
-stream_slot_of :: proc(m: ^Recovery, s: ^Recovery_Stream) -> int {
-	at := uintptr(s)
-	resident := uintptr(raw_data(m.streams))
-
-	if at >= resident && at < resident + uintptr(len(m.streams) * size_of(Recovery_Stream)) {
-		return int((at - resident) / size_of(Recovery_Stream))
-	}
-
-	extension := uintptr(raw_data(m.streams_extension))
-	assert(at >= extension)
-	slot := int((at - extension) / size_of(Recovery_Stream))
-	assert(slot < len(m.streams_extension))
-
-	return len(m.streams) + slot
+	return &m.pages[paged / STREAM_PAGE].model[paged % STREAM_PAGE]
 }
 
 recovery_destroy :: proc(m: ^Recovery) {

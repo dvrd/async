@@ -204,6 +204,91 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 	}
 }
 @(test)
+h3_mutual_tls_lane_keeps_its_identity_and_no_certificate_after_authentication :: proc(t: ^testing.T) {
+	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
+	defer tls.certificate_destroy(server)
+	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
+	want := h3_mutual_digest(client)
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	probe := H3_Mutual_Probe {
+		valid = true,
+	}
+
+	probe.allowed[0] = want
+	policy := tls.Client_Auth_Config {
+		client_auth = .Require_And_Verify_Client_Cert,
+		client_cas  = roots.roots[:roots.count],
+	}
+
+	state := new(Application_Server)
+	defer free(state)
+	state.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = server,
+		client_auth          = &policy,
+		on_request           = h3_mutual_handler,
+		on_request_user      = &probe,
+	}
+
+	port, ok := listener_listen(&state.listener)
+	assert(ok)
+	defer listener_close(&state.listener)
+	worker := thread.create_and_start_with_poly_data(
+		state,
+		proc(s: ^Application_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener)}},
+	)
+	pool: Pool
+	result: Client_Result
+	pool_exchange_request(
+		&result,
+		&pool,
+		{net.IP4_Loopback, port},
+		"localhost",
+		{
+			method = "GET",
+			target = "/private",
+			authority = "localhost",
+			certificates = []^tls.Certificate{client},
+		},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
+	)
+	sync.atomic_store(&state.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	defer pool_close(&pool)
+
+	destroyed := tls.certificate_destroy(client)
+	testing.expect_value(t, destroyed, nil)
+	testing.expect_value(t, result.error, Client_Error.None)
+	lane := pool.slots[0].client
+	if !testing.expect(t, lane != nil && lane.authed && !lane.dead, "the pool keeps the authenticated lane") {
+		return
+	}
+
+	testing.expect_value(t, lane.client_certificate_count, 0)
+	testing.expect(t, lane.client_certificates == {}, "the lane holds no certificate after authentication")
+	testing.expect(t, lane.get_client_certificate == nil && lane.get_client_certificate_user == nil)
+
+	ticket := [?]u8{4, 0, 0, 18, 0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 4, 1, 2, 3, 4, 0, 0}
+	session: tls.Session
+	defer tls.session_clear(&session)
+	remembered := quic.handshake_remember_ticket(
+		&lane.transport.hs,
+		ticket[:],
+		&session,
+		client_session_scope(lane),
+		time.now(),
+	)
+	testing.expect_value(t, remembered, nil)
+	testing.expect(t, session.has_client_identity && session.client_identity == want, "a late ticket is bound to the identity the lane opened with")
+}
+@(test)
 h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :: proc(t: ^testing.T) {
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
 	defer tls.certificate_destroy(server)

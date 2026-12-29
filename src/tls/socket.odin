@@ -6,6 +6,7 @@ import "core:io"
 import "core:net"
 import "core:os"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 @(require_results)
@@ -18,7 +19,12 @@ client_handshake :: proc(
 	unsafe_skip_verify:   bool = false,
 	unsafe_secret_logger: ^os.File = nil,
 	allocator:            runtime.Allocator = context.allocator,
+	handshake_timeout:    time.Duration = 0,
 ) -> Error {
+	if handshake_timeout < 0 {
+		return General_Error.Invalid_Config
+	}
+
 	if err := net.set_blocking(net_socket, true); err != nil {
 		return General_Error.Nonblocking_Socket
 	}
@@ -32,6 +38,7 @@ client_handshake :: proc(
 		unsafe_skip_verify,
 		unsafe_secret_logger,
 		allocator,
+		handshake_timeout,
 	)
 	return socket_set_error(socket, err)
 }
@@ -46,7 +53,10 @@ socket_engine_handshake :: proc(
 	unsafe_skip_verify:   bool,
 	unsafe_secret_logger: ^os.File,
 	allocator:            runtime.Allocator,
+	handshake_timeout:    time.Duration,
 ) -> Error {
+	assert(handshake_timeout >= 0)
+
 	if len(host_name) > SNI_MAX_HOSTNAME_SIZE {
 		return General_Error.Invalid_SNI_Hostname
 	}
@@ -59,6 +69,10 @@ socket_engine_handshake :: proc(
 	state.handshaked = false
 	state.rx_closed = false
 	state.conn = nil
+	state.read_deadline = {}
+	state.write_deadline = {}
+	state.read_timeout_caller = socket_timeout_read(net_socket, .RCVTIMEO)
+	state.write_timeout_caller = socket_timeout_read(net_socket, .SNDTIMEO)
 	sync.atomic_store(&state.closing, false)
 	sync.atomic_store(&state.closed, false)
 	sync.atomic_store(&state.key_update_owed, false)
@@ -81,6 +95,8 @@ socket_engine_handshake :: proc(
 		read = socket_transport_read,
 		write = socket_transport_write,
 		close = socket_transport_close,
+		set_read_deadline = socket_transport_set_read_deadline,
+		set_write_deadline = socket_transport_set_write_deadline,
 	}
 
 	conn.config = {
@@ -91,6 +107,7 @@ socket_engine_handshake :: proc(
 		insecure_skip_verify = unsafe_skip_verify,
 		key_log_writer       = unsafe_secret_logger,
 		no_system_roots      = true,
+		handshake_timeout    = handshake_timeout,
 	}
 
 	conn.phase = .Handshake_Pending
@@ -317,30 +334,168 @@ socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 	}
 }
 
+Socket_Deadline_Step :: enum {
+	Caller_Timeout,
+	Deadline_Timeout,
+	Deadline_Passed,
+}
+
+socket_deadline_step :: proc(
+	deadline,
+	now: time.Time,
+	caller_timeout: time.Duration,
+) -> (
+	Socket_Deadline_Step,
+	time.Duration,
+) {
+	assert(caller_timeout >= 0)
+
+	if deadline == (time.Time{}) {
+		return .Caller_Timeout, 0
+	}
+
+	remaining := time.diff(now, deadline)
+
+	if remaining <= 0 {
+		return .Deadline_Passed, 0
+	}
+
+	if caller_timeout > 0 && caller_timeout <= remaining {
+		return .Caller_Timeout, 0
+	}
+
+	return .Deadline_Timeout, max(remaining, time.Millisecond)
+}
+
+socket_timeout_read :: proc(fd: net.TCP_Socket, option: posix.Sock_Option) -> time.Duration {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		value: posix.timeval
+		size := posix.socklen_t(size_of(value))
+
+		if posix.getsockopt(posix.FD(fd), posix.SOL_SOCKET, option, &value, &size) != .OK {
+			return 0
+		}
+
+		seconds := time.Duration(value.tv_sec) * time.Second
+
+		return seconds + time.Duration(value.tv_usec) * time.Microsecond
+	} else {
+		return 0
+	}
+}
+
+socket_transport_set_read_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+	socket := cast(^Socket)data
+	state := &socket._state
+	state.read_deadline = deadline
+
+	if deadline != (time.Time{}) {
+		return nil
+	}
+
+	return net.set_option(socket.fd, .Receive_Timeout, state.read_timeout_caller)
+}
+
+socket_transport_set_write_deadline :: proc(
+	data: rawptr,
+	deadline: time.Time,
+) -> net.Network_Error {
+	socket := cast(^Socket)data
+	state := &socket._state
+	state.write_deadline = deadline
+
+	if deadline != (time.Time{}) {
+		return nil
+	}
+
+	return net.set_option(socket.fd, .Send_Timeout, state.write_timeout_caller)
+}
+
 socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
-	n, err := net.recv_tcp(socket.fd, dst)
+	state := &socket._state
 
-	if err != nil {
-		return n, err
+	for {
+		step, timeout := socket_deadline_step(
+			state.read_deadline,
+			time.now(),
+			state.read_timeout_caller,
+		)
+
+		switch step {
+		case .Deadline_Passed:
+			return 0, net.TCP_Recv_Error.Timeout
+		case .Deadline_Timeout:
+			if failure := net.set_option(socket.fd, .Receive_Timeout, timeout); failure != nil {
+				return 0, failure
+			}
+		case .Caller_Timeout:
+		}
+
+		n, err := net.recv_tcp(socket.fd, dst)
+
+		if step == .Deadline_Timeout && socket_timeout_fired(err) {
+			continue
+		}
+
+		if err != nil {
+			return n, err
+		}
+
+		if n == 0 && len(dst) > 0 {
+			return 0, net.Connection_Error.Peer_Closed
+		}
+
+		return n, nil
 	}
-
-	if n == 0 && len(dst) > 0 {
-		return 0, net.Connection_Error.Peer_Closed
-	}
-
-	return n, nil
 }
 
 socket_transport_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
-	n, err := net.send_tcp(socket.fd, src)
+	state := &socket._state
+	sent := 0
 
-	if err != nil {
-		return n, err
+	for {
+		step, timeout := socket_deadline_step(
+			state.write_deadline,
+			time.now(),
+			state.write_timeout_caller,
+		)
+
+		switch step {
+		case .Deadline_Passed:
+			return sent, net.TCP_Send_Error.Timeout
+		case .Deadline_Timeout:
+			if failure := net.set_option(socket.fd, .Send_Timeout, timeout); failure != nil {
+				return sent, failure
+			}
+		case .Caller_Timeout:
+		}
+
+		n, err := net.send_tcp(socket.fd, src[sent:])
+		sent += n
+
+		if step == .Deadline_Timeout && socket_timeout_fired(err) {
+			continue
+		}
+
+		if err != nil {
+			return sent, err
+		}
+
+		return sent, nil
+	}
+}
+
+socket_timeout_fired :: proc(failure: net.Network_Error) -> bool {
+	#partial switch e in failure {
+	case net.TCP_Recv_Error:
+		return e == .Would_Block
+	case net.TCP_Send_Error:
+		return e == .Would_Block
 	}
 
-	return n, nil
+	return false
 }
 
 socket_transport_close :: proc(data: rawptr) -> net.Network_Error {

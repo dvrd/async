@@ -19,6 +19,7 @@ Script_Server :: struct {
 	fault:       Parameter_Fault,
 	stop:        bool,
 	hs:          quic.Handshake,
+	levels:      quic.Handshake_Levels,
 	owner:       tls.Server_Handshake,
 	store:       ^tls.Certificate,
 	buffers:     [3][64]u8,
@@ -147,7 +148,7 @@ script_drain :: proc(s: ^Script_Server, odcid: []u8) -> bool {
 			return true
 		case .Peer_Parameters:
 			params: [2048]u8
-			n := live_transport_parameters(params[:], odcid, transmute([]u8)string(SCRIPT_SCID))
+			n := live_transport_parameters(params[:], odcid, transmute([]u8)string(SCRIPT_SCID), 30000, live_credit({}).start)
 
 			switch s.fault {
 			case .Ack_Delay_Exponent:
@@ -445,7 +446,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		assert(tls.server_handshake_init(&s.owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 		defer tls.server_handshake_destroy(&s.owner)
 		assert(
-			quic.handshake_init(&s.hs, .Server, []string{"h3"}, s.buffers[0][:], s.buffers[1][:], s.buffers[2][:]) ==
+			quic.handshake_init(&s.hs, &s.levels, .Server, []string{"h3"}, s.buffers[0][:], s.buffers[1][:], s.buffers[2][:]) ==
 			.None,
 		)
 		defer quic.handshake_fail(&s.hs)

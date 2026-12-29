@@ -1,6 +1,7 @@
 package http2
 
 import "core:mem"
+import "shared:async/budget"
 
 Receive_Buffer :: struct {
 	_head, _tail: ^Receive_Chunk,
@@ -15,15 +16,27 @@ Receive_Chunk :: struct {
 	data:       []u8,
 }
 
-RECEIVE_CHUNK_MIN :: 1024
-RECEIVE_CHUNK_MAX :: 4096
+RECEIVE_CHUNK_UNIT :: 1008
+RECEIVE_CHUNK_HEADERS :: budget.SLOT_HEAP_HEADER + size_of(Receive_Chunk)
+RECEIVE_CHUNK_MIN :: RECEIVE_CHUNK_UNIT - RECEIVE_CHUNK_HEADERS
+RECEIVE_CHUNK_MAX :: 4 * RECEIVE_CHUNK_UNIT - RECEIVE_CHUNK_HEADERS
 
 receive_buffer_slack :: proc(unread, streams: int) -> int {
 	header := size_of(Receive_Chunk)
 
 	return (RECEIVE_CHUNK_MAX - 1) * streams +
-		(RECEIVE_CHUNK_MIN - 1) * streams +
+		(RECEIVE_CHUNK_UNIT - 1) * streams +
 		header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
+}
+
+receive_chunk_size :: proc(octets: int) -> int {
+	if octets >= RECEIVE_CHUNK_MAX {
+		return RECEIVE_CHUNK_MAX
+	}
+
+	units := (octets + RECEIVE_CHUNK_HEADERS + RECEIVE_CHUNK_UNIT - 1) / RECEIVE_CHUNK_UNIT
+
+	return units * RECEIVE_CHUNK_UNIT - RECEIVE_CHUNK_HEADERS
 }
 
 receive_buffer_reserve :: proc(
@@ -44,11 +57,7 @@ receive_buffer_reserve :: proc(
 	}
 
 	for room < octets {
-		need := octets - room
-		size := min(
-			RECEIVE_CHUNK_MAX,
-			(need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN,
-		)
+		size := receive_chunk_size(octets - room)
 		total := size_of(Receive_Chunk) + size
 		storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
 

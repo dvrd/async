@@ -754,6 +754,11 @@ block_wait :: proc(dec: ^Decoder, stream_id: u64) -> (Error, Error_Scope) {
 	return .Blocked, .Stream
 }
 
+Section_Storage :: struct {
+	more: proc(user: rawptr, stored, least: int) -> []u8,
+	user: rawptr,
+}
+
 Section_Walk :: struct {
 	count:       int,
 	stored:      int,
@@ -773,6 +778,7 @@ walk_fields :: proc(
 	tokens: []u8,
 	storage: []u8,
 	write: bool,
+	further: Section_Storage = {},
 ) -> (
 	walk: Section_Walk,
 	error: Error,
@@ -780,6 +786,8 @@ walk_fields :: proc(
 ) {
 	off := 0
 	section := u64(0)
+	rest := storage
+	asked := -1
 	walk.well_formed = true
 
 	for off < len(src) {
@@ -788,16 +796,24 @@ walk_fields :: proc(
 		}
 
 		room := write && !walk.undersized && walk.count < len(fields)
-		rest := storage[walk.stored:] if room && walk.stored <= len(storage) else nil
 		line, decoded, decoded_scope := represent(
 			table,
 			src[off:],
 			base,
 			declared,
 			limits,
-			rest,
+			rest if room else nil,
 			room,
 		)
+
+		if room && decoded == nil && further.more != nil && !line_fits(line, rest) {
+			assert(walk.count != asked, "a line fits the room it asked for")
+
+			if next := further.more(further.user, walk.stored, line.size); next != nil {
+				rest, asked = next, walk.count
+				continue
+			}
+		}
 
 		if line.written > 0 {
 			walk.written = walk.stored + line.written
@@ -823,8 +839,9 @@ walk_fields :: proc(
 			walk.required = line.absolute + 1
 		}
 
-		if room && line.held && line.size <= len(storage) - walk.stored {
+		if room && line_fits(line, rest) {
 			fields[walk.count] = line.field
+			rest = rest[line.size:]
 
 			if walk.count < len(tokens) {
 				tokens[walk.count] = line.facts.token
@@ -841,6 +858,10 @@ walk_fields :: proc(
 	}
 
 	return walk, {}, .None
+}
+
+line_fits :: proc(line: Line, room: []u8) -> bool {
+	return line.held && line.size <= len(room)
 }
 
 section_cap :: proc(dec: ^Decoder) -> u64 {
@@ -892,6 +913,7 @@ section_decode :: proc(
 	tokens: []u8,
 	storage: []u8,
 	complete: bool,
+	further: Section_Storage = {},
 ) -> (
 	section: Section_Decoded,
 	error: Error,
@@ -933,6 +955,7 @@ section_decode :: proc(
 		tokens,
 		storage,
 		complete,
+		further,
 	)
 	section.stored = walk.written
 
@@ -1579,6 +1602,10 @@ encoder_one :: proc(
 	return n, {}, .None
 }
 
+encoder_instruction_stages :: proc(head: u8) -> bool {
+	return head & 0xe0 != 0x20
+}
+
 encoder_stream_decode :: proc(
 	table: ^Table,
 	src,
@@ -2109,18 +2136,78 @@ qpack_transport_init :: proc(
 	return {}
 }
 
-qpack_out_room :: proc(out: ^Out_Stream, amount: int) -> bool {
+out_octets :: proc(out: ^Out_Stream) -> []u8 {
+	return out.block if out.block != nil else out.small[:]
+}
+
+out_free :: proc(out: ^Out_Stream) -> []u8 {
+	return out_octets(out)[out.n:]
+}
+
+out_waiting :: proc(out: ^Out_Stream, most: int) -> []u8 {
+	return out_octets(out)[out.sent:min(out.n, out.sent + most)]
+}
+
+out_compact :: proc(out: ^Out_Stream) {
+	if out.sent > 0 {
+		octets := out_octets(out)
+		copy(octets, octets[out.sent:out.n])
+		out.n -= out.sent
+		out.sent = 0
+	}
+}
+
+out_advance :: proc(q: ^Qpack_Transport, out: ^Out_Stream, n: int) {
+	assert(n >= 0 && n <= out.n - out.sent)
+	out.sent += n
+	out.opened |= n > 0
+
+	if out.sent == out.n {
+		out_release(q, out)
+	}
+}
+
+out_release :: proc(q: ^Qpack_Transport, out: ^Out_Stream) {
+	if out.block != nil {
+		wiped_delete(out.block, q.allocator)
+		out.block = nil
+		out.n, out.sent = 0, 0
+	}
+}
+
+out_grow :: proc(q: ^Qpack_Transport, out: ^Out_Stream) -> bool {
+	assert(out.sent == 0)
+
+	if out.block != nil || q.allocator.procedure == nil {
+		return false
+	}
+
+	block, failed := make([]u8, OUT_MOST, q.allocator)
+
+	if failed != nil {
+		return false
+	}
+
+	copy(block, out.small[:out.n])
+	out.block = block
+
+	return true
+}
+
+qpack_out_room :: proc(q: ^Qpack_Transport, out: ^Out_Stream, amount: int) -> bool {
 	if out == nil || amount < 0 {
 		return false
 	}
 
-	if len(out.data) - out.n < amount && out.sent > 0 {
-		copy(out.data[:], out.data[out.sent:out.n])
-		out.n -= out.sent
-		out.sent = 0
+	if len(out_free(out)) < amount {
+		out_compact(out)
 	}
 
-	return amount <= len(out.data) - out.n
+	if len(out_free(out)) >= amount {
+		return true
+	}
+
+	return out.n + amount <= OUT_MOST && out_grow(q, out)
 }
 
 qpack_peer_settings :: proc(
@@ -2135,7 +2222,7 @@ qpack_peer_settings :: proc(
 
 	capacity := u32(min(u64(q.config.table_capacity), peer.qpack_max_table))
 
-	if !qpack_out_room(out, 16) {
+	if !qpack_out_room(q, out, 16) {
 		return .Destination_Undersized, .None
 	}
 
@@ -2170,7 +2257,7 @@ qpack_peer_settings :: proc(
 	enc.peer_max_capacity = peer.qpack_max_table
 
 	if capacity > 0 {
-		n, e := encoder_set_capacity(enc, out.data[out.n:], capacity)
+		n, e := encoder_set_capacity(enc, out_free(out), capacity)
 
 		if e != nil {
 			return e, .None
@@ -2224,7 +2311,7 @@ qpack_prepare_fields :: proc(
 			continue
 		}
 
-		if !qpack_out_room(out, 32 + len(field.name) + len(field.value)) {
+		if !qpack_out_room(q, out, 32 + len(field.name) + len(field.value)) {
 			continue
 		}
 
@@ -2232,7 +2319,7 @@ qpack_prepare_fields :: proc(
 			return .Limit_Exceeded
 		}
 
-		n, e := encoder_insert(enc, out.data[out.n:], q.scratch, field.name, field.value)
+		n, e := encoder_insert(enc, out_free(out), q.scratch, field.name, field.value)
 		qpack_scratch_give(q)
 
 		if e == .Limit_Exceeded || e == .Destination_Undersized {
@@ -2252,11 +2339,11 @@ qpack_prepare_fields :: proc(
 }
 
 qpack_ack_section :: proc(q: ^Qpack_Transport, out: ^Out_Stream, id: u64) -> Error {
-	if !qpack_out_room(out, 16) {
+	if !qpack_out_room(q, out, 16) {
 		return .Destination_Undersized
 	}
 
-	n, e := ack_encode(out.data[out.n:], id)
+	n, e := ack_encode(out_free(out), id)
 
 	if e != nil {
 		return e
@@ -2274,11 +2361,11 @@ qpack_cancel_section :: proc(
 	out: ^Out_Stream,
 	id: u64,
 ) -> Error {
-	if !qpack_out_room(out, 16) {
+	if !qpack_out_room(q, out, 16) {
 		return .Destination_Undersized
 	}
 
-	n, e := decoder_cancel(dec, out.data[out.n:], id)
+	n, e := decoder_cancel(dec, out_free(out), id)
 
 	if e != nil {
 		return e
@@ -2302,7 +2389,7 @@ qpack_feed_encoder :: proc(
 		return 0, drain_error, drain_error_scope
 	}
 
-	if !qpack_out_room(out, 32) {
+	if !qpack_out_room(q, out, 32) {
 		return 0, {}, .None
 	}
 
@@ -2325,16 +2412,17 @@ qpack_drain_encoder :: proc(
 	out: ^Out_Stream,
 ) -> (Error, Error_Scope) {
 	at := 0
+	starved := false
 	defer qpack_input_settle(&q.encoder_input)
-
-	if len(q.encoder_input) > 0 && !qpack_scratch_take(q) {
-		return .Limit_Exceeded, .None
-	}
-
 	defer qpack_scratch_give(q)
 
 	for at < len(q.encoder_input) {
-		if !qpack_out_room(out, 32) {
+		if !qpack_out_room(q, out, 32) {
+			break
+		}
+
+		if encoder_instruction_stages(q.encoder_input[at]) && !qpack_scratch_take(q) {
+			starved = true
 			break
 		}
 
@@ -2362,7 +2450,7 @@ qpack_drain_encoder :: proc(
 
 		if dec.table.insert_count > q.reported_inserts {
 			wrote, increment_error := increment_encode(
-				out.data[out.n:],
+				out_free(out),
 				dec.table.insert_count - q.reported_inserts,
 			)
 
@@ -2381,6 +2469,10 @@ qpack_drain_encoder :: proc(
 	}
 
 	q.stats.decoded_inserts = dec.table.insert_count
+
+	if starved {
+		return .Limit_Exceeded, .None
+	}
 
 	return {}, .None
 }

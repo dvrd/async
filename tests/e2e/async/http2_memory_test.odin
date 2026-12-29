@@ -123,7 +123,8 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 		testing.expectf(t, h2i_ended(p, id), "request %d ended", i)
 		p.ends = 0
 	}
-	sequential := h2m_settle_to(p, m, idle + 32 * 1024 - 1)
+	kept := async.H2_SPARE_BLOCKS * async.REQUEST_BLOCK_BYTES
+	sequential := h2m_settle_to(p, m, idle + 24 * 1024 + kept - 1)
 
 	for i in 0 ..< 100 {
 		assert(h2i_send(p, h2i_get(u32(201 + 2 * i), "/hold")))
@@ -132,7 +133,6 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	for i in 0 ..< 100 {
 		assert(h2i_send(p, h2m_reset(u32(201 + 2 * i))))
 	}
-	kept := async.H2_SPARE_BLOCKS * async.REQUEST_BLOCK_BYTES
 	grown := (H2M_STREAMS_RESERVED_BEFORE - async.H2_STREAMS_INITIAL) * H2M_STREAM_CELL_BYTES
 	after := h2m_settle_to(p, m, idle + 128 * 1024 + kept + grown - 1)
 
@@ -141,7 +141,12 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 		idle, sequential, open, after,
 	)
 	testing.expectf(t, idle < 160 * 1024, "idle: %d bytes", idle)
-	testing.expectf(t, sequential - idle < 32 * 1024, "100 requests one by one left %d bytes", sequential - idle)
+	testing.expectf(
+		t,
+		sequential - idle < 24 * 1024 + kept,
+		"100 requests one by one left %d bytes",
+		sequential - idle,
+	)
 	testing.expectf(
 		t,
 		after - idle < 128 * 1024 + kept + grown,

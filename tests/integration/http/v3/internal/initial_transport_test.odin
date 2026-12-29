@@ -32,6 +32,7 @@ h3_initial_large_hello_max_retry_token :: proc(t: ^testing.T) {
 	assert(
 		quic.handshake_init(
 			&c.hs,
+			&c.levels,
 			.Client,
 			[]string{"h3"},
 			c.crypto_buf[0][:],

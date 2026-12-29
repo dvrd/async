@@ -143,6 +143,7 @@ flush_udp :: proc(
 		soft :=
 			err == .None ||
 				err == .Congestion ||
+				err == .Capacity ||
 				err == .Anti_Amplification ||
 				err == .Discarded ||
 				err == .Not_Ready

@@ -822,6 +822,7 @@ headers_decode_section :: proc(
 	kind: Section_Kind,
 	complete: bool,
 	extended_connect_allowed: bool = false,
+	further: Section_Storage = {},
 ) -> (
 	section: Section_Decoded,
 	summary: Section_Summary,
@@ -830,7 +831,16 @@ headers_decode_section :: proc(
 ) {
 	tokens: [SECTION_TOKENS]u8 = ---
 	room := tokens[:min(len(fields), SECTION_TOKENS)]
-	section, error, scope = section_decode(dec, stream_id, src, fields, room, storage, complete)
+	section, error, scope = section_decode(
+		dec,
+		stream_id,
+		src,
+		fields,
+		room,
+		storage,
+		complete,
+		further,
+	)
 
 	if error != nil {
 		return
@@ -1009,6 +1019,23 @@ live_stream_error :: proc(
 	}
 
 	return live_cancel_request(s, slot, reason)
+}
+
+FIELD_LINE_OVERHEAD :: 6
+SECTION_PREFIX :: 8
+
+section_bound :: proc(fields: []Field) -> int {
+	bound := SECTION_PREFIX
+
+	for field in fields {
+		bound += len(field.name) + len(field.value) + FIELD_LINE_OVERHEAD
+	}
+
+	return bound
+}
+
+trailer_frame_bound :: proc(fields: []Field) -> int {
+	return RESPONSE_PIECE_HEADER + min(section_bound(fields), RESPONSE_BLOCK_BYTES)
 }
 
 trailer_frame :: proc(
@@ -1275,7 +1302,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 		switch frame.type {
 		case FRAME_HEADERS:
-			if !qpack_out_room(&c.decoder_out, 16) {
+			if !qpack_out_room(&c.qpack, &c.decoder_out, 16) {
 				stream.qpack_waiting = true
 				return
 			}

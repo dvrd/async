@@ -264,23 +264,29 @@ listener_refuses_an_unvalidated_initial_at_the_memory_stop_line :: proc(t: ^test
 }
 
 @(test)
-listener_defers_an_unvalidated_initial_at_the_handshake_cap :: proc(t: ^testing.T) {
+listener_leaves_an_initial_unanswered_at_the_handshake_cap :: proc(t: ^testing.T) {
 	probe := refusal_probe_make()
 	defer free(probe)
-	probe.admission = .Deferred
-	probe.unvalidated = true
 	s := new(quic.Listener)
 	defer free(s)
 	refusal_listen(s, 0)
 	defer quic.listener_close(s)
-	refusal_feed(s, REFUSAL_BUSY)
+	probe.admission = .Deferred
 
+	for unvalidated in ([2]bool{ true, false }) {
+		probe.unvalidated = unvalidated
+		refusal_feed(s, REFUSAL_BUSY)
+		testing.expect_value(t, s.refusals_sent, u64(0))
+		testing.expect_value(t, quic.listener_occupied(s), 0)
+		testing.expect_value(t, s.line.count, 0 if unvalidated else 1)
+	}
+
+	probe.admission = .Admitted
+	quic.listener_line_wake(s)
+	testing.expect(t, quic.listener_step(s))
+	testing.expect_value(t, quic.listener_occupied(s), 1)
+	testing.expect_value(t, s.line.count, 0)
 	testing.expect_value(t, s.refusals_sent, u64(0))
-	testing.expect_value(t, quic.listener_occupied(s), 0)
-
-	probe.unvalidated = false
-	refusal_feed(s, REFUSAL_BUSY)
-	testing.expect_value(t, s.refusals_sent, u64(1))
 }
 
 @(test)

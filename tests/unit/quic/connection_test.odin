@@ -260,31 +260,32 @@ two_path_challenges_are_both_answered :: proc(t: ^testing.T) {
 	p.paths[1] = Path_Frame{token = second}
 	p.paths[2] = Path_Frame{response = true, token = third}
 	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
-	testing.expect_value(t, c.path_response_n, 2)
-	testing.expect(t, c.path_response_pending)
-	testing.expect_value(t, c.path_response_queue[0], first)
-	testing.expect_value(t, c.path_response_queue[1], second)
-	for token in c.path_response_queue[:c.path_response_n] {
-		testing.expect(t, token != third)
-	}
-	got_first, ok_first := path_response_pop(&c.path_response_queue, &c.path_response_n)
-	got_second, ok_second := path_response_pop(&c.path_response_queue, &c.path_response_n)
-	testing.expect(t, ok_first && ok_second)
-	testing.expect_value(t, got_first, first)
-	testing.expect_value(t, got_second, second)
-	testing.expect_value(t, c.path_response_n, 0)
-	c.path_response_pending = c.path_response_n > 0
-	testing.expect(t, !c.path_response_pending)
+	queue := &c.path_responses
 
-	full: [PATH_RESPONSE_SLOTS][8]u8
-	n := 0
-	for i in 0 ..< PATH_RESPONSE_SLOTS {
-		token := [8]u8{0 = u8(i)}
-		testing.expect(t, path_response_push(&full, &n, token))
+	for token in ([][8]u8{first, second}) {
+		testing.expect_value(t, path_response_owed(queue, 0), 0)
+		testing.expect_value(t, queue.items[0].token, token)
+		path_response_drop(queue, 0)
 	}
-	extra := [8]u8{0 = 0xff}
-	testing.expect(t, !path_response_push(&full, &n, extra))
-	testing.expect_value(t, n, PATH_RESPONSE_SLOTS)
+
+	testing.expect_value(t, queue^, Path_Responses{})
+
+	for i in 0 ..< PATH_RESPONSE_SLOTS {
+		testing.expect(t, path_response_push(queue, i % 2, {0 = u8(i)}))
+	}
+
+	testing.expect(t, !path_response_push(queue, 2, {0 = 0xff}))
+	testing.expect_value(t, queue.n, PATH_RESPONSE_SLOTS)
+	testing.expect_value(t, path_response_owed(queue, 2), -1)
+	path_responses_forget(queue, 0)
+	testing.expect_value(t, queue.n, PATH_RESPONSE_SLOTS / 2)
+
+	for item, i in queue.items[:queue.n] {
+		testing.expect_value(t, item, Path_Response{token = {0 = u8(2 * i + 1)}, path = 1})
+	}
+
+	path_responses_forget(queue, 1)
+	testing.expect_value(t, queue^, Path_Responses{})
 }
 
 @(test)
@@ -303,7 +304,108 @@ new_token_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 }
 
 @(test)
-stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
+ack_deadline_follows_the_oldest_ack_eliciting_packet_held :: proc(t: ^testing.T) {
+	U :: MICROS
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Server
+	c.model.handshake_confirmed = true
+	clock: Idle_State
+	assert(idle_configure(&clock, 1000, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	held: [3]Recovery_Packet
+	space := int(Space.Application)
+	c.model.packets[space] = held[:]
+
+	_, armed := ack_deadline(c)
+	testing.expect(t, !armed, "nothing held, no deadline")
+
+	held[0] = { active = true, number = 4, sent_at = 100 * U }
+	held[1] = { active = true, number = 5, sent_at = 200 * U, ack_eliciting = true }
+	held[2] = { active = true, number = 6, sent_at = 300 * U, ack_eliciting = true }
+	c.model.order_slot[space][0] = 0
+	c.model.order_n[space] = 1
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "a packet that asks for no acknowledgment sets no deadline")
+
+	c.model.order_slot[space][1] = 1
+	c.model.order_slot[space][2] = 2
+	c.model.order_n[space] = 3
+	at: i64
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed)
+	period := idle_period(&c.idle, recovery_base_pto(&c.model))
+	testing.expect(t, period >= 1000 * U)
+	testing.expect_value(t, at, 200 * U + period)
+
+	c.idle_hold = true
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed, "a held idle timer still reports the deadline")
+	testing.expect_value(t, at, 200 * U + period)
+	c.idle_hold = false
+
+	c.model.handshake_confirmed = false
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "no deadline before the handshake is confirmed")
+	c.model.handshake_confirmed = true
+
+	c.role = .Client
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "a client waits for HANDSHAKE_DONE")
+	c.seen_done = true
+	_, armed = ack_deadline(c)
+	testing.expect(t, armed)
+
+	c.idle = {}
+	_, armed = ack_deadline(c)
+	testing.expect(t, !armed, "no idle timeout, no deadline")
+
+	assert(idle_configure(&clock, 10, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	at, armed = ack_deadline(c)
+	testing.expect(t, armed)
+	testing.expect_value(t, at, 200 * U + 3 * recovery_base_pto(&c.model))
+	c.model.packets[space] = nil
+}
+
+@(test)
+ack_deadline_is_reported_under_the_idle_hold_and_judged_after_it :: proc(t: ^testing.T) {
+	U :: MICROS
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Server
+	c.model.handshake_confirmed = true
+	clock: Idle_State
+	assert(idle_configure(&clock, 5000, 0, 0))
+	c.idle = idle_rescaled(clock, U)
+	held := [1]Recovery_Packet {
+		{active = true, number = 5, sent_at = 200 * U, ack_eliciting = true},
+	}
+	space := int(Space.Application)
+	c.model.packets[space] = held[:]
+	c.model.order_n[space] = 1
+	idle_received(&c.idle, 900 * U)
+	deadline := 200 * U + idle_period(&c.idle, recovery_base_pto(&c.model))
+	unheld := connection_timer(c, 1000 * U)
+	testing.expect_value(t, unheld, Connection_Timer{idle = true, armed = true, at = deadline})
+
+	c.idle_hold = true
+	testing.expect_value(t, connection_timer(c, 1000 * U), unheld)
+	testing.expect_value(t, connection_timer(c, deadline), unheld)
+	testing.expect_value(t, c.phase, Connection_Phase.Established)
+	c.idle_hold = false
+
+	testing.expect_value(t, connection_timer(c, deadline), Connection_Timer{})
+	testing.expect(t, c.idle_expired, "the deadline is judged once the hold ends")
+	testing.expect_value(t, c.reason, "no acknowledgment")
+}
+
+@(test)
+stream_beyond_credit_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
@@ -311,30 +413,46 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	defer pool_release(c)
 	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 100
+	c.model.max_uni_stream_data_recv = 40
 	data: [CONNECTION_STREAM_BYTES + 1]u8
-	need := 0
-	fits, beyond := stream_fits_recv(c, {id = 1, data = data[:100]}, &need)
-	testing.expect(t, fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:101]}, &need)
-	testing.expect(t, !fits && beyond)
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, data = data[:100]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 1, data = data[:101]}))
+	testing.expect(t, !stream_beyond_credit(c, {id = 3, data = data[:40]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 3, data = data[:41]}))
 	buf, _, _ := peer_record(c, 1)
 	buf.recv_base = 50
 	buf.recv_credit = 150
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:100]}, &need)
-	testing.expect(t, fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:101]}, &need)
-	testing.expect(t, !fits && beyond)
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, offset = 50, data = data[:100]}))
+	testing.expect(t, stream_beyond_credit(c, {id = 1, offset = 50, data = data[:101]}))
+	buf.recv_reset = true
+	testing.expect(t, !stream_beyond_credit(c, {id = 1, offset = 50, data = data[:101]}))
+}
+
+@(test)
+stream_fits_what_its_window_and_the_free_blocks_hold :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 1000
+	data: [CONNECTION_STREAM_BYTES + 1]u8
+
+	fits :: proc(c: ^Connection, f: Stream_Frame) -> bool {
+		blocks, inside := stream_need(c, f)
+		has, _ := pool_has(c, .Recv, blocks)
+
+		return inside && has
+	}
+
+	testing.expect(t, fits(c, {id = 1, data = data[:100]}))
+	buf, _, _ := peer_record(c, 1)
+	buf.recv_base = 50
 	buf.recv_credit = 1000
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, offset = 50, data = data[:]}, &need)
-	testing.expect(t, !fits && !beyond)
-	need = 0
-	fits, beyond = stream_fits_recv(c, {id = 1, data = data[:50]}, &need)
-	testing.expect(t, fits && !beyond)
+	testing.expect(t, fits(c, {id = 1, offset = 50, data = data[:len(data) - 1]}))
+	testing.expect(t, !fits(c, {id = 1, offset = 50, data = data[:]}), "past the window")
+	testing.expect(t, fits(c, {id = 1, data = data[:50]}), "octets already read need no block")
 }
 
 @(test)
@@ -342,7 +460,7 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 	cid_fixture(c)
 	c.role = .Server
 	c.recv_streams = {16, 16}
@@ -356,7 +474,7 @@ stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
 		testing.expect(t, !closed)
 	}
 	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 35)
-	testing.expect(t, c.extension != nil, "35 records reach past the resident ones")
+	testing.expect_value(t, c.page_count, 3)
 }
 
 @(test)
@@ -364,11 +482,11 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 	for named in ([2]bool{true, false}) {
 		c := new(Connection)
 		defer free(c)
-		testing.expect(t, flight_take(c))
-		defer flight_give(c)
+		testing.expect(t, test_flight_take(c))
+		defer test_flight_give(c)
 		defer post_handshake_clear(c)
 		c.initialized = true
-		c.model.packets[int(Space.Application)] = c.app_pkts[:]
+		c.model.packets[int(Space.Application)] = c.flight.app_pkts[:]
 		bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
 		testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
 		c.post_handshake.send_off = 9
@@ -378,8 +496,8 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 			post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = 3 * u64(i), n = 3})
 		}
 
-		c.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
-		c.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+		c.flight.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
+		c.flight.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
 		order_injected(&c.model, int(Space.Application))
 		if named {
 			post_handshake_lost(c, []u64{8})
@@ -830,15 +948,54 @@ used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
 	_ = new_record(c, 400)
 	testing.expect_value(t, CONNECTION_STREAMS - c.used_count, CONNECTION_STREAMS - 8)
 
-	seen: [CONNECTION_STREAMS]bool
-	for slot in used_records(c) {
-		b := buf_at(c, int(slot))^
-		testing.expect(t, b.used && !seen[slot], "a used record, once")
+	seen, last := 0, -1
+	walk: Used_Walk
+
+	for b in used_records(c, &walk) {
+		testing.expect(t, b.used && int(b.slot) > last, "a used record, once")
 		testing.expect(t, b.id != 0 && b.id != 20 && b.id != 36, "not a released one")
-		seen[slot] = true
+		last = int(b.slot)
+		seen += 1
 	}
 
-	testing.expect_value(t, len(used_records(c)), 8)
+	testing.expect_value(t, seen, 8)
+	seen, walk = 0, {}
+
+	for b in used_records(c, &walk) {
+		testing.expect(t, b.used, "a record that was released during the walk")
+		seen += 1
+
+		if b.id == 4 {
+			release_record(c, find_buf(c, 8))
+		}
+	}
+
+	testing.expect_value(t, seen, 7)
+}
+
+@(test)
+a_released_record_is_marked_no_more :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.streams.allocator = context.allocator
+	defer stream_pages_give(c)
+
+	for id in 0 ..< u64(STREAM_RESIDENT + 1) {
+		_ = new_record(c, 4 * id)
+	}
+
+	reap_mark(c, find_buf(c, 0))
+	last := find_buf(c, 4 * STREAM_RESIDENT)
+	reap_mark(c, last)
+	release_record(c, last)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{0 = 1})
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
+	reap(c)
+
+	reap_mark(c, find_buf(c, 4))
+	streams_clear(c)
+	testing.expect(t, c.reap_mask == {} && c.used_mask == {} && c.used_count == 0, "cleared streams left a mark")
 }
 
 @(test)
@@ -846,7 +1003,7 @@ reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 
 	for id in 0 ..< u64(100) {
 		_ = new_record(c, 4 * id)
@@ -862,12 +1019,12 @@ reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	reap_mark(c, done)
 	reap_mark(c, open)
 	reap_mark(c, open)
-	testing.expect_value(t, c.reap_count, 2)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{0 = 1 << 2 | 1 << 3})
 	reap(c)
 	testing.expect(t, find_buf(c, 8) == nil, "the done record is released")
 	testing.expect(t, find_buf(c, 12) != nil, "the open one stays")
-	testing.expect_value(t, len(used_records(c)), 99)
-	testing.expect_value(t, c.reap_count, 0)
+	testing.expect_value(t, c.used_count, 99)
+	testing.expect_value(t, c.reap_mask, [USED_WORDS]u64{})
 
 	open.fin_acked = true
 	open.recv_fin = true
@@ -924,11 +1081,27 @@ scratch_takes_buffers_only_as_needed :: proc(t: ^testing.T) {
 }
 
 @(test)
+the_largest_close_past_the_initial_level_fits_a_connection :: proc(t: ^testing.T) {
+	frame: [CLOSING_FRAME_MAX]u8
+	n, ok := encode_close(frame[:], 0, 1 << 62 - 1)
+	testing.expect(t, ok && n == CLOSING_FRAME_MAX)
+	c := new(Connection)
+	defer free(c)
+	c.peer_cid_len, c.model.peer_cid_len = CID_CAP, CID_CAP
+	c.local_cid_len, c.model.local_cid_len = CID_CAP, CID_CAP
+	long := send_header_len(c, .Handshake, 4, n)
+	testing.expect_value(t, long + n + 16, CLOSING_PACKET_MAX)
+	c.hs.have_one_rtt = true
+	short := send_header_len(c, .Application, 4, n)
+	testing.expect(t, short > CID_CAP && short + n + 16 < CLOSING_PACKET_MAX)
+}
+
+@(test)
 handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
-	connection_release_crypto(c)
+	testing.expect(t, c.hs.levels == nil)
 	finished := [4]u8{0x14, 0, 0, 0}
 	p: Parsed
 	p.crypto_n = 1
@@ -939,7 +1112,9 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 	broken := new(Connection)
 	defer free(broken)
 	cid_fixture(broken)
-	broken.hs.crypto[int(Encryption_Level.Handshake)].discarded = true
+	levels: Handshake_Levels
+	broken.hs.levels = &levels
+	levels.crypto[int(Encryption_Level.Handshake)].discarded = true
 	testing.expect_value(t, apply_parsed(broken, .Handshake, &p), Connection_Error.Handshake)
 	testing.expect_value(t, broken.reason, "crypto")
 }
@@ -948,8 +1123,8 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 
 	for pn in 10 ..< u64(13) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
@@ -983,9 +1158,9 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 			.Server,
 			[]u8{1},
 			[]u8{2},
-			c.discarded_spaces[0][:],
-			c.discarded_spaces[1][:],
-			c.app_pkts[:],
+			nil,
+			nil,
+			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
 		),
@@ -1072,8 +1247,8 @@ ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
@@ -1134,8 +1309,8 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	defer post_handshake_clear(c)
 	ack_work_fixture(t, c)
 	defer pool_release(c)
@@ -1212,9 +1387,9 @@ ack_drop_fixture :: proc(t: ^testing.T, c: ^Connection, pns: []u64, next: u64) {
 			.Server,
 			[]u8{1},
 			[]u8{2},
-			c.discarded_spaces[0][:],
-			c.discarded_spaces[1][:],
-			c.app_pkts[:],
+			nil,
+			nil,
+			c.flight.app_pkts[:],
 			c.model_streams[:],
 			1200,
 		),
@@ -1316,8 +1491,8 @@ ack_later_events :: proc(t: ^testing.T, c: ^Connection, now: i64, next: u64) -> 
 ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	ack_drop_fixture(t, c, []u64{2, 5, 8, 11, 17, 20}, 21)
 	window := c.model.congestion_window
 	payload: [1024]u8
@@ -1337,8 +1512,8 @@ ack_of_a_middle_range_past_the_placements_loses_nothing :: proc(t: ^testing.T) {
 ack_frame_of_more_ranges_than_kept_loses_nothing :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns: [CONNECTION_PACKETS]u64
 
 	for &pn, i in pns {
@@ -1390,8 +1565,8 @@ ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
 ecn_stays_validated_after_an_ack_of_many_frames :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	pns := [13]u64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 	ack_drop_fixture(t, c, pns[:], 13)
 	payload: [1024]u8
@@ -1575,8 +1750,8 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 	measure :: proc(t: ^testing.T, name: string, pns: []u64, datagram: []u8, worst: ^f64) {
 		c := new(Connection)
 		defer free(c)
-		testing.expect(t, flight_take(c))
-		defer flight_give(c)
+		testing.expect(t, test_flight_take(c))
+		defer test_flight_give(c)
 		ack_drop_fixture(t, c, pns, ACK_WORK_TOP + 1)
 		steps, parse := ack_work_of(t, c, datagram)
 		octets := len(datagram)
@@ -1635,8 +1810,8 @@ ack_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 
 	big := new(Connection)
 	defer free(big)
-	testing.expect(t, flight_take(big))
-	defer flight_give(big)
+	testing.expect(t, test_flight_take(big))
+	defer test_flight_give(big)
 	ack_drop_fixture(t, big, pns[:], largest + 1)
 	steps, parse := ack_work_of(t, big, datagram[:at])
 	log.infof("tiny runs: %d octets, %d steps, %d of them the parse", at, steps, parse)
@@ -1732,7 +1907,7 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 	seed := u64(0x9e3779b97f4a7c15)
 	next_id := u64(0)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 
 	for step in 0 ..< 5_000 {
 		seed = seed * 6364136223846793005 + 1442695040888963407
@@ -1755,87 +1930,157 @@ new_record_takes_the_lowest_free_record :: proc(t: ^testing.T) {
 				return
 			}
 		} else if c.used_count > 0 {
-			slot := used_records(c)[int(roll / 3) % c.used_count]
-			release_record(c, buf_at(c, int(slot)))
+			release_record(c, buf_at(c, used_from(c, int(roll / 3) % c.used_count)))
 		}
 	}
 }
 
 @(test)
-stream_extension_backs_records_past_the_resident_ones_until_they_are_released :: proc(
+stream_pages_back_the_records_past_the_resident_ones_until_they_are_released :: proc(
 	t: ^testing.T,
 ) {
 	c := new(Connection)
 	defer free(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
-	resident: [STREAM_RESIDENT]^Buf
+	defer stream_pages_give(c)
+	records: [CONNECTION_STREAMS]^Buf
 
-	for i in 0 ..< STREAM_RESIDENT {
-		resident[i] = new_record(c, 4 * u64(i))
-		testing.expect(t, resident[i] != nil)
+	for i in 0 ..< CONNECTION_STREAMS {
+		records[i] = new_record(c, 4 * u64(i))
+		testing.expect(t, records[i] != nil)
+		paged := max(i + 1 - STREAM_RESIDENT, 0)
+		testing.expect_value(t, c.page_count, (paged + STREAM_PAGE - 1) / STREAM_PAGE)
+		testing.expect_value(t, buf_index(c, records[i]), i)
 	}
 
-	testing.expect(t, c.extension == nil, "the resident records need no extension")
-	beyond := new_record(c, 4 * STREAM_RESIDENT)
-	testing.expect(t, beyond != nil && c.extension != nil)
+	testing.expect(t, new_record(c, 4 * CONNECTION_STREAMS) == nil, "a record past the most")
+	testing.expect_value(t, c.page_count, STREAM_PAGES)
+
+	for i in 0 ..< CONNECTION_STREAMS {
+		testing.expectf(t, find_buf(c, 4 * u64(i)) == records[i], "record %d moved", i)
+	}
+
+	LAST :: CONNECTION_STREAMS - 1
+
+	for i in STREAM_RESIDENT ..< LAST {
+		release_record(c, records[i])
+	}
+
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, STREAM_PAGES)
+	testing.expect(t, find_buf(c, 4 * LAST) == records[LAST], "a record in use keeps its page")
+
+	release_record(c, records[LAST])
+	beyond := new_record(c, 4 * CONNECTION_STREAMS)
 	testing.expect_value(t, buf_index(c, beyond), STREAM_RESIDENT)
-	testing.expect(t, find_buf(c, 0) == resident[0], "a resident record did not move")
-	testing.expect(t, find_buf(c, 4 * STREAM_RESIDENT) == beyond)
-
-	stream_extension_settle(c)
-	testing.expect(t, c.extension != nil, "a record in use keeps the extension")
-
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 1)
 	release_record(c, beyond)
-	stream_extension_settle(c)
-	testing.expect(t, c.extension == nil, "an empty extension is given back")
-	testing.expect(t, find_buf(c, 0) == resident[0])
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
 	testing.expect_value(t, buf_slots(c), STREAM_RESIDENT)
-
-	for i in 0 ..< STREAM_RESIDENT {
-		release_record(c, resident[i])
-	}
+	testing.expect(t, find_buf(c, 0) == records[0], "a resident record did not move")
 }
 
 @(test)
-stream_extension_follows_the_recovery_records :: proc(t: ^testing.T) {
+stream_pages_follow_the_recovery_records :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.streams.allocator = context.allocator
-	defer stream_extension_give(c)
+	defer stream_pages_give(c)
 	error := recovery_init(
 		&c.model,
 		.Server,
 		[]u8{1},
 		[]u8{2},
-		c.discarded_spaces[0][:],
-		c.discarded_spaces[1][:],
-		c.app_pkts[:],
+		nil,
+		nil,
+		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,
 	)
 	testing.expect_value(t, error, Recovery_Error.None)
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 
 	for i in 0 ..< STREAM_RESIDENT {
 		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
 	}
 
-	testing.expect(t, c.extension == nil)
-	testing.expect_value(t, free_stream_slots(&c.model), STREAM_EXTENSION)
-	testing.expect(t, c.extension != nil, "a full resident table extends")
-	slot := alloc_stream(&c.model, 4 * STREAM_RESIDENT)
-	testing.expect_value(t, slot, STREAM_RESIDENT)
-	testing.expect(t, stream_at(&c.model, slot) == &c.extension.model[0])
+	testing.expect_value(t, c.page_count, 0)
+	testing.expect_value(t, free_stream_slots(&c.model), STREAM_PAGE)
+	testing.expect(t, c.page_count == 1, "a full resident table takes a page")
 
-	stream_extension_settle(c)
-	testing.expect(t, c.extension != nil, "a recovery record in use keeps the extension")
-	release_stream(&c.model, stream_at(&c.model, slot))
-	stream_extension_settle(c)
-	testing.expect(t, c.extension == nil)
+	for i in STREAM_RESIDENT ..= STREAM_RESIDENT + STREAM_PAGE {
+		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
+	}
+
+	testing.expect_value(t, c.page_count, 2)
+	testing.expect(t, stream_at(&c.model, STREAM_RESIDENT) == &c.pages[0].model[0])
+	testing.expect(t, stream_at(&c.model, STREAM_RESIDENT + STREAM_PAGE) == &c.pages[1].model[0])
+
+	for i in 0 ..< STREAM_PAGE {
+		release_stream(&c.model, STREAM_RESIDENT + i)
+	}
+
+	stream_pages_settle(c)
+	testing.expect(t, c.page_count == 2, "a recovery record in use keeps its page")
+	release_stream(&c.model, STREAM_RESIDENT + STREAM_PAGE)
+	stream_pages_settle(c)
+	testing.expect_value(t, c.page_count, 0)
+
+	for i in STREAM_RESIDENT ..< CONNECTION_STREAMS {
+		testing.expect_value(t, alloc_stream(&c.model, 4 * u64(i)), i)
+	}
+
+	testing.expect_value(t, free_stream_slots(&c.model), 0)
+	testing.expect_value(t, alloc_stream(&c.model, 4 * CONNECTION_STREAMS), -1)
 	recovery_destroy(&c.model)
+}
+
+@(test)
+stream_pages_come_back_clean_from_a_connection_that_ends_with_streams_open :: proc(
+	t: ^testing.T,
+) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	testing.expect_value(t, pool_setup(f.c, f.windows, 4096), Connection_Error.None)
+
+	for i in 0 ..= u64(STREAM_RESIDENT) {
+		testing.expect(t, new_record(f.c, 4 * i) != nil)
+	}
+
+	page := cast([^]u8)f.c.pages[0]
+	pool_release(f.c)
+	taken, failed := budget.block_take(&f.pages)
+	testing.expect(t, failed == nil && taken == page, "the page did not come back")
+	testing.expect(t, mem.check_zero(taken[size_of(budget.Block_Link):size_of(Stream_Page)]))
+	budget.block_give(&f.pages, taken)
+}
+
+@(test)
+stream_room_counts_every_stream_a_packet_opens :: proc(t: ^testing.T) {
+	f: Store_Fixture
+	store_fixture(&f, 16, 1)
+	defer store_fixture_destroy(&f)
+	c := f.c
+	c.role = .Server
+	c.recv_streams = {100, 100}
+	testing.expect_value(t, pool_setup(c, f.windows, 4096), Connection_Error.None)
+	defer pool_release(c)
+	parsed: Parsed
+	parsed.stream_n = 2
+	parsed.streams[0] = {id = 4 * (STREAM_RESIDENT + STREAM_PAGE - 3)}
+	parsed.streams[1] = {id = 4 * 1 + 2}
+	testing.expect(t, stream_room_for(c, &parsed), "24 streams have 16 records and a page")
+	testing.expect_value(t, c.page_count, 1)
+
+	parsed.streams[1] = {id = 4 * 2 + 2}
+	testing.expect(t, !stream_room_for(c, &parsed), "25 streams need a second page")
+	stream_pages_settle(c)
+	testing.expect(t, c.page_count == 0, "a packet that was dropped kept a page")
 }
 
 stream_room_failing_allocator :: proc(
@@ -1853,13 +2098,13 @@ stream_room_failing_allocator :: proc(
 }
 
 @(test)
-stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
+stream_room_drops_a_packet_that_opens_streams_past_a_missing_page :: proc(
 	t: ^testing.T,
 ) {
 	c := new(Connection)
 	defer free(c)
-	testing.expect(t, flight_take(c))
-	defer flight_give(c)
+	testing.expect(t, test_flight_take(c))
+	defer test_flight_give(c)
 	c.role = .Server
 	c.recv_streams = {100, 100}
 	c.streams.allocator = {stream_room_failing_allocator, nil}
@@ -1868,14 +2113,14 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 		.Server,
 		[]u8{1},
 		[]u8{2},
-		c.discarded_spaces[0][:],
-		c.discarded_spaces[1][:],
-		c.app_pkts[:],
+		nil,
+		nil,
+		c.flight.app_pkts[:],
 		c.model_streams[:],
 		1200,
 	)
 	testing.expect_value(t, error, Recovery_Error.None)
-	stream_extension_wire(c)
+	stream_pages_wire(c)
 	defer recovery_destroy(&c.model)
 
 	for i in 0 ..< STREAM_RESIDENT {
@@ -1891,7 +2136,7 @@ stream_room_drops_a_packet_that_opens_streams_past_a_missing_extension :: proc(
 	parsed.streams[1] = {id = 4 * STREAM_RESIDENT}
 	parsed.stream_n = 2
 	testing.expect(t, !stream_room_for(c, &parsed), "a new stream past the resident records")
-	testing.expect(t, c.extension == nil)
+	testing.expect_value(t, c.page_count, 0)
 
 	parsed.streams[1] = {id = 4 * 100}
 	testing.expect(t, stream_room_for(c, &parsed), "a stream past the credit is left to its check")

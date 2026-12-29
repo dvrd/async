@@ -861,6 +861,8 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	)
 	defer qpack_transport_destroy(&receiver)
 	instructions, feedback: Out_Stream
+	defer out_release(&sender, &instructions)
+	defer out_release(&receiver, &feedback)
 	testing.expect_value(
 		t,
 		test_error(qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2})),
@@ -887,7 +889,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	storage: [1024]u8
 	_, _, _, _, blocked, _ := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
 	testing.expect_value(t, blocked, HTTP3_Error.Blocked)
-	for b in instructions.data[:instructions.n] {
+	for b in out_waiting(&instructions, OUT_MOST) {
 		fragment := [1]u8{b}
 		used, feed_error, _ := qpack_feed_encoder(&receiver, &dec, &feedback, fragment[:])
 		testing.expect(t, feed_error == nil && used == 1)
@@ -896,7 +898,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	count, _, _, ack, decoded_error, _ := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
 	testing.expect(t, decoded_error == nil && count == len(fields) && ack)
 	testing.expect_value(t, qpack_ack_section(&receiver, &feedback, 0), nil)
-	_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 	testing.expect_value(t, e, nil)
 
 	for ref in enc.outstanding {
@@ -909,7 +911,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	feedback.n = 0
 	feedback.sent = 0
 	testing.expect_value(t, qpack_cancel_section(&receiver, &dec, &feedback, 4), nil)
-	_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 	testing.expect_value(t, e, nil)
 
 	for ref in enc.outstanding {
@@ -929,6 +931,8 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 	)
 	defer qpack_transport_destroy(&receiver)
 	instructions, feedback: Out_Stream
+	defer out_release(&sender, &instructions)
+	defer out_release(&receiver, &feedback)
 	assert(
 		test_error(qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 1})) ==
 		nil,
@@ -938,11 +942,11 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 		value := fmt.tprintf("value-%d", i)
 		fields := []Field{{"x-repeat", value, false}}
 		assert(qpack_prepare_fields(&sender, &enc, &instructions, fields) == nil)
-		_, e, _ := qpack_feed_encoder(&receiver, &dec, &feedback, instructions.data[:instructions.n])
+		_, e, _ := qpack_feed_encoder(&receiver, &dec, &feedback, out_waiting(&instructions, OUT_MOST))
 		assert(e == nil)
 		instructions.n = 0
 		instructions.sent = 0
-		_, e, _ = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+		_, e, _ = qpack_feed_decoder(&sender, &enc, out_waiting(&feedback, OUT_MOST))
 		assert(e == nil)
 		feedback.n = 0
 		feedback.sent = 0
@@ -978,13 +982,133 @@ qpack_transport_feedback_backpressure_preserves_unconsumed_bytes :: proc(t: ^tes
 	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
 	defer qpack_transport_destroy(&q)
 	feedback: Out_Stream
-	feedback.n = len(feedback.data)
+	defer out_release(&q, &feedback)
+	out_fill(&q, &feedback)
 	instruction := [1]u8{0x20}
 	used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
 	testing.expect(t, e == nil && used == 0 && len(q.encoder_input) == 0)
 	feedback.sent = feedback.n
 	used, e, _ = qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
 	testing.expect(t, e == nil && used == 1 && len(q.encoder_input) == 0)
+}
+
+@(test)
+h3_a_control_buffer_takes_a_block_only_while_more_waits :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	q := Qpack_Transport { allocator = mem.tracking_allocator(&track) }
+	out: Out_Stream
+
+	for i in 0 ..< OUT_SMALL {
+		out.small[i] = u8(i)
+	}
+
+	out.n = OUT_SMALL - 16
+	testing.expect(t, qpack_out_room(&q, &out, 16) && out.block == nil, "16 octets fit beside what waits")
+	testing.expect(t, qpack_out_room(&q, &out, 17) && len(out.block) == OUT_MOST)
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_MOST - out.n + 1), "a block has an end")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_MOST - out.n))
+	waiting := out_waiting(&out, OUT_MOST)
+	testing.expect_value(t, len(waiting), OUT_SMALL - 16)
+
+	for octet, i in waiting {
+		testing.expect_value(t, octet, u8(i))
+	}
+
+	out_advance(&q, &out, 10)
+	testing.expect(t, out.block != nil && out_waiting(&out, 1)[0] == 10, "the rest still waits")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_MOST - len(waiting) + 10) && out_waiting(&out, 1)[0] == 10)
+	out_advance(&q, &out, out.n)
+	testing.expect(t, out.block == nil && out.n == 0 && out.sent == 0 && out.opened)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_MOST + 1) && out.block == nil)
+	q.allocator = {procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}}
+	testing.expect(t, !qpack_out_room(&q, &out, OUT_SMALL + 1), "there is no memory for a block")
+	testing.expect(t, qpack_out_room(&q, &out, OUT_SMALL), "the small part is always there")
+}
+
+@(test)
+h3_a_burst_of_section_acknowledgements_waits_for_no_round_trip :: proc(t: ^testing.T) {
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
+	defer qpack_transport_destroy(&q)
+	out: Out_Stream
+	defer out_release(&q, &out)
+
+	for i in 0 ..< u64(MAX_REQUEST_STREAMS) {
+		if !testing.expect_value(t, qpack_ack_section(&q, &out, 4 * i), nil) {
+			break
+		}
+	}
+
+	testing.expect_value(t, q.stats.section_acks, MAX_REQUEST_STREAMS)
+}
+
+@(test)
+h3_the_longest_settings_fit_a_control_buffer :: proc(t: ^testing.T) {
+	settings := [?]Setting {
+		{SETTING_QPACK_MAX_TABLE_CAPACITY, MAX_VARINT},
+		{SETTING_QPACK_BLOCKED_STREAMS, MAX_VARINT},
+		{SETTING_MAX_FIELD_SECTION_SIZE, MAX_VARINT},
+		{SETTING_ENABLE_CONNECT_PROTOCOL, 1},
+	}
+	out: Out_Stream
+	n, e, _ := encode_control(out.small[:], settings[:])
+	testing.expect_value(t, e, nil)
+	out.n = n
+	state := Goaway_State { pending = true, pending_id = GOAWAY_SERVER_MAX }
+	testing.expect(t, goaway_write_pending(&state, .Server, &out) && !state.pending, "a GOAWAY fits behind them")
+}
+
+@(test)
+qpack_set_capacity_instructions_take_no_field_scratch :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}) == nil)
+	defer qpack_transport_destroy(&q)
+	feedback: Out_Stream
+	before := track.total_memory_allocated
+	ROUNDS :: 64
+	instruction := [1]u8{0x20}
+
+	for _ in 0 ..< ROUNDS {
+		used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
+		testing.expect(t, e == nil && used == 1 && len(q.encoder_input) == 0)
+		testing.expect(t, q.scratch == nil)
+	}
+
+	spent := int(track.total_memory_allocated - before)
+	testing.expectf(
+		t,
+		spent < q.pending_limit,
+		"%d instructions that stage no field allocated %d bytes, a scratch is %d",
+		ROUNDS,
+		spent,
+		q.pending_limit,
+	)
+
+	capacity := [?]u8{0x3f, 0xe1, 0x1f}
+	used, e, _ := qpack_feed_encoder(&q, &dec, &feedback, capacity[:])
+	testing.expect(t, e == nil && used == len(capacity) && dec.table.capacity == 4096)
+	testing.expect(t, int(track.total_memory_allocated - before) < q.pending_limit)
+
+	insert := [?]u8{0x41, 'a', 0x01, 'b'}
+	before = track.total_memory_allocated
+	used, e, _ = qpack_feed_encoder(&q, &dec, &feedback, insert[:])
+	testing.expect(t, e == nil && used == len(insert) && dec.table.insert_count == 1)
+	testing.expect(t, int(track.total_memory_allocated - before) >= q.pending_limit)
+	testing.expect(t, q.scratch == nil, "the scratch an insert staged its field in is wiped and given back")
 }
 
 @(test)
@@ -1009,6 +1133,7 @@ h3_qpack_encoder_takes_the_configured_field_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, encoded, Error(.Limit_Exceeded))
 	instructions := new(Out_Stream)
 	defer free(instructions)
+	defer out_release(&q, instructions)
 	testing.expect_value(t, test_error(qpack_peer_settings(&q, &enc, instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2})), nil)
 	_, encoded = block_encode(&enc, 4, wire, fields[:FIELDS])
 	testing.expect_value(t, encoded, nil)
@@ -1024,6 +1149,7 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	assert(qpack_transport_init(&sender, &enc, &unused, {table_capacity = 256, blocked_streams = 2}) == nil)
 	defer qpack_transport_destroy(&sender)
 	instructions: Out_Stream
+	defer out_release(&sender, &instructions)
 	peer := Peer_Settings {
 		qpack_max_table       = u64(MAX_TABLE_CAPACITY) * 4,
 		qpack_blocked_streams = u32(MAX_BLOCKED_STREAMS),
@@ -1049,6 +1175,7 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	assert(qpack_transport_init(&wide_sender, &wide_enc, &wide_unused, {table_capacity = 256, blocked_streams = 2}) == nil)
 	defer qpack_transport_destroy(&wide_sender)
 	wide_instructions: Out_Stream
+	defer out_release(&wide_sender, &wide_instructions)
 	peer.qpack_max_table = u64(1) << 40
 	testing.expect_value(t, test_error(qpack_peer_settings(&wide_sender, &wide_enc, &wide_instructions, peer)), nil)
 	testing.expect_value(t, wide_enc.peer_max_capacity, u64(1) << 40)
@@ -1116,6 +1243,7 @@ h3_qpack_encoder_stream_takes_inserts_up_to_the_configured_field_bytes :: proc(t
 	at += FIELD
 	feedback := new(Out_Stream)
 	defer free(feedback)
+	defer out_release(&q, feedback)
 	taken := 0
 
 	for taken < at {
@@ -1812,4 +1940,121 @@ qpack_transport_without_a_dynamic_table_allocates_nothing :: proc(t: ^testing.T)
 	testing.expect_value(t, len(dynamic_q.refs), QPACK_SECTION_REFS)
 	qpack_transport_destroy(&dynamic_q)
 	testing.expect_value(t, len(tracker.allocation_map), 0)
+}
+
+Section_Pieces :: struct {
+	memory:             []u8,
+	least, at, taken:   int,
+	asked_stored:       int,
+	pieces:             [16][]u8,
+}
+
+section_pieces_more :: proc(user: rawptr, stored, least: int) -> []u8 {
+	source := cast(^Section_Pieces)user
+	source.asked_stored = stored
+	size := max(least, source.least)
+	if source.at + size + 1 > len(source.memory) || source.taken == len(source.pieces) do return nil
+	piece := source.memory[source.at:][:size]
+	source.pieces[source.taken] = piece
+	source.at += size + 1
+	source.taken += 1
+	return piece
+}
+
+@(test)
+qpack_a_section_continues_in_the_storage_it_is_given :: proc(t: ^testing.T) {
+	GUARD :: 0xee
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 1) == nil)
+	scratch: [128]u8
+	insert: [64]u8
+	n, encoded := encoder_set_capacity(&enc, insert[:], 220)
+	assert(encoded == nil && qpack_feed(&dec.table, insert[:n], scratch[:], dec.limits) == nil)
+
+	for pair in ([][2]string{{"content-length", "5"}, {"x-dynamic", "0123456789abcdef"}}) {
+		n, encoded = encoder_insert(&enc, insert[:], scratch[:], pair[0], pair[1])
+		assert(encoded == nil && qpack_feed(&dec.table, insert[:n], scratch[:], dec.limits) == nil)
+	}
+
+	huffman: [16]u8
+	host := codec_hex("8cf1e3c2e5f23a6ba0ab90f4ff", huffman[:])
+	block: [96]u8
+	at := copy(block[:], []u8{0x03, 0x00, 0xd1, 0xd7, 0xc1, 0x50})
+	at += copy(block[at:], host)
+	at += copy(block[at:], []u8{0x80, 0x81, 0x23, 'x', '-', 'a', 0x05, 'v', 'a', 'l', 'u', 'e', 0x31, 'y', 0x00})
+	whole: [8]Field
+	whole_tokens: [8]u8
+	storage: [256]u8
+	want, decoded, _ := section_decode(&dec, 0, block[:at], whole[:], whole_tokens[:], storage[:], true)
+	assert(decoded == nil && want.count == 8 && want.well_formed)
+	testing.expect_value(t, whole[3], Field{":authority", "www.example.com", false})
+	testing.expect_value(t, whole[4], Field{"x-dynamic", "0123456789abcdef", false})
+
+	for least in 0 ..= 100 {
+		memory: [512]u8
+		mem.set(&memory, GUARD, len(memory))
+		source := Section_Pieces { memory = memory[:], least = least }
+		fields: [8]Field
+		tokens: [8]u8
+		first := memory[len(memory) - min(least, 40):]
+		section, failed, _ := section_decode(
+			&dec,
+			0,
+			block[:at],
+			fields[:],
+			tokens[:],
+			first,
+			true,
+			{ section_pieces_more, &source },
+		)
+		testing.expectf(t, failed == nil, "pieces of %d: %v", least, failed)
+		testing.expectf(t, section == want, "pieces of %d: %v, not %v", least, section, want)
+		testing.expectf(t, fields == whole && tokens == whole_tokens, "pieces of %d: %v", least, fields)
+
+		for piece in source.pieces[:source.taken] {
+			testing.expectf(t, raw_data(piece)[len(piece)] == GUARD, "pieces of %d: written past its end", least)
+		}
+	}
+
+	source := Section_Pieces { memory = storage[:] }
+	_, decoded, _ = section_decode(
+		&dec,
+		0,
+		block[:at],
+		whole[:],
+		whole_tokens[:],
+		storage[:want.stored],
+		true,
+		{ section_pieces_more, &source },
+	)
+	testing.expect(t, decoded == nil && source.taken == 0, "a section that fits asks for nothing")
+}
+
+@(test)
+qpack_a_section_refused_more_storage_is_checked_to_its_end :: proc(t: ^testing.T) {
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [4]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 0, 0) == nil)
+	block := []u8{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b', 0x21, 'x', 0x01, 'y'}
+	broken := []u8{0x00, 0x00, 0xd1, 0xc1, 0x50, 0x03, 'a', '.', 'b', 0x29, 0xff, 0x01, 'y'}
+	fields: [4]Field
+	tokens: [4]u8
+	storage: [16]u8
+	source: Section_Pieces
+	further := Section_Storage { section_pieces_more, &source }
+	_, decoded, scope := section_decode(&dec, 0, block, fields[:], tokens[:], storage[:], true, further)
+	testing.expect(t, decoded == Error(.Destination_Undersized) && scope == .None)
+	testing.expect_value(t, source.asked_stored, len(":methodGET:path/"))
+	testing.expect_value(t, fields, [4]Field{})
+	_, decoded, scope = section_decode(&dec, 0, broken, fields[:], tokens[:], storage[:], true, further)
+	testing.expect(t, decoded == Error_Code.Qpack_Decompression_Failed && scope == .Connection)
 }

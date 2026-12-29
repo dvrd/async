@@ -33,19 +33,7 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 	}
 
 	s.bad += 1
-	live: ^Live
-
-	for p in s.listener.peers {
-		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(Live) {
-			live = live_of(p)
-		}
-	}
-
-	if live == nil {
-		s.failure = "no connection for the request"
-		return .Failed
-	}
-
+	live := r.live
 	head := []u8{0x01, 6, 0x00, 0x00, 0xc0 | 25, 0x50 | 4, 0x01, '4'}
 	data := []u8{0x00, 4, 'e', 'c', 'h', 'o'}
 	trailer := []u8{0x01, 5, 0x00, 0x00, 0x50 | 4, 0x01, '4'}

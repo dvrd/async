@@ -47,7 +47,9 @@ Connection_Transport :: struct {
 	_lingering, _aborted:  bool,
 	linger_ended:          Linger_End,
 	_read_parked:          bool,
+	_wants_room:           bool,
 	_readable:             Connection_Readable_Wait,
+	received, sent:        int,
 }
 
 Connection_Readable_Wait :: struct {
@@ -562,6 +564,12 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 
 		channel.count += n
 
+		if write {
+			s.sent += n
+		} else {
+			s.received += n
+		}
+
 		if rt.is_error(error, .Pending) {
 			if write {
 				s._executor.write_waits += 1
@@ -860,7 +868,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 		deadline = s._write.deadline
 	}
 
-	error := rt.wait_stream(s._socket, read, write)
+	error := rt.wait_stream(s._socket, read, write || s._wants_room)
 
 	if error == nil {
 		s._read_parked = false

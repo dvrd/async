@@ -6,8 +6,9 @@ import "core:sync"
 
 Slot_Heap :: struct {
 	mu:         sync.Mutex,
-	region:     []u8,
+	region:     Slot_Region,
 	extensions: ^Block_Pool,
+	tally:      ^Block_Tally,
 	extended:   ^Slot_Heap_Extension,
 	held:       int,
 	live:       int,
@@ -18,21 +19,30 @@ Slot_Heap :: struct {
 	user:       rawptr,
 }
 
+Slot_Region :: struct {
+	octets: []u8,
+	first:  u32,
+	high:   u32,
+}
+
 Slot_Heap_Extension :: struct {
-	next: ^Slot_Heap_Extension,
-	live: int,
+	next:   ^Slot_Heap_Extension,
+	live:   int,
+	large:  bool,
+	region: Slot_Region,
 }
 
 Slot_Heap_Block :: struct {
-	size:     u32,
-	previous: u32,
-	free:     bool,
+	size: u32,
+	next: u32,
+	free: bool,
 }
 
 SLOT_HEAP_ALIGNMENT :: 16
 SLOT_HEAP_HEADER :: 16
 SLOT_HEAP_LEAST :: 2 * SLOT_HEAP_HEADER
 SLOT_HEAP_EXTENSION_HEADER :: 64
+SLOT_REGION_END :: max(u32)
 #assert(size_of(Slot_Heap_Block) <= SLOT_HEAP_HEADER)
 #assert(size_of(Slot_Heap_Extension) <= SLOT_HEAP_EXTENSION_HEADER)
 
@@ -43,16 +53,10 @@ slot_heap_round :: proc(size: int) -> int {
 slot_heap_init :: proc(heap: ^Slot_Heap, region: []u8, extensions: ^Block_Pool = nil) {
 	assert(uintptr(raw_data(region)) % SLOT_HEAP_ALIGNMENT == 0 || len(region) == 0)
 	assert(len(region) % SLOT_HEAP_ALIGNMENT == 0)
-	assert(len(region) <= int(max(u32)))
-	heap^ = { region = region }
+	assert(len(region) < int(SLOT_REGION_END))
+	heap^ = {}
 	slot_heap_extend(heap, extensions)
-
-	if len(region) < SLOT_HEAP_LEAST {
-		heap.region = nil
-		return
-	}
-
-	slot_region_init(region)
+	slot_region_init(&heap.region, region)
 }
 
 slot_heap_extend :: proc(heap: ^Slot_Heap, extensions: ^Block_Pool) {
@@ -61,23 +65,66 @@ slot_heap_extend :: proc(heap: ^Slot_Heap, extensions: ^Block_Pool) {
 		return
 	}
 
-	room := extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER
-	assert(room >= SLOT_HEAP_LEAST && room % SLOT_HEAP_ALIGNMENT == 0 && room <= int(max(u32)))
+	for pool in ([2]^Block_Pool{ extensions, extensions.large }) {
+		if pool != nil {
+			assert(slot_heap_most(pool) >= SLOT_HEAP_ALIGNMENT)
+			assert(pool.block_bytes % SLOT_HEAP_ALIGNMENT == 0)
+			assert(pool.block_bytes < int(SLOT_REGION_END))
+		}
+	}
+
 	heap.extensions = extensions
 }
 
-slot_heap_extension_bytes :: proc(heap: ^Slot_Heap) -> int {
-	if heap.extensions == nil {
-		return 0
-	}
-
-	return heap.extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER
+slot_heap_most :: proc(extensions: ^Block_Pool) -> int {
+	return extensions.block_bytes - SLOT_HEAP_EXTENSION_HEADER - SLOT_HEAP_HEADER
 }
 
-slot_region_init :: proc(region: []u8) {
-	sanitizer.address_poison(region)
+slot_heap_join_tally :: proc(heap: ^Slot_Heap, tally: ^Block_Tally) {
+	sync.mutex_lock(&heap.mu)
+	defer sync.mutex_unlock(&heap.mu)
+	assert(heap.tally == nil && tally != nil)
+	heap.tally = tally
+
+	for at := heap.extended; at != nil; at = at.next {
+		block_tally_add(tally, at.large, 1)
+	}
+}
+
+slot_heap_leave_tally :: proc(heap: ^Slot_Heap) {
+	sync.mutex_lock(&heap.mu)
+	defer sync.mutex_unlock(&heap.mu)
+
+	for at := heap.extended; at != nil; at = at.next {
+		block_tally_add(heap.tally, at.large, -1)
+	}
+
+	heap.tally = nil
+}
+
+slot_region_init :: proc(region: ^Slot_Region, octets: []u8) {
+	region^ = { first = SLOT_REGION_END }
+
+	if len(octets) < SLOT_HEAP_LEAST {
+		return
+	}
+
+	sanitizer.address_poison(octets)
+	region.octets, region.first = octets, 0
 	block := slot_region_header(region, 0)
-	block^ = { size = u32(len(region)), free = true }
+	block^ = { size = u32(len(octets)), next = SLOT_REGION_END, free = true }
+}
+
+slot_region_wipe :: proc(region: ^Slot_Region) {
+	used := region.octets[:region.high]
+	sanitizer.address_unpoison(used)
+	mem.zero_slice(used)
+	region.high = 0
+}
+
+slot_heap_wipe :: proc(heap: ^Slot_Heap) {
+	assert(heap.live == 0 && heap.extended == nil, "a slot heap is wiped once it is empty")
+	slot_region_wipe(&heap.region)
 }
 
 slot_heap_allocator :: proc(heap: ^Slot_Heap) -> mem.Allocator {
@@ -112,40 +159,32 @@ slot_heap_orphan :: proc(heap: ^Slot_Heap, orphan: proc(user: rawptr), user: raw
 }
 
 slot_heap_owns :: proc(heap: ^Slot_Heap, memory: rawptr) -> bool {
-	return heap.region != nil && slot_region_owns(heap.region, memory)
+	return slot_region_owns(&heap.region, memory)
 }
 
-slot_region_owns :: proc(region: []u8, memory: rawptr) -> bool {
+slot_region_owns :: proc(region: ^Slot_Region, memory: rawptr) -> bool {
 	at := uintptr(memory)
-	base := uintptr(raw_data(region))
+	base := uintptr(raw_data(region.octets))
 
-	return at >= base && at < base + uintptr(len(region))
-}
-
-slot_extension_region :: proc(heap: ^Slot_Heap, extension: ^Slot_Heap_Extension) -> []u8 {
-	block := cast([^]u8)extension
-
-	return block[SLOT_HEAP_EXTENSION_HEADER:heap.extensions.block_bytes]
+	return at >= base && at < base + uintptr(len(region.octets))
 }
 
 slot_heap_find :: proc(
 	heap: ^Slot_Heap,
 	memory: rawptr,
 ) -> (
-	region: []u8,
+	region: ^Slot_Region,
 	extension: ^Slot_Heap_Extension,
 	before: ^Slot_Heap_Extension,
 	found: bool,
 ) {
 	if slot_heap_owns(heap, memory) {
-		return heap.region, nil, nil, true
+		return &heap.region, nil, nil, true
 	}
 
 	for at := heap.extended; at != nil; at = at.next {
-		inside := slot_extension_region(heap, at)
-
-		if slot_region_owns(inside, memory) {
-			return inside, at, before, true
+		if slot_region_owns(&at.region, memory) {
+			return &at.region, at, before, true
 		}
 
 		before = at
@@ -154,129 +193,136 @@ slot_heap_find :: proc(
 	return nil, nil, nil, false
 }
 
-slot_region_header :: proc(region: []u8, offset: int) -> ^Slot_Heap_Block {
-	header := region[offset:][:SLOT_HEAP_HEADER]
+slot_region_header :: proc(region: ^Slot_Region, offset: u32) -> ^Slot_Heap_Block {
+	header := region.octets[offset:][:SLOT_HEAP_HEADER]
 	sanitizer.address_unpoison(header)
 
 	return cast(^Slot_Heap_Block)raw_data(header)
 }
 
-slot_region_take :: proc(region: []u8, size: int, zeroed: bool) -> (payload: []u8, taken: int) {
-	if region == nil || size <= 0 || size > len(region) {
+slot_region_offset :: proc(region: ^Slot_Region, memory: rawptr) -> u32 {
+	offset := int(uintptr(memory) - uintptr(raw_data(region.octets))) - SLOT_HEAP_HEADER
+	assert(offset >= 0 && offset % SLOT_HEAP_ALIGNMENT == 0)
+
+	return u32(offset)
+}
+
+slot_region_take :: proc(
+	region: ^Slot_Region,
+	size: int,
+	zeroed: bool,
+) -> (
+	payload: []u8,
+	taken: int,
+) {
+	if size <= 0 || size > len(region.octets) - SLOT_HEAP_HEADER {
 		return nil, 0
 	}
 
-	need := SLOT_HEAP_HEADER + slot_heap_round(size)
-	offset := 0
+	need := u32(SLOT_HEAP_HEADER + slot_heap_round(size))
+	link := &region.first
 
-	for offset < len(region) {
+	for link^ != SLOT_REGION_END {
+		offset := link^
 		block := slot_region_header(region, offset)
 
-		if block.free && int(block.size) >= need {
-			slot_region_split(region, offset, need)
-			block.free = false
-			payload = region[offset + SLOT_HEAP_HEADER:][:size]
-			sanitizer.address_unpoison(payload)
-			if zeroed do mem.zero_slice(payload)
-			return payload, int(block.size)
+		if block.size < need {
+			link = &block.next
+			continue
 		}
 
-		offset += int(block.size)
+		if block.size - need < SLOT_HEAP_LEAST {
+			link^ = block.next
+		} else {
+			rest := slot_region_header(region, offset + need)
+			rest^ = { size = block.size - need, next = block.next, free = true }
+			block.size = need
+			link^ = offset + need
+		}
+
+		block.free = false
+		region.high = max(region.high, offset + block.size)
+		payload = region.octets[int(offset) + SLOT_HEAP_HEADER:][:size]
+		sanitizer.address_unpoison(payload)
+		if zeroed do mem.zero_slice(payload)
+		return payload, int(block.size)
 	}
 
 	return nil, 0
 }
 
-slot_region_split :: proc(region: []u8, offset, need: int) {
-	block := slot_region_header(region, offset)
-	rest := int(block.size) - need
-
-	if rest < SLOT_HEAP_LEAST {
-		return
-	}
-
-	block.size = u32(need)
-	after := offset + need
-	tail := slot_region_header(region, after)
-	tail^ = { size = u32(rest), previous = u32(need), free = true }
-	slot_region_link_next(region, after)
-}
-
-slot_region_link_next :: proc(region: []u8, offset: int) {
-	block := slot_region_header(region, offset)
-	next := offset + int(block.size)
-
-	if next < len(region) {
-		slot_region_header(region, next).previous = block.size
-	}
-}
-
-slot_region_give :: proc(region: []u8, memory: rawptr) -> int {
-	offset := int(uintptr(memory) - uintptr(raw_data(region))) - SLOT_HEAP_HEADER
-	assert(offset >= 0 && offset % SLOT_HEAP_ALIGNMENT == 0)
+slot_region_give :: proc(region: ^Slot_Region, memory: rawptr) -> int {
+	offset := slot_region_offset(region, memory)
 	block := slot_region_header(region, offset)
 	ensure(!block.free, "budget: a slot heap block given back twice")
-	block.free = true
 	freed := int(block.size)
-	payload := region[offset + SLOT_HEAP_HEADER:][:int(block.size) - SLOT_HEAP_HEADER]
+	payload := region.octets[int(offset) + SLOT_HEAP_HEADER:][:freed - SLOT_HEAP_HEADER]
 	sanitizer.address_poison(payload)
-	next := offset + int(block.size)
+	before := SLOT_REGION_END
+	link := &region.first
 
-	if next < len(region) {
-		following := slot_region_header(region, next)
-
-		if following.free {
-			block.size += following.size
-			sanitizer.address_poison(region[next:][:SLOT_HEAP_HEADER])
-			slot_region_link_next(region, offset)
-		}
+	for link^ < offset {
+		before = link^
+		link = &slot_region_header(region, before).next
 	}
 
-	if block.previous != 0 {
-		before := offset - int(block.previous)
-		earlier := slot_region_header(region, before)
+	block.free, block.next = true, link^
+	link^ = offset
+	slot_region_join(region, offset)
 
-		if earlier.free {
-			earlier.size += block.size
-			sanitizer.address_poison(region[offset:][:SLOT_HEAP_HEADER])
-			slot_region_link_next(region, before)
-		}
+	if before != SLOT_REGION_END {
+		slot_region_join(region, before)
 	}
 
 	return freed
 }
 
-slot_region_block_size :: proc(region: []u8, memory: rawptr) -> int {
-	offset := int(uintptr(memory) - uintptr(raw_data(region))) - SLOT_HEAP_HEADER
+slot_region_join :: proc(region: ^Slot_Region, offset: u32) {
+	block := slot_region_header(region, offset)
 
-	return int(slot_region_header(region, offset).size) - SLOT_HEAP_HEADER
+	if block.next != offset + block.size {
+		return
+	}
+
+	next := slot_region_header(region, block.next)
+	assert(next.free)
+	joined := block.next
+	block.size += next.size
+	block.next = next.next
+	sanitizer.address_poison(region.octets[joined:][:SLOT_HEAP_HEADER])
+}
+
+slot_region_block_size :: proc(region: ^Slot_Region, memory: rawptr) -> int {
+	block := slot_region_header(region, slot_region_offset(region, memory))
+
+	return int(block.size) - SLOT_HEAP_HEADER
 }
 
 slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
-	payload, taken := slot_region_take(heap.region, size, zeroed)
+	payload, taken := slot_region_take(&heap.region, size, zeroed)
 
 	for at := heap.extended; payload == nil && at != nil; at = at.next {
-		payload, taken = slot_region_take(slot_extension_region(heap, at), size, zeroed)
+		if at.large {
+			continue
+		}
+
+		payload, taken = slot_region_take(&at.region, size, zeroed)
 
 		if payload != nil {
 			at.live += 1
 		}
 	}
 
-	room := slot_heap_extension_bytes(heap)
-
-	if payload == nil && size > 0 && SLOT_HEAP_HEADER + slot_heap_round(size) <= room {
-		extension := slot_heap_extension_take(heap)
-
-		if extension != nil {
-			payload, taken = slot_region_take(slot_extension_region(heap, extension), size, zeroed)
-			assert(payload != nil)
-			extension.live += 1
-		}
-	}
-
 	if payload == nil {
-		return nil
+		extension := slot_heap_extension_take(heap, size)
+
+		if extension == nil {
+			return nil
+		}
+
+		payload, taken = slot_region_take(&extension.region, size, zeroed)
+		assert(payload != nil)
+		extension.live += 1
 	}
 
 	heap.live += 1
@@ -285,18 +331,35 @@ slot_heap_take :: proc(heap: ^Slot_Heap, size: int, zeroed: bool) -> []u8 {
 	return payload
 }
 
-slot_heap_extension_take :: proc(heap: ^Slot_Heap) -> ^Slot_Heap_Extension {
-	block, error := block_take(heap.extensions)
+slot_heap_extension_take :: proc(heap: ^Slot_Heap, size: int) -> ^Slot_Heap_Extension {
+	pool := heap.extensions
+
+	if pool == nil || size <= 0 {
+		return nil
+	}
+
+	large := size > slot_heap_most(pool)
+
+	if large {
+		pool = pool.large
+	}
+
+	if pool == nil || size > slot_heap_most(pool) || block_tally_refuses(heap.tally, pool, large) {
+		return nil
+	}
+
+	block, error := block_take(pool)
 
 	if error != nil {
 		return nil
 	}
 
+	block_tally_add(heap.tally, large, 1)
 	extension := cast(^Slot_Heap_Extension)block
-	extension^ = { next = heap.extended }
+	extension^ = { next = heap.extended, large = large }
 	heap.extended = extension
 	heap.held += 1
-	slot_region_init(slot_extension_region(heap, extension))
+	slot_region_init(&extension.region, block[SLOT_HEAP_EXTENSION_HEADER:pool.block_bytes])
 	return extension
 }
 
@@ -323,6 +386,7 @@ slot_heap_give :: proc(
 				before.next = extension.next
 			}
 
+			block_tally_add(heap.tally, extension.large, -1)
 			heap.held -= 1
 			emptied = extension
 		}
@@ -373,7 +437,12 @@ slot_heap_free :: proc(heap: ^Slot_Heap, memory: rawptr) -> mem.Allocator_Error 
 	sync.mutex_lock(&heap.mu)
 	orphan, user, emptied := slot_heap_give(heap, memory)
 	sync.mutex_unlock(&heap.mu)
-	if emptied != nil do block_give(pool, cast([^]u8)emptied)
+
+	if emptied != nil {
+		slot_region_wipe(&emptied.region)
+		block_give(pool.large if emptied.large else pool, cast([^]u8)emptied)
+	}
+
 	if orphan != nil do orphan(user)
 	return nil
 }

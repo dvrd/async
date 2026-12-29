@@ -232,8 +232,9 @@ early_test_nst :: proc(dst: []u8, ticket: []u8) -> []u8 {
 zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	initial, handshake_buf, app: [64]u8
 	h: Handshake
+	levels: Handshake_Levels
 	defer handshake_fail(&h)
-	testing.expect_value(t, handshake_init(&h, .Client, []string{"h3"}, initial[:], handshake_buf[:], app[:]), .None)
+	testing.expect_value(t, handshake_init(&h, &levels, .Client, []string{"h3"}, initial[:], handshake_buf[:], app[:]), .None)
 
 	master: [32]u8
 	master[0] = 0x42
@@ -261,7 +262,7 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	defer crypto.zero_explicit(&secret, size_of(secret))
 	testing.expect(t, ok)
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:]), .Zero_RTT_Disabled)
-	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt_write.initialized && !h.have_one_rtt)
+	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt.initialized && !h.have_one_rtt)
 
 	policy := tls.Early_Data_Policy {
 		allow = early_allow_get,
@@ -277,17 +278,17 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:], nil, early_hello), .Zero_RTT_Disabled)
 
 	testing.expect_value(t, handshake_install_zero_rtt(&h, secret[:], &policy, early_hello), .None)
-	testing.expect(t, h.have_zero_rtt && h.zero_rtt_write.initialized && !h.have_one_rtt)
-	testing.expect(t, crypto.is_zero_constant_time(h.zero_rtt_write.key[:16]) == 0)
+	testing.expect(t, h.have_zero_rtt && h.zero_rtt.initialized && !h.have_one_rtt)
+	testing.expect(t, crypto.is_zero_constant_time(h.zero_rtt.key[:16]) == 0)
 	keys, err := tls.session_early_keys(&session, &policy, early_hello)
 	defer tls.quic_direction_keys_clear(&keys)
 	testing.expect_value(t, err, nil)
 	installed_key: [16]u8
-	copy(installed_key[:], h.zero_rtt_write.key[:16])
-	testing.expect(t, keys.secret == h.zero_rtt_write.secret && keys.key == installed_key)
+	copy(installed_key[:], h.zero_rtt.key[:16])
+	testing.expect(t, keys.secret == h.zero_rtt.secret && keys.key == installed_key)
 
 	handshake_fail(&h)
-	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt_write.initialized)
+	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt.initialized)
 }
 
 
@@ -539,7 +540,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 
 	zero: [32]u8
 	_, zero_err := tls.quic_handshake_secrets(zero, ch, sh, params[:])
-	testing.expect_value(t, zero_err, tls.Error(tls.Protocol_Error.Internal_Error))
+	testing.expect_value(t, zero_err, tls.Error(tls.Protocol_Error.Illegal_Parameter))
 	_, mismatch := tls.quic_handshake_secrets(shared, ch, sh, []u8{1, 2, 4})
 	testing.expect_value(t, mismatch, tls.Error(tls.Protocol_Error.Illegal_Parameter))
 	alt: [256]u8
@@ -634,8 +635,9 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 
 	initial_buf, handshake_buf, app_buf: [64]u8
 	h: Handshake
+	levels: Handshake_Levels
 	defer handshake_fail(&h)
-	testing.expect_value(t, handshake_init(&h, .Client, []string{"h3"}, initial_buf[:], handshake_buf[:], app_buf[:]), .None)
+	testing.expect_value(t, handshake_init(&h, &levels, .Client, []string{"h3"}, initial_buf[:], handshake_buf[:], app_buf[:]), .None)
 	cid_storage: [8]u8
 	cid := hex(cid_storage[:], "8394c8f03e515708")
 	_, ie := handshake_install_initial(&h, cid)
@@ -722,10 +724,11 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 handshake_discard_directions_and_alpn :: proc(t: ^testing.T) {
 	cbufs, sbufs: [3][8]u8
 	client, server: Handshake
+	client_levels, server_levels: Handshake_Levels
 	defer handshake_fail(&client)
 	defer handshake_fail(&server)
-	testing.expect_value(t, handshake_init(&client, .Client, []string{"h3"}, cbufs[0][:], cbufs[1][:], cbufs[2][:]), .None)
-	testing.expect_value(t, handshake_init(&server, .Server, []string{"h3"}, sbufs[0][:], sbufs[1][:], sbufs[2][:]), .None)
+	testing.expect_value(t, handshake_init(&client, &client_levels, .Client, []string{"h3"}, cbufs[0][:], cbufs[1][:], cbufs[2][:]), .None)
+	testing.expect_value(t, handshake_init(&server, &server_levels, .Server, []string{"h3"}, sbufs[0][:], sbufs[1][:], sbufs[2][:]), .None)
 	cid := [?]u8{1, 2, 3, 4}
 	_, ce := handshake_install_initial(&client, cid[:])
 	_, se := handshake_install_initial(&server, cid[:])
@@ -738,24 +741,28 @@ handshake_discard_directions_and_alpn :: proc(t: ^testing.T) {
 	testing.expect(t, server.initial_discarded && !server.initial.server.initialized)
 
 	rejected: Handshake
-	testing.expect_value(t, handshake_init(&rejected, .Client, []string{"h2"}, cbufs[0][:], cbufs[1][:], cbufs[2][:]), .Invalid_ALPN)
+	rejected_levels: Handshake_Levels
+	testing.expect_value(t, handshake_init(&rejected, nil, .Client, []string{"h3"}, nil, nil, nil), .Invalid_State)
+	testing.expect_value(t, handshake_init(&rejected, &rejected_levels, .Client, []string{"h2"}, cbufs[0][:], cbufs[1][:], cbufs[2][:]), .Invalid_ALPN)
 	testing.expect(t, rejected.failed && rejected.crypto[0].buf == nil)
-	testing.expect_value(t, handshake_init(&rejected, .Client, []string{"h3", "h3"}, nil, nil, nil), .Invalid_ALPN)
-	testing.expect_value(t, handshake_init(&rejected, .Client, nil, nil, nil, nil), .Invalid_ALPN)
+	testing.expect_value(t, handshake_init(&rejected, &rejected_levels, .Client, []string{"h3", "h3"}, nil, nil, nil), .Invalid_ALPN)
+	testing.expect_value(t, handshake_init(&rejected, &rejected_levels, .Client, nil, nil, nil, nil), .Invalid_ALPN)
 
 	small: [4]u8
 	bounded: Handshake
+	bounded_levels: Handshake_Levels
 	defer handshake_fail(&bounded)
-	testing.expect_value(t, handshake_init(&bounded, .Client, []string{"h3"}, small[:], small[:], small[:]), .None)
+	testing.expect_value(t, handshake_init(&bounded, &bounded_levels, .Client, []string{"h3"}, small[:], small[:], small[:]), .None)
 	_, be := handshake_install_initial(&bounded, cid[:])
 	testing.expect_value(t, be, .None)
 	testing.expect_value(t, handshake_ingest_crypto(&bounded, .Initial, 0, []u8{1, 2, 3, 4, 5}), .Cap_Overflow)
 	protect_expect_zero_keys(t, &bounded)
 
 	space: Handshake
+	space_levels: Handshake_Levels
 	level_buf: [32]u8
 	defer handshake_fail(&space)
-	handshake_init(&space, .Client, []string{"h3"}, level_buf[:], level_buf[:], level_buf[:])
+	handshake_init(&space, &space_levels, .Client, []string{"h3"}, level_buf[:], level_buf[:], level_buf[:])
 	testing.expect_value(t, handshake_note_authenticated_pn(&space, .One_RTT, 0xa82f30ea), .None)
 	got, ge := handshake_reconstruct_pn(&space, .One_RTT, 0x9b32, 16)
 	testing.expect(t, ge == .None && got == 0xa82f9b32)
@@ -911,9 +918,10 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 	coverage := make([]u8, crypto_reassembly_coverage_size(len(window)))
 	defer delete(coverage)
 	h: Handshake
+	levels: Handshake_Levels
 	testing.expect_value(
 		t,
-		handshake_init(&h, .Client, []string{"h3"}, window, nil, nil, {coverage, nil, nil}),
+		handshake_init(&h, &levels, .Client, []string{"h3"}, window, nil, nil, {coverage, nil, nil}),
 		.None,
 	)
 	testing.expect_value(t, len(h.crypto[0].buf), len(window))
@@ -922,7 +930,8 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 	handshake_fail(&h)
 	testing.expect(t, crypto.is_zero_constant_time(window) == 1 && crypto.is_zero_constant_time(coverage) == 1)
 	testing.expect_value(t, CRYPTO_INLINE_COVERAGE_BYTES, 512)
-	testing.expectf(t, size_of(Handshake) < 4096, "a Handshake is %d bytes", size_of(Handshake))
+	testing.expectf(t, size_of(Handshake) < 1024, "a Handshake is %d bytes", size_of(Handshake))
+	testing.expectf(t, size_of(Handshake_Levels) < 3072, "its levels are %d bytes", size_of(Handshake_Levels))
 	fmt.printf(
 		"CRYPTO bitmap metadata=%d owner=%d Handshake=%d external_74753_window_metadata=%d no-frame-allocation\n",
 		CRYPTO_INLINE_COVERAGE_BYTES,
