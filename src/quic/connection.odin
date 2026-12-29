@@ -1518,9 +1518,9 @@ ingest_datagram :: proc(
 	}
 
 	refuse := early_refused(c) if level == .One_RTT else {}
-	parsed, ok := parse_frames(plain[:pn], &c.model, int(space), refuse)
+	parsed: Parsed = ---
 
-	if !ok {
+	if !parse_frames(&parsed, plain[:pn], &c.model, int(space), refuse) {
 		fail(c, "frame", 0xa if parsed.datagram else 0x7)
 		return .Protocol
 	}

@@ -429,7 +429,8 @@ h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	plain: [64]u8
 	pn, oe := quic.initial_payload_open(plain[:], received[:header_end], received[header_end:rn], &pair.server, 0)
 	testing.expect_value(t, oe, quic.Protection_Error.None)
-	parsed, pok := quic.parse_frames(plain[:pn])
+	parsed: quic.Parsed
+	pok := quic.parse_frames(&parsed, plain[:pn])
 	testing.expect(t, pok && parsed.close)
 	testing.expect_value(t, parsed.close_error, u64(0x0b))
 

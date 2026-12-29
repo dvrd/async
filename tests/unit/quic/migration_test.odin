@@ -134,7 +134,7 @@ only_a_frame_that_does_not_probe_moves_the_connection :: proc(t: ^testing.T) {
 		defer free(c)
 		cid_fixture(c)
 		c.role = .Server
-		p, ok := parse_frames(row.frame)
+		p, ok := frames_parsed(row.frame)
 		testing.expect(t, ok)
 		testing.expect_value(t, migration_receive(c, 0, 2, .One_RTT, 7, &p, c.local_cid[:8]), Connection_Error.None)
 		path := c.migration.paths[1]

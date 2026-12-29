@@ -504,7 +504,8 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	parsed, ok := parse_frames(plain[:n])
+	parsed: Parsed = ---
+	ok := parse_frames(&parsed, plain[:n])
 	paths_walk: Parsed_Walk = ---
 	walk_start(&paths_walk, &parsed)
 

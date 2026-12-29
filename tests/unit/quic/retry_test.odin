@@ -436,7 +436,7 @@ retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing
 	plain: [64]u8
 	pn, oe := initial_payload_open(plain[:], packet[:header_end], packet[header_end:n], &pair.server, 0)
 	testing.expect_value(t, oe, Protection_Error.None)
-	parsed, ok := parse_frames(plain[:pn])
+	parsed, ok := frames_parsed(plain[:pn])
 	testing.expect(t, ok && parsed.close && !parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x0b))
 

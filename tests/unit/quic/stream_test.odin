@@ -9,12 +9,26 @@ import "core:slice"
 import "core:testing"
 import "shared:async/budget"
 
+frames_parsed :: proc(
+	src: []u8,
+	held: ^Recovery = nil,
+	space := 0,
+	refuse: [2]u64 = {},
+) -> (
+	parsed: Parsed,
+	ok: bool,
+) {
+	ok = parse_frames(&parsed, src, held, space, refuse)
+
+	return
+}
+
 @(test)
 ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	frame: [32]u8
 	n, ok := encode_ack(frame[:], 0, 900, 880, ack_delay_field(12 * MICROS))
 	testing.expect(t, ok)
-	parsed, pok := parse_frames(frame[:n])
+	parsed, pok := frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_largest, u64(900))
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{880, 900})
@@ -23,7 +37,7 @@ ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 
 	n, ok = encode_ack(frame[:], 0, 7, 7)
 	testing.expect(t, ok)
-	parsed, pok = parse_frames(frame[:n])
+	parsed, pok = frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_delay, u64(0))
 }
@@ -39,7 +53,7 @@ ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
 	for b, i in want {
 		testing.expect_value(t, frame[i], b)
 	}
-	parsed, pok := parse_frames(frame[:n])
+	parsed, pok := frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack_n == 3)
 	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{12, 15})
 	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{5, 5})
@@ -58,7 +72,7 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	n, ok = encode_ack(payload[:], n, 110, 100, ack_delay_field(9 * MICROS))
 	testing.expect(t, ok)
-	parsed, pok := parse_frames(payload[:n])
+	parsed, pok := frames_parsed(payload[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, 2)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{118, 120})
@@ -70,7 +84,7 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	n, ok = encode_ack(payload[:], n, 120, 111, ack_delay_field(3 * MICROS))
 	testing.expect(t, ok)
-	parsed, pok = parse_frames(payload[:n])
+	parsed, pok = frames_parsed(payload[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, 1)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{100, 120})
@@ -86,7 +100,7 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	n, ok = encode_ack(payload[:], n, 10, 10)
 	testing.expect(t, ok)
-	parsed, pok = parse_frames(payload[:n])
+	parsed, pok = frames_parsed(payload[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, 4)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{100, 120})
@@ -105,7 +119,7 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	n, ok = encode_ack(payload[:], n, 60, 60)
 	testing.expect(t, ok)
-	parsed, pok = parse_frames(payload[:n])
+	parsed, pok = frames_parsed(payload[:n])
 	testing.expect(t, pok && parsed.ack && parsed.ack_ecn)
 	testing.expect_value(t, parsed.ack_largest, u64(60))
 	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 7, ect1 = 0, ce = 1})
@@ -138,11 +152,11 @@ encode_close_writes_the_error_code :: proc(t: ^testing.T) {
 
 @(test)
 close_frame_keeps_the_error_code :: proc(t: ^testing.T) {
-	parsed, ok := parse_frames([]u8{0x1d, 0x41, 0x00, 0x00})
+	parsed, ok := frames_parsed([]u8{0x1d, 0x41, 0x00, 0x00})
 	testing.expect(t, ok)
 	testing.expect(t, parsed.close && parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x100))
-	parsed, ok = parse_frames([]u8{0x1c, 0x07, 0x00, 0x00})
+	parsed, ok = frames_parsed([]u8{0x1c, 0x07, 0x00, 0x00})
 	testing.expect(t, ok)
 	testing.expect(t, parsed.close && !parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(7))
@@ -151,22 +165,22 @@ close_frame_keeps_the_error_code :: proc(t: ^testing.T) {
 @(test)
 path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
 	frame := [18]u8{0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x1b, 8, 7, 6, 5, 4, 3, 2, 1}
-	p, ok := parse_frames(frame[:])
+	p, ok := frames_parsed(frame[:])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.path_n, 2)
 	testing.expect(t, !p.paths[0].response && p.paths[1].response)
-	_, ok = parse_frames([]u8{0x18, 0, 1, 1, 9})
+	_, ok = frames_parsed([]u8{0x18, 0, 1, 1, 9})
 	testing.expect(t, !ok)
-	_, ok = parse_frames([]u8{0x18, 0, 0, 0})
+	_, ok = frames_parsed([]u8{0x18, 0, 0, 0})
 	testing.expect(t, !ok)
 }
 
 @(test)
 parse_rejects_an_empty_new_token :: proc(t: ^testing.T) {
-	_, ok := parse_frames([]u8{0x07, 0x00})
+	_, ok := frames_parsed([]u8{0x07, 0x00})
 	testing.expect(t, !ok)
 	p: Parsed
-	p, ok = parse_frames([]u8{0x07, 0x01, 0xaa})
+	p, ok = frames_parsed([]u8{0x07, 0x01, 0xaa})
 	testing.expect(t, ok && p.new_token)
 }
 
@@ -188,7 +202,7 @@ parse_accepts_two_crypto_frames :: proc(t: ^testing.T) {
 	copy(frame[at:], []u8{6, 7, 8})
 	at += 3
 	p: Parsed
-	p, ok = parse_frames(frame[:at])
+	p, ok = frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.crypto_n, 2)
 }
@@ -204,7 +218,7 @@ parse_accepts_two_reset_stream_frames :: proc(t: ^testing.T) {
 		at, _ = put_varint(frame[:], at, 0)
 		at, _ = put_varint(frame[:], at, 0)
 	}
-	p, ok := parse_frames(frame[:at])
+	p, ok := frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.reset_n, 2)
 }
@@ -219,7 +233,7 @@ parse_accepts_two_stop_sending_frames :: proc(t: ^testing.T) {
 		at, _ = put_varint(frame[:], at, id)
 		at, _ = put_varint(frame[:], at, 0)
 	}
-	p, ok := parse_frames(frame[:at])
+	p, ok := frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.stop_n, 2)
 }
@@ -233,7 +247,7 @@ parse_accepts_two_max_data_frames :: proc(t: ^testing.T) {
 		at += 1
 		at, _ = put_varint(frame[:], at, value)
 	}
-	p, ok := parse_frames(frame[:at])
+	p, ok := frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.max_data_v, 2000)
 }
@@ -250,7 +264,7 @@ parse_accepts_two_ack_frames :: proc(t: ^testing.T) {
 		at, _ = put_varint(frame[:], at, 0)
 		at, _ = put_varint(frame[:], at, 0)
 	}
-	p, ok := parse_frames(frame[:at])
+	p, ok := frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.ack_largest, 10)
 }
@@ -269,7 +283,7 @@ parse_accepts_an_ack_with_70_ranges :: proc(t: ^testing.T) {
 		at, _ = put_varint(frame[:], at, 0)
 		at, _ = put_varint(frame[:], at, 0)
 	}
-	p, ok := parse_frames(frame[:at])
+	p, ok := frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.ack_n, 65)
 	testing.expect_value(t, p.ack_largest, 1000)
@@ -414,40 +428,40 @@ parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
 		frame[0] = kind
 		n, ok := put_varint(frame[:], 1, u64(1) << 60)
 		testing.expect(t, ok)
-		_, pok := parse_frames(frame[:n])
+		_, pok := frames_parsed(frame[:n])
 		testing.expect(t, pok, "2^60 is a valid stream count")
 		n, ok = put_varint(frame[:], 1, u64(1) << 60 + 1)
 		testing.expect(t, ok)
-		_, pok = parse_frames(frame[:n])
+		_, pok = frames_parsed(frame[:n])
 		testing.expect(t, !pok, "a stream count past 2^60")
 	}
 }
 
 @(test)
 parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
-	p, ok := parse_frames([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
+	p, ok := frames_parsed([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
 	testing.expect(t, ok)
 	testing.expect_value(t, p.data_blocked_n, 2)
 	testing.expect_value(t, p.data_blocked[0], u64(4))
 	testing.expect_value(t, p.data_blocked[1], u64(9))
 	testing.expect(t, p.data_blocked_frame)
-	_, ok = parse_frames([]u8{0x15, 0x04})
+	_, ok = frames_parsed([]u8{0x15, 0x04})
 	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
 }
 
 @(test)
 parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
 	valid := []u8{0x02, 10, 0, 1, 2, 1, 3}
-	p, ok := parse_frames(valid)
+	p, ok := frames_parsed(valid)
 	testing.expect(t, ok && p.ack)
 	testing.expect_value(t, p.ack_n, 2)
 	testing.expect_value(t, p.ack_ranges[0], [2]u64{8, 10})
 	testing.expect_value(t, p.ack_ranges[1], [2]u64{2, 5})
 	for i in 1 ..< len(valid) {
-		_, ok = parse_frames(valid[:i])
+		_, ok = frames_parsed(valid[:i])
 		testing.expect(t, !ok, "an ACK frame cut inside a field")
 	}
-	p, ok = parse_frames([]u8{0x02, 10, 0, 1, 2, 6, 0})
+	p, ok = frames_parsed([]u8{0x02, 10, 0, 1, 2, 6, 0})
 	testing.expect(t, ok)
 	testing.expect_value(t, p.ack_ranges[1], [2]u64{0, 0})
 	cases := [?][]u8 {
@@ -457,15 +471,15 @@ parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
 		{0x02, 1, 0, 1, 0, 0, 0},
 	}
 	for c in cases {
-		_, ok = parse_frames(c)
+		_, ok = frames_parsed(c)
 		testing.expect(t, !ok, "an ACK range below packet 0")
 	}
 	ecn := []u8{0x03, 10, 0, 0, 2, 1, 2, 3}
-	p, ok = parse_frames(ecn)
+	p, ok = frames_parsed(ecn)
 	testing.expect(t, ok && p.ack_ecn)
 	testing.expect_value(t, p.ecn_counts, ECN_Counts{ect0 = 1, ect1 = 2, ce = 3})
 	for i in 5 ..< len(ecn) {
-		_, ok = parse_frames(ecn[:i])
+		_, ok = frames_parsed(ecn[:i])
 		testing.expect(t, !ok, "an ACK_ECN frame without all three counts")
 	}
 }
@@ -855,7 +869,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 		}
 	}
 	p: Parsed
-	p, ok = parse_frames(frame[:at])
+	p, ok = frames_parsed(frame[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, p.stream_n, len(p.streams))
 	testing.expect_value(t, p.credit_n, len(p.credits))
@@ -944,7 +958,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 17)
 
 	frame[at] = 0x11
-	_, ok = parse_frames(frame[:at + 1])
+	_, ok = frames_parsed(frame[:at + 1])
 	testing.expect(t, !ok)
 }
 
@@ -986,10 +1000,10 @@ parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 		{0x1e},
 	}
 	for frame in frames {
-		_, ok := parse_frames(frame)
+		_, ok := frames_parsed(frame)
 		testing.expectf(t, ok, "frame %x whole", frame)
 		for n in 1 ..< len(frame) {
-			_, ok = parse_frames(frame[:n])
+			_, ok = frames_parsed(frame[:n])
 			testing.expectf(t, !ok, "frame %x cut at %d", frame, n)
 		}
 	}
@@ -1010,10 +1024,10 @@ parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 		{0x1c, 0x01, 0x00, 0x03, 'h', 'i'},
 	}
 	for frame in bad {
-		_, ok := parse_frames(frame)
+		_, ok := frames_parsed(frame)
 		testing.expectf(t, !ok, "frame %x", frame)
 	}
-	p, ok := parse_frames([]u8{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 0})
+	p, ok := frames_parsed([]u8{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 0})
 	testing.expect(t, ok && p.max_streams_bidi && p.max_streams_bidi_value == u64(1) << 60)
 }
 
@@ -1056,7 +1070,7 @@ frame_traits_are_those_of_rfc_9000_table_3 :: proc(t: ^testing.T) {
 	}
 
 	for row in rows {
-		p, ok := parse_frames(row.frame)
+		p, ok := frames_parsed(row.frame)
 		testing.expectf(t, ok, "%x is refused", row.frame)
 		testing.expectf(t, (.Eliciting in p.traits) == !row.quiet, "%x asks for an ACK: %v", row.frame, p.traits)
 		testing.expectf(t, (.Nonprobing in p.traits) == !row.probing, "%x moves a connection: %v", row.frame, p.traits)
@@ -1068,7 +1082,7 @@ frame_traits_are_those_of_rfc_9000_table_3 :: proc(t: ^testing.T) {
 		testing.expectf(t, level_permits_frames(.One_RTT, p), "%x", row.frame)
 	}
 
-	p, ok := parse_frames([]u8{0x02, 5, 0, 0, 0, 0x00, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x00})
+	p, ok := frames_parsed([]u8{0x02, 5, 0, 0, 0, 0x00, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x00})
 	testing.expect(t, ok)
 	testing.expect_value(t, p.traits, Frame_Traits{.Eliciting, .Nonprobing, .One_RTT_Only})
 }
@@ -1076,7 +1090,7 @@ frame_traits_are_those_of_rfc_9000_table_3 :: proc(t: ^testing.T) {
 @(test)
 parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
 	for frame in ([?][]u8{{0x14, 0x05}, {0x15, 0x04, 0x05}, {0x16, 0x05}, {0x17, 0x05}}) {
-		p, ok := parse_frames(frame)
+		p, ok := frames_parsed(frame)
 		testing.expect(t, ok)
 		testing.expect_value(t, p.data_blocked_frame, frame[0] == 0x14)
 		testing.expect(t, !p.max_data && p.credit_n == 0 && !p.max_streams_bidi && !p.max_streams_uni)
@@ -1154,7 +1168,7 @@ parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 			}
 		}
 		input, mutated := fuzz_mutate_bytes(&state, storage[:at])
-		parsed, ok := parse_frames(input)
+		parsed, ok := frames_parsed(input)
 		if !mutated && at > 0 do testing.expect(t, ok)
 		if !ok do continue
 		accepted += 1
@@ -1409,7 +1423,7 @@ parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 		payload[2 * i + 1] = u8(i)
 	}
 
-	parsed, ok := parse_frames(payload[:])
+	parsed, ok := frames_parsed(payload[:])
 	testing.expect(t, ok && parsed.retire_id_n == len(parsed.retire_ids))
 	listed := parsed.retire_id_n
 	walk: Parsed_Walk = ---
@@ -1507,7 +1521,7 @@ frame_walk_work_per_octet_is_bounded :: proc(t: ^testing.T) {
 		}
 
 		frame_steps = 0
-		parsed, ok := parse_frames(payload[:octets])
+		parsed, ok := frames_parsed(payload[:octets])
 		testing.expectf(t, ok, "%s: parse", shape.name)
 		testing.expectf(t, frame_steps <= octets, "%s: parse %d steps", shape.name, frame_steps)
 
@@ -1540,7 +1554,7 @@ parsed_walk_keeps_each_frame_once_across_chunks :: proc(t: ^testing.T) {
 		payload[4 * i + 3] = u8(i)
 	}
 
-	parsed, ok := parse_frames(payload[:])
+	parsed, ok := frames_parsed(payload[:])
 	testing.expect(t, ok)
 	walk: Parsed_Walk = ---
 	walk_start(&walk, &parsed)
@@ -2243,7 +2257,7 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	}
 
 	ack_steps = 0
-	parsed, pok := parse_frames(datagram[:at])
+	parsed, pok := frames_parsed(datagram[:at])
 	testing.expect(t, pok && parsed.ack)
 	log.infof("an ACK frame of %d ranges parsed in %d steps", count + 1, ack_steps)
 	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
@@ -2267,7 +2281,7 @@ ack_frame_of_tiny_ranges_parses_in_a_step_each :: proc(t: ^testing.T) {
 	}
 
 	ack_drop_fixture(t, c, pns[:], largest + 1)
-	parsed, pok = parse_frames(datagram[:at], &c.model, int(Space.Application))
+	parsed, pok = frames_parsed(datagram[:at], &c.model, int(Space.Application))
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, CONNECTION_PACKETS)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{largest, largest})
@@ -2313,7 +2327,7 @@ ack_frames_of_one_packet_place_a_bounded_number_of_runs :: proc(t: ^testing.T) {
 	defer delete(datagram)
 	at, frames := ack_frames_between_runs(datagram)
 	ack_steps = 0
-	parsed, pok := parse_frames(datagram[:at])
+	parsed, pok := frames_parsed(datagram[:at])
 	testing.expect(t, pok && parsed.ack)
 	log.infof("%d ACK frames parsed in %d steps", frames + 1, ack_steps)
 	testing.expect_value(t, parsed.ack_placed, ACK_RANGES)
@@ -2347,7 +2361,7 @@ ack_frames_of_one_packet_keep_every_run_that_holds_a_packet :: proc(t: ^testing.
 	datagram := make([]u8, K_MAX_DATAGRAM)
 	defer delete(datagram)
 	at, frames := ack_frames_between_runs(datagram)
-	parsed, pok := parse_frames(datagram[:at], &c.model, int(Space.Application))
+	parsed, pok := frames_parsed(datagram[:at], &c.model, int(Space.Application))
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, frames, 11341)
 	testing.expect_value(t, parsed.ack_n, ACK_RANGES)
@@ -2374,7 +2388,7 @@ ack_ecn_counts_of_a_lower_frame_are_kept :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 	}
 
-	parsed, pok := parse_frames(payload[:n])
+	parsed, pok := frames_parsed(payload[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_largest, u64(20))
 	testing.expect(t, parsed.ack_ecn)

@@ -463,7 +463,7 @@ early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.
 	plain: [CONNECTION_MAX_DATAGRAM]u8
 	pn, pe := payload_open(plain[:], packet[:hn], packet[hn:n], &c.hs.one_rtt_write, u64(fields.packet_number))
 	testing.expect_value(t, pe, .None)
-	parsed, ok := parse_frames(plain[:pn])
+	parsed, ok := frames_parsed(plain[:pn])
 	testing.expect(t, ok)
 	testing.expect_value(t, parsed.path_n, 1)
 	testing.expect(t, parsed.paths[0].response)
@@ -530,21 +530,21 @@ early_ack_valid_sees_a_rejected_0rtt_run_the_parse_gave_up :: proc(t: ^testing.T
 	refuse := early_refused(c)
 	testing.expect_value(t, refuse, [2]u64{0, 5})
 
-	held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	held, ok := frames_parsed(payload[:at], &c.model, int(Space.Application), refuse)
 	testing.expect(t, ok)
 	testing.expect_value(t, held.ack_n, 1)
 	testing.expect(t, held.ack_refused)
 	testing.expect(t, !early_ack_valid(c, held))
 
-	plain, pok := parse_frames(payload[:at])
+	plain, pok := frames_parsed(payload[:at])
 	testing.expect(t, pok)
 	testing.expect_value(t, plain.ack_n, 2)
 	testing.expect(t, !early_ack_valid(c, plain))
 
 	at = ack_frame_put(payload[:], 0, [][2]u64{{10, 12}})
-	held, ok = parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+	held, ok = frames_parsed(payload[:at], &c.model, int(Space.Application), refuse)
 	testing.expect(t, ok && early_ack_valid(c, held))
-	plain, pok = parse_frames(payload[:at])
+	plain, pok = frames_parsed(payload[:at])
 	testing.expect(t, pok && early_ack_valid(c, plain))
 }
 
@@ -573,10 +573,10 @@ early_ack_valid_bounds_of_the_rejected_numbers :: proc(t: ^testing.T) {
 	for item in cases {
 		payload: [64]u8
 		at := ack_frame_put(payload[:], 0, [][2]u64{{14, 14}, item.run})
-		held, ok := parse_frames(payload[:at], &c.model, int(Space.Application), refuse)
+		held, ok := frames_parsed(payload[:at], &c.model, int(Space.Application), refuse)
 		testing.expect(t, ok)
 		testing.expectf(t, early_ack_valid(c, held) == item.valid, "%v with the packets held", item.run)
-		plain, pok := parse_frames(payload[:at])
+		plain, pok := frames_parsed(payload[:at])
 		testing.expect(t, pok)
 		testing.expectf(t, early_ack_valid(c, plain) == item.valid, "%v without", item.run)
 	}

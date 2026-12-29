@@ -1409,7 +1409,7 @@ ack_frames_spend_placements :: proc(dst: []u8, at: int, pn: u64) -> int {
 }
 
 ack_parse :: proc(c: ^Connection, payload: []u8) -> (Parsed, bool) {
-	return parse_frames(payload, &c.model, int(Space.Application))
+	return frames_parsed(payload, &c.model, int(Space.Application))
 }
 
 ack_later_events :: proc(t: ^testing.T, c: ^Connection, now: i64, next: u64) -> int {
@@ -1503,7 +1503,7 @@ ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
 	at := ack_frame_put(payload[:], 0, ranges[:], 3)
 	at = ack_frames_spend_placements(payload[:], at, 228)
 	at = ack_frame_put(payload[:], at, [][2]u64{{300, 300}}, 7)
-	parsed, ok := parse_frames(payload[:at])
+	parsed, ok := frames_parsed(payload[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{300, 300})
 	testing.expect_value(t, parsed.ack_largest, u64(300))
@@ -1551,7 +1551,7 @@ ack_work_octet_bound :: proc(octets: int) -> int {
 
 ack_work_of :: proc(t: ^testing.T, c: ^Connection, datagram: []u8) -> (steps, parse: int) {
 	ack_steps = 0
-	parsed, ok := parse_frames(datagram, &c.model, int(Space.Application))
+	parsed, ok := frames_parsed(datagram, &c.model, int(Space.Application))
 	testing.expect(t, ok && parsed.ack)
 	parse = ack_steps
 	e := take_ack(c, 2000, .One_RTT, .Application, &parsed)

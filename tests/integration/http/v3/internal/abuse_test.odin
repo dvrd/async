@@ -2181,7 +2181,8 @@ h3_refusal_allocates_nothing :: proc(t: ^testing.T) {
 	plain: [64]u8
 	pn, oe := quic.initial_payload_open(plain[:], reply[:header_end], reply[header_end:n], &pair.server, 0)
 	testing.expect_value(t, oe, quic.Protection_Error.None)
-	parsed, parsed_ok := quic.parse_frames(plain[:pn])
+	parsed: quic.Parsed
+	parsed_ok := quic.parse_frames(&parsed, plain[:pn])
 	testing.expect(t, parsed_ok && parsed.close && !parsed.close_application)
 	testing.expect_value(t, parsed.close_error, u64(0x02))
 

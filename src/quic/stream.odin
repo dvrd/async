@@ -3368,50 +3368,54 @@ frame_traits :: proc(kind: u8) -> Frame_Traits {
 }
 
 Parsed :: struct {
+	using head:   Parsed_Head,
+	new_ids:      [16]CID_Frame,
+	retire_ids:   [16]u64,
+	paths:        [16]Path_Frame,
+	streams:      [32]Stream_Frame,
+	credits:      [32]Credit_Frame,
+	cryptos:      [32]Crypto_Frame,
+	resets:       [32]Reset_Frame,
+	stops:        [32]Stop_Frame,
+	data_blocked: [32]u64,
+	ack_ranges:   [ACK_RANGES][2]u64,
+}
+
+Parsed_Head :: struct {
 	payload:                                       []u8,
 	rest:                                          [Parsed_List]int,
-	new_token:                                     bool,
-	new_ids:                                       [16]CID_Frame,
 	new_id_n:                                      int,
-	retire_ids:                                    [16]u64,
 	retire_id_n:                                   int,
-	paths:                                         [16]Path_Frame,
 	path_n:                                        int,
-	streams:                                       [32]Stream_Frame,
 	stream_n:                                      int,
-	credits:                                       [32]Credit_Frame,
 	credit_n:                                      int,
-	cryptos:                                       [32]Crypto_Frame,
 	crypto_n:                                      int,
-	resets:                                        [32]Reset_Frame,
 	reset_n:                                       int,
-	stops:                                         [32]Stop_Frame,
 	stop_n:                                        int,
-	data_blocked:                                  [32]u64,
 	data_blocked_n:                                int,
-	data_blocked_frame:                            bool,
-	traits:                                        Frame_Traits,
-	ack:                                           bool,
-	ack_ecn:                                       bool,
 	ecn_counts:                                    ECN_Counts,
 	ack_largest:                                   u64,
 	ack_delay:                                     u64,
-	ack_ranges:                                    [ACK_RANGES][2]u64,
 	ack_n:                                         int,
 	ack_held:                                      ^Recovery,
 	ack_space:                                     int,
 	ack_below:                                     int,
 	ack_refuse:                                    [2]u64,
-	ack_refused:                                   bool,
 	ack_placed:                                    int,
-	max_streams_bidi, max_streams_uni:             bool,
 	max_streams_bidi_value, max_streams_uni_value: u64,
+	max_data_v:                                    u64,
+	close_error:                                   u64,
+	traits:                                        Frame_Traits,
+	new_token:                                     bool,
+	data_blocked_frame:                            bool,
+	ack:                                           bool,
+	ack_ecn:                                       bool,
+	ack_refused:                                   bool,
+	max_streams_bidi, max_streams_uni:             bool,
 	crypto:                                        bool,
 	max_data:                                      bool,
-	max_data_v:                                    u64,
 	close:                                         bool,
 	close_application:                             bool,
-	close_error:                                   u64,
 	handshake_done:                                bool,
 	datagram:                                      bool,
 }
@@ -3785,22 +3789,15 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 }
 
 parse_frames :: proc(
+	parsed: ^Parsed,
 	src: []u8,
 	held: ^Recovery = nil,
 	space := 0,
 	refuse: [2]u64 = {},
-) -> (
-	parsed: Parsed,
-	ok: bool,
-) {
-	parsed.ack_held = held
-	parsed.ack_space = space
-	parsed.ack_refuse = refuse
-	if !parse_frames_into(&parsed, src) {
-		return { datagram = parsed.datagram }, false
-	}
+) -> bool {
+	parsed.head = { ack_held = held, ack_space = space, ack_refuse = refuse }
 
-	return parsed, true
+	return parse_frames_into(parsed, src)
 }
 
 parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) = nil) -> bool {
@@ -3815,7 +3812,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 		kind := src[at]
 
 		if kind == 0x00 {
-			at += 1
+			at = padding_end(src, at)
 			continue
 		}
 
@@ -4203,6 +4200,21 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 	return true
 }
 
+padding_end :: proc(src: []u8, from: int) -> int {
+	WORD :: size_of(u64)
+	at := from
+
+	for at + WORD <= len(src) && intrinsics.unaligned_load(cast(^u64)&src[at]) == 0 {
+		at += WORD
+	}
+
+	for at < len(src) && src[at] == 0 {
+		at += 1
+	}
+
+	return at
+}
+
 when ODIN_TEST {
 	@(thread_local)
 	frame_steps: int
@@ -4236,7 +4248,7 @@ walk_next :: proc(walk: ^Parsed_Walk, list: Parsed_List) -> bool {
 	spare := &walk.spare
 
 	if walk.chunk != spare {
-		spare^ = {}
+		spare.head = {}
 	}
 
 	parsed_lists_clear(spare)
