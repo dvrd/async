@@ -259,6 +259,10 @@ A browser asks for a page and its 30 files in one packet. When thousands of clie
 
 When all TLS records are held and too many connections wait for one, the server refuses a record to the next. An HTTP/2 connection that needed it for an answer then said nothing and stayed open for 5 s. The connection now ends at once, and the client can come back. Every release since v0.14.0 has this. **Hosts check:** nothing in code.
 
+### A closing HTTP/2 connection still sends its answers
+
+A server that shuts an HTTP/2 connection down sends a GOAWAY and then a PING, to learn when the client has seen it. It lets at most eight of its PINGs and SETTINGS wait for an answer, and each request it resets uses one too. When all eight were waiting, the connection sent no answer and no reset until its client answered one of them: a round trip with most clients, up to 10 s with one that never answers. It sends them now. The same happened without a shutdown when the server reset a request between the two halves of its trailers. Every release so far has this. **Hosts check:** nothing in code.
+
 ### A client that reads no answer holds one TLS record, not six
 
 A TLS connection takes its records from the pool as a unit of six, 100 KB. It kept all six while it waited for its client to read. 638 clients that asked for a streamed answer and did not read it held every record of a 1 GiB server with four workers, and no other client was served over HTTP/1.1. The rule that closes the slowest holders spared them: it divided everything a connection had moved by the time it had waited, and what the system's own buffers took at the start counted as progress for minutes.

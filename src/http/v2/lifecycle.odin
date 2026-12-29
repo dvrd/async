@@ -666,6 +666,11 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		if error != HTTP2_Error.Limit_Exceeded {
 			return { work_used = 1, error = error }
 		}
+
+		if life.mandatory_hold {
+			lifecycle_unhold(s, runtime)
+			return { work_used = 1, status = .Yield }
+		}
 	}
 
 	if reset.accepted && !reset.event_queued {
@@ -731,11 +736,10 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	}
 
 	if info.grace && !reset.barrier_queued {
-		released := u32(life.mandatory_hold)
-		lifecycle_unhold(s, runtime)
+		assert(!life.mandatory_hold)
 
 		if lifecycle_barrier_after(s, life.close_wire_watermark) != nil {
-			return { work_used = released, status = .Backpressure, reason = .Control }
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		reset.barrier_queued = true
@@ -1337,6 +1341,13 @@ lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	return control_enqueue_state(s, { kind = .Goaway, length = 8 }, payload[:])
 }
 
+lifecycle_shutdown_unhold :: proc(s: ^Connection_State) {
+	if s._lifecycle.shutdown_hold {
+		s._lifecycle.shutdown_hold = false
+		control_mandatory_release(s)
+	}
+}
+
 lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 	state := &s._lifecycle
 	shutdown := &state.shutdown
@@ -1350,11 +1361,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 				return { status = .Backpressure, reason = .Control }
 			}
 
-			if state.shutdown_hold {
-				state.shutdown_hold = false
-				control_mandatory_release(s)
-			}
-
+			lifecycle_shutdown_unhold(s)
 			shutdown.last_stream_id = cutoff
 			shutdown.initial_wire_watermark = s._output._group
 			shutdown.final_wire_watermark = s._output._group
@@ -1373,16 +1380,16 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 		return { work_used = 1, status = .Yield }
 	case .Barrier:
 		if error := lifecycle_barrier(s); error != nil {
+			if state.shutdown_hold {
+				lifecycle_shutdown_unhold(s)
+				return { work_used = 1, status = .Yield }
+			}
+
 			return { status = .Backpressure, reason = .Control }
 		}
 
 		shutdown.phase = .Final
-
-		if state.shutdown_hold {
-			state.shutdown_hold = false
-			control_mandatory_release(s)
-		}
-
+		lifecycle_shutdown_unhold(s)
 		return { work_used = 1, status = .Yield }
 	case .Final:
 		if !control_checkpoint_after(s, shutdown.initial_wire_watermark) {
@@ -1475,10 +1482,7 @@ connection_abort :: proc(c: ^Connection, cause: Error = HTTP2_Error.Closed) -> E
 	state.abort_cause = cause
 	state.shutdown.phase = .Aborted
 
-	if state.shutdown_hold {
-		state.shutdown_hold = false
-		control_mandatory_release(s)
-	}
+	lifecycle_shutdown_unhold(s)
 
 	state.cursor_id = 0
 	state.sweep_quiescent = false
@@ -1640,12 +1644,16 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		step := lifecycle_shutdown_step(s)
 
-		if step.work_used > 0 || step.status == .Backpressure || step.error != nil {
+		if step.work_used > 0 || step.error != nil {
 			result.work_used += step.work_used
 			result.status = step.status
 			result.reason = step.reason
 			result.error, result.scope = step.error, step.scope
 			return result
+		}
+
+		if step.status == .Backpressure {
+			waits = step.reason
 		}
 
 		handle: Stream_Handle

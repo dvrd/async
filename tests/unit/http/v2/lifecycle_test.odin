@@ -3164,6 +3164,115 @@ h2_a_released_hold_is_work :: proc(t: ^testing.T) {
 	testing.expect(t, !connection_frame_refused(&c), "frames are taken again")
 }
 
+barrier_connection_owed :: proc(t: ^testing.T, c: ^Connection, recorder: ^Event_Recorder, requests: int) -> ([4]Stream_Handle, Ping_Token) {
+	handles := barrier_connection(t, c, recorder, requests, 1)
+	owed, ping := connection_submit_ping(c)
+	assert(ping == nil)
+	capture: Test_Receive_Capture
+	_ = test_receive_output(c, &capture)
+	return handles, owed
+}
+
+barrier_answer :: proc(t: ^testing.T, c: ^Connection, stream: Stream_Handle, capture: ^Test_Receive_Capture, loc := #caller_location) {
+	testing.expect(t, !connection_frame_refused(c), "frames are taken while the client owes its acknowledgements", loc = loc)
+	fields := [1]hpack.Field{{":status", "200", false}}
+	testing.expect_value(t, connection_send_headers(c, stream, fields[:], true), nil, loc = loc)
+	capture.output_n = 0
+	_ = test_receive_output(c, capture)
+	testing.expect_value(t, test_lifecycle_frames(capture, 1, stream.stream_id), 1, loc = loc)
+}
+
+@(test)
+h2_a_shutdown_that_waits_for_a_barrier_slot_holds_nothing_back :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles, owed := barrier_connection_owed(t, &c, &recorder, 2)
+	defer barrier_connection_end(&c, &recorder)
+	submission := &c._state._output._submission
+	assert(connection_shutdown_begin(&c) == nil)
+	testing.expect(t, connection_frame_refused(&c), "the GOAWAY goes first")
+	released := u32(0)
+
+	for submission._mandatory_holds > 0 && released < 8 {
+		result := connection_lifecycle(&c, 1)
+		testing.expect_value(t, result.work_used, u32(1))
+		released += 1
+	}
+
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, submission._mandatory_holds, 0)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 7), 1)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 6), 0)
+	waiting := connection_lifecycle(&c, 64)
+	testing.expect_value(t, waiting.status, Status.Backpressure)
+	testing.expect_value(t, waiting.reason, Backpressure_Reason.Control)
+	testing.expect_value(t, waiting.work_used, u32(0))
+	barrier_answer(t, &c, handles[0], &capture)
+
+	assert(connection_reset(&c, handles[1], .Cancel) == nil)
+	for _ in 0 ..< 8 do _ = connection_lifecycle(&c, 64)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, handles[1].stream_id), 1)
+
+	stats, _ := connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Barrier)
+	assert(test_ping_ack(t, &c, owed.opaque) == 1)
+	for _ in 0 ..< 8 do _ = connection_lifecycle(&c, 64)
+	stats, _ = connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Final)
+}
+
+@(test)
+h2_an_abort_ends_the_hold_of_a_shutdown :: proc(t: ^testing.T) {
+	c: Connection
+	recorder: Event_Recorder
+	_ = barrier_connection(t, &c, &recorder, 0, 1)
+	defer barrier_connection_end(&c, &recorder)
+	assert(connection_shutdown_begin(&c) == nil)
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 1)
+	assert(connection_abort(&c) == nil)
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
+}
+
+@(test)
+h2_an_upload_reset_halfway_holds_no_answer_back :: proc(t: ^testing.T) {
+	for part in Upload_Part do upload_reset_halfway(t, part)
+}
+
+Upload_Part :: enum {
+	Half_A_Frame,
+	Half_A_Trailer_Block,
+}
+
+upload_reset_halfway :: proc(t: ^testing.T, part: Upload_Part) {
+	c: Connection
+	recorder: Event_Recorder
+	capture: Test_Receive_Capture
+	handles, _ := barrier_connection_owed(t, &c, &recorder, 2)
+	defer barrier_connection_end(&c, &recorder)
+	wire: Test_Receive_Wire
+	body: [100]u8
+
+	switch part {
+	case .Half_A_Frame:
+		test_receive_frame(&wire, 0, 0, handles[0].stream_id, body[:])
+		wire.n -= 50
+	case .Half_A_Trailer_Block:
+		test_receive_frame(&wire, 1, FLAG_END_STREAM, handles[0].stream_id, {0, 1, 'x', 1, 'y'})
+	}
+
+	fed := connection_feed(&c, wire.bytes[:wire.n], 1000)
+	assert(fed.error == nil && fed.consumed == wire.n)
+
+	assert(connection_reset(&c, handles[0], .Cancel) == nil)
+	for _ in 0 ..< 8 do _ = connection_lifecycle(&c, 64)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, handles[0].stream_id), 1)
+	testing.expectf(t, c._state._output._submission._mandatory_holds == 0, "%v: a hold is left", part)
+	barrier_answer(t, &c, handles[1], &capture)
+}
+
 @(test)
 h2_a_faulty_frame_waits_for_room_for_its_reset :: proc(t: ^testing.T) {
 	c: Connection
@@ -3342,7 +3451,7 @@ round_body :: proc(p: ^Round_Peer, at: int, end: bool) {
 }
 
 round_step :: proc(p: ^Round_Peer) {
-	switch round_pick(p, 14) {
+	switch round_pick(p, 15) {
 	case 0, 1, 2:
 		p.last_id += 2 if p.last_id > 0 else 1
 		flags := FLAG_END_HEADERS | (FLAG_END_STREAM if round_pick(p, 2) == 0 else 0)
@@ -3381,6 +3490,8 @@ round_step :: proc(p: ^Round_Peer) {
 		if len(p.bodies) > 0 {
 			round_body(p, round_pick(p, len(p.bodies)), round_pick(p, 3) == 0)
 		}
+	case 14:
+		if round_pick(p, 8) == 0 do _ = connection_shutdown_begin(&p.c, barrier = round_pick(p, 4) > 0)
 	}
 }
 
@@ -3469,14 +3580,17 @@ round_script :: proc(t: ^testing.T, p: ^Round_Peer, script: int) -> bool {
 	}
 
 	s := p.c._state
+	phase := s._lifecycle.shutdown.phase
 	return testing.expectf(
 		t,
-		!p.failed && s._streams._occupied == 0 && s._lifecycle.pending_commands == 0 && s._output._submission._mandatory_holds == 0,
-		"script %d: %d streams, %d commands and %d holds are left once the peer has read and acknowledged everything",
+		!p.failed && s._streams._occupied == 0 && s._lifecycle.pending_commands == 0 &&
+		s._output._submission._mandatory_holds == 0 && (phase == .None || phase == .Complete),
+		"script %d: %d streams, %d commands, %d holds and the shutdown at %v are left once the peer has read and acknowledged everything",
 		script,
 		s._streams._occupied,
 		s._lifecycle.pending_commands,
 		s._output._submission._mandatory_holds,
+		phase,
 	)
 }
 

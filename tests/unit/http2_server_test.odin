@@ -2979,7 +2979,7 @@ h2_one_written :: proc(engine: ^http2.Connection) {
 	}
 }
 
-h2_one_reset_without_barrier :: proc(o: ^H2_One) {
+h2_one_no_barrier_left :: proc(o: ^H2_One) {
 	engine := &o.s._driver.engine
 	for {
 		if _, error := http2.connection_submit_ping(engine); error != nil do break
@@ -2988,7 +2988,11 @@ h2_one_reset_without_barrier :: proc(o: ^H2_One) {
 		if _, error := http2.connection_submit_settings(engine, nil); error != nil do break
 	}
 	h2_one_written(engine)
-	assert(http2.connection_reset(engine, o.st.handle, .Cancel) == nil)
+}
+
+h2_one_reset_without_barrier :: proc(o: ^H2_One) {
+	h2_one_no_barrier_left(o)
+	assert(http2.connection_reset(&o.s._driver.engine, o.st.handle, .Cancel) == nil)
 }
 
 @(test)
@@ -2998,16 +3002,11 @@ h2_driver_engine_moves_when_it_takes_frames_again :: proc(t: ^testing.T) {
 	h2_one_init(&o, block[:], true)
 	defer h2_one_destroy(&o)
 	d := &o.s._driver
-	h2_one_reset_without_barrier(&o)
-	life := &http2.receive_runtime(d.engine._state, o.st.handle)._lifecycle
-
-	for _ in 0 ..< 32 {
-		if life.reset.event_queued && life.receipts_done do break
-		_ = http2.connection_lifecycle(&d.engine, 1)
-		h2_one_written(&d.engine)
-	}
-
-	testing.expect(t, life.mandatory_hold && h2_driver_refuses(d), "only the hold is left")
+	h2_one_no_barrier_left(&o)
+	assert(http2.connection_shutdown_begin(&d.engine) == nil)
+	testing.expect(t, h2_driver_engine(d), "the GOAWAY")
+	h2_one_written(&d.engine)
+	testing.expect(t, h2_driver_refuses(d), "only the hold is left")
 	testing.expect(t, h2_driver_engine(d), "another pass, the engine takes frames again")
 	testing.expect(t, !h2_driver_refuses(d))
 	testing.expect(t, !h2_driver_engine(d), "nothing is left to do")
