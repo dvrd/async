@@ -26,8 +26,6 @@ STREAM_ACTIVE_WORDS :: (K_MAX_STREAMS + 63) / 64
 K_MAX_DATAGRAM :: 65527
 K_RECV_WINDOW :: 64
 
-LINUX_PEER_UNSUPPORTED :: true
-
 Recovery_Error :: enum {
 	None,
 	Invalid_State,
@@ -78,8 +76,6 @@ Recovery_Packet :: struct {
 	number:         u64,
 	sent_at:        i64,
 	sent_bytes:     int,
-	stream_slot:    int,
-	stream_bytes:   int,
 	acked_after_at: i64,
 	path:           u32,
 	ecn_mark:       u8,
@@ -87,7 +83,6 @@ Recovery_Packet :: struct {
 	ack_eliciting:  bool,
 	in_flight:      bool,
 	zero_rtt:       bool,
-	retires_reset:  bool,
 	acked_after:    bool,
 	mtu_probe:      bool,
 	off_network:    bool,
@@ -110,8 +105,6 @@ Recovery_Stream :: struct {
 	recv:                         Recovery_Recv_State,
 	fin_sent, fin_acked:          bool,
 	recv_fin:                     bool,
-	externally_owned:             bool,
-	packets:                      u8,
 }
 
 Recovery_Space_State :: struct {
@@ -185,7 +178,6 @@ Recovery :: struct {
 	recovery_start:           i64,
 	recovery_first:           [3]u64,
 	app_limited:              bool,
-	flow_limited:             bool,
 	max_data:                 u64,
 	data_sent:                u64,
 	recv_max_data:            u64,
@@ -196,8 +188,6 @@ Recovery :: struct {
 	max_stream_data_send:     u64,
 	max_stream_data_recv:     u64,
 	max_uni_stream_data_recv: u64,
-	next_send_stream:         u64,
-	next_recv_stream:         u64,
 	path:                     u32,
 	has_path:                 bool,
 	address_validated:        bool,
@@ -241,27 +231,24 @@ Recovery_Emit :: struct {
 	zero_rtt:            bool,
 	more_data:           bool,
 	ping:                bool,
-	padding:             bool,
 	attach_ack:          bool,
 	ack_largest:         u64,
 	ack_smallest:        u64,
 	ack_delay:           i64,
-	ack_ecn:             bool,
-	ack_ecn_ce:          u64,
-	stream:              bool,
-	stream_id:           u64,
-	stream_len:          int,
-	fin:                 bool,
-	reset:               bool,
-	reset_final:         u64,
-	stop_sending:        bool,
 	urgent:              bool,
-	caller_writes:       bool,
-	max_data:            bool,
-	max_data_value:      u64,
 	connection_close:    bool,
 	handshake_confirmed: bool,
 	mtu_probe:           bool,
+}
+
+Recovery_Arrival :: struct {
+	space:               Space,
+	number:              u64,
+	bytes:               int,
+	path:                u32,
+	eliciting:           bool,
+	handshake_confirmed: bool,
+	connection_close:    bool,
 }
 
 Recovery_Timer_Kind :: enum u8 {
@@ -322,9 +309,9 @@ recovery_init :: proc(
 		}
 	}
 
-	for &p in initial_packets {p = {}; p.stream_slot = -1}
-	for &p in handshake_packets {p = {}; p.stream_slot = -1}
-	for &p in application_packets {p = {}; p.stream_slot = -1}
+	for &p in initial_packets {p = {}}
+	for &p in handshake_packets {p = {}}
+	for &p in application_packets {p = {}}
 	for &s in streams {s = {}}
 	cwnd := initial_window(max_datagram_size)
 
@@ -346,8 +333,6 @@ recovery_init :: proc(
 		congestion_window = cwnd,
 		pacer_tokens      = cwnd,
 		pacer_at          = -1,
-		next_send_stream  = 0 if role == .Client else 1,
-		next_recv_stream  = 1 if role == .Client else 0,
 	}
 
 	m.peer_ack_delay_exponent = K_ACK_DELAY_EXPONENT
@@ -457,7 +442,7 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 		for p in m.packets[space] {
 			if p.active {
 				live += 1
-				if p.sent_bytes < 0 || p.stream_bytes < 0 || p.stream_slot < -1 {
+				if p.sent_bytes < 0 {
 					return false
 				}
 			}
@@ -515,55 +500,6 @@ initial_handshake_pto :: proc() -> i64 {
 	}
 
 	return K_INITIAL_RTT + varied
-}
-
-persistent_congestion_example :: proc() -> (period, duration: int, persistent: bool) {
-	period = 8 - 1
-	duration = 2 * K_PERSISTENT_CONGESTION_THRESHOLD
-	persistent = period > duration
-	return
-}
-
-recovery_self_check :: proc() -> bool {
-	n, trunc, err := pn_wire_length(0xac5c02, true, 0xabe8b3)
-
-	if err != .None || n != 2 || trunc != 0x5c02 {
-		return false
-	}
-
-	n, trunc, err = pn_wire_length(0xace8fe, true, 0xabe8b3)
-	if err != .None || n != 3 || trunc != 0xace8fe {
-		return false
-	}
-
-	full, ok := pn_decode(true, 0xa82f30ea, 0x9b32, 16)
-
-	if !ok || full != 0xa82f9b32 {
-		return false
-	}
-
-	if initial_window(1200) != 12000 { return false }
-	if minimum_window(1200) != 2400 { return false }
-	if initial_window(2000) != 14720 { return false }
-
-	period, duration, persistent := persistent_congestion_example()
-
-	if period != 7 || duration != 6 || !persistent || initial_handshake_pto() != 999 * MICROS {
-		return false
-	}
-
-	return(
-		K_PACKET_THRESHOLD == 3 &&
-		K_MAX_ACK_DELAY == 25 * MICROS &&
-		K_ANTI_AMPLIFICATION == 3 &&
-		LINUX_PEER_UNSUPPORTED \
-	)
-}
-
-darwin_vs_linux_gate :: proc() -> (peer_compared, harness_ok: bool) {
-	peer_compared = false
-	harness_ok = recovery_self_check()
-	return
 }
 
 recovery_migrate_path :: proc(m: ^Recovery, now: i64) {

@@ -192,7 +192,6 @@ pmtu_test_probe_in_flight :: proc(c: ^Connection, packets: []Recovery_Packet, si
 		in_flight     = true,
 		ack_eliciting = true,
 		sent_bytes    = size,
-		stream_slot   = -1,
 	}
 	c.model.packet_active[2] = 1
 	c.model.bytes_in_flight = size

@@ -1209,10 +1209,6 @@ floor_address :: proc(c: ^Connection) {
 
 floor_clear :: proc(c: ^Connection) {
 	c.floor = {}
-
-	for &p in c.floor.app_pkts {
-		p.stream_slot = -1
-	}
 }
 
 flight_packets_take :: proc(m: ^Recovery) -> bool {
@@ -1302,10 +1298,6 @@ flight_adopt :: proc(c: ^Connection, flight: ^Connection_Flight) {
 	assert(c.tx_order_n <= FLOOR_ORDER)
 
 	copy(flight.app_pkts[:], c.floor.app_pkts[:])
-	for &p in flight.app_pkts[FLOOR_PACKETS:] {
-		p.stream_slot = -1
-	}
-
 	copy(flight.tx[:], c.floor.tx[:c.tx_end])
 	copy(flight.tx_order_pn[:], c.floor.tx_order_pn[:c.tx_order_n])
 	copy(flight.tx_order_slot[:], c.floor.tx_order_slot[:c.tx_order_n])
@@ -1505,7 +1497,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			pn := c.model.spaces[2].next_send
-			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 			if e != .None {
 				return amount, e, true
@@ -1564,7 +1556,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			pn := c.model.spaces[2].next_send
-			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 			if e != .None {
 				return amount, e, true
@@ -1705,7 +1697,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		pn := c.model.spaces[2].next_send
-		amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+		amount, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 		if e != .None {
 			return amount, e, true
@@ -1877,7 +1869,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	at += 1
 	copy(frame[at:at + 8], c.path_responses.items[0].token[:])
 	at += 8
-	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if e == .None {
 		path_response_drop(&c.path_responses, 0)
@@ -1989,7 +1981,7 @@ send_connection_limits :: proc(
 	}
 
 	pn := c.model.spaces[2].next_send
-	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if e != .None {
 		return n, e, true

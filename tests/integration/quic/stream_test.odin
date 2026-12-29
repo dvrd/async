@@ -2458,7 +2458,7 @@ conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^te
 		testing.expect_value(t, quic.recovery_find_packet(&c.model, APP, number), slot)
 	}
 	for held_packet in c.floor.app_pkts {
-		testing.expect(t, !held_packet.active && held_packet.stream_slot == -1)
+		testing.expect(t, !held_packet.active)
 	}
 	settle(t, p)
 	got: [2000]u8

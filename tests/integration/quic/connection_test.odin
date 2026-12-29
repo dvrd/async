@@ -1338,7 +1338,29 @@ adopted_client_key_update_waits_for_handshake_done :: proc(t: ^testing.T) {
 }
 
 @(test)
-conn_tiny_independent_ack_needs_no_shadow_padding :: proc(t: ^testing.T) {
+packets_are_only_as_long_as_their_frames_or_a_reset :: proc(t: ^testing.T) {
+	for zero_client_cid in ([]bool{false, true}) {
+		p := open_pair(t, wide_limits(), false, zero_client_cid = zero_client_cid)
+		defer close_pair(p)
+		settle(t, p)
+
+		for c in ([]^quic.Connection{p.client, p.server}) {
+			sp := c.model.spaces[int(quic.Space.Application)]
+			pn_len, _, numbered := quic.pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
+			testing.expect_value(t, numbered, quic.Recovery_Error.None)
+			reset := quic.RESET_MARGIN + c.local_cid_len
+			ping := 1 + c.peer_cid_len + pn_len + quic.PACKET_PLAIN_LEAST + 16
+			testing.expect_value(t, quic.queue_ping(c), quic.Connection_Error.None)
+			n, e := post(p, c, {})
+			testing.expect_value(t, e, quic.Connection_Error.None)
+			testing.expectf(t, n == max(reset, ping), "%d octets, not %d", n, max(reset, ping))
+			settle(t, p)
+		}
+	}
+}
+
+@(test)
+conn_accepts_the_shortest_ack_another_implementation_sends :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -2301,7 +2323,6 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	p.client.flight.app_pkts[0] = {
 		active      = true,
 		number      = 0,
-		stream_slot = -1,
 	}
 	testing.expect(t, quic.record_tx(p.client, {pn = 0, id = 0, n = 4, fin = true}))
 

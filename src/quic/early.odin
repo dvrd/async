@@ -344,15 +344,9 @@ early_seal_and_emit :: proc(
 
 	req := request
 	req.bytes = total
-	written, err := recovery_emit(&c.model, now, dst, req)
 
-	if err != .None {
+	if err := recovery_emit(&c.model, now, req); err != .None {
 		return 0, map_recovery(err)
-	}
-
-	if written != total {
-		fail(c, "size")
-		return 0, .Protocol
 	}
 
 	plain := scratch_take()
@@ -548,48 +542,9 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	req := shadow_from_parsed(parsed)
-	req.stream = false
-	req.reset = false
-	req.stop_sending = false
-	req.max_data = false
-	req.attach_ack = false
-	req.ping =
-		parsed.ping ||
-		parsed.control_eliciting ||
-		parsed.stream ||
-		parsed.reset ||
-		parsed.stop ||
-		parsed.max_data ||
-		parsed.max_stream_data ||
-		parsed.max_streams_bidi ||
-		parsed.max_streams_uni
-	shadow := scratch_take()
+	arrival := packet_arrival(c, path, .Application, full, size, &parsed)
 
-	if shadow == nil {
-		return .Capacity
-	}
-
-	defer scratch_give(shadow)
-	if !shadow_packet(
-		c,
-		shadow[:size],
-		.Application,
-		fields.packet_number_length,
-		u64(fields.packet_number),
-		req,
-		0,
-	) {
-		return .Protocol
-	}
-
-	model_path := path
-
-	if c.migration.enabled {
-		model_path = c.model.path
-	}
-
-	if re := recovery_receive(&c.model, now, model_path, shadow[:size]); re != .None {
+	if re := recovery_receive(&c.model, now, arrival); re != .None {
 		return map_recovery(re)
 	}
 

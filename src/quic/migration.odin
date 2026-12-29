@@ -554,7 +554,6 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				urgent = true,
 			},
 			frame[:at],
-			0,
 		)
 		if e == .None && n > 0 {
 			entry.in_flight = true
@@ -590,7 +589,6 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				urgent = true,
 			},
 			frame[:at],
-			0,
 		)
 		if e == .None && n > 0 {
 			entry.in_flight = true
@@ -1088,7 +1086,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 				urgent = true,
 			},
 			frame[:9],
-			0,
 		)
 		if e == .None && n > 0 {
 			c.force_probe = false

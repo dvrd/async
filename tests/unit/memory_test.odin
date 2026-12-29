@@ -543,8 +543,8 @@ server_memory_plan_sets_a_slot_aside_per_h3_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_memory_plan(required - 1, needs).shortfall_bytes, i64(1))
 }
 
-MEMORY_PIN_LIVE :: 17_648
-MEMORY_PIN_CONNECTION :: 14_792
+MEMORY_PIN_LIVE :: 17_472
+MEMORY_PIN_CONNECTION :: 14_616
 MEMORY_PIN_KEY_SLOT :: 6_656 when ODIN_ARCH == .amd64 else 7_168
 MEMORY_PIN_LEAST_REST :: 11_520_000
 
@@ -563,7 +563,7 @@ memory_pin_shape :: proc(http3: H3_Server_Config) -> Server_Memory_Shape {
 server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testing.T) {
 	testing.expect_value(t, size_of(http3.Live), MEMORY_PIN_LIVE)
 	testing.expect_value(t, size_of(quic.Connection), MEMORY_PIN_CONNECTION)
-	testing.expect_value(t, size_of(quic.Connection_Flight), 19_968)
+	testing.expect_value(t, size_of(quic.Connection_Flight), 18_944)
 	testing.expect_value(t, size_of(quic.Stream_Page), 2_880)
 	testing.expect_value(t, quic.STREAM_STORE_STRIDE, 1_280)
 	testing.expect_value(t, server_quic_key_slot_bytes(), MEMORY_PIN_KEY_SLOT)
@@ -574,15 +574,15 @@ server_memory_pins_the_sizes_an_h3_connection_is_planned_from :: proc(t: ^testin
 	needs := memory_pin_shape({})
 	testing.expect_value(t, needs.h3_connections, 1000)
 	fixed := server_memory_fixed(needs)
-	testing.expect_value(t, fixed - 1000 * i64(slot), i64(4_500_334))
+	testing.expect_value(t, fixed - 1000 * i64(slot), i64(4_435_822))
 	memory_expect_least_rest(t, needs, MEMORY_PIN_LEAST_REST)
 	plan := server_memory_plan(1 << 30, needs)
 	lendable := int((1 << 30 - fixed) / 100 * SERVER_QUIC_STREAM_SHARE_PERCENT / 1280)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_STREAM].count, lendable)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_FLIGHT].count, 63)
-	testing.expect_value(t, lendable, 98_465)
+	testing.expect_value(t, lendable, 98_489)
 	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_KEY].count, 1000)
-	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, 2_480)
+	testing.expect_value(t, plan.specs[SERVER_POOL_QUIC_PAGE].count, 2_481)
 }
 
 @(test)

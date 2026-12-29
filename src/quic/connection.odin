@@ -27,6 +27,8 @@ CONNECTION_CRYPTO_BYTES :: 2048
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
 CONNECTION_MAX_RECEIVE :: 4096
 CID_CAP :: 20
+PACKET_PLAIN_LEAST :: 4
+RESET_MARGIN :: 22
 CLOSING_FRAME_MAX :: 11
 CLOSING_PACKET_MAX :: 1 + 4 + 2 * (1 + CID_CAP) + 1 + 4 + CLOSING_FRAME_MAX + 16
 
@@ -1584,68 +1586,19 @@ ingest_datagram :: proc(
 	}
 
 	received_before := c.model.path_received
-	model_path := path
-
-	if c.migration.enabled {
-		model_path = c.model.path
-	}
-
-	req := shadow_from_parsed(parsed)
-	req.stream = false
-	req.reset = false
-	req.stop_sending = false
-	req.max_data = false
-	req.attach_ack = false
-	req.ping =
-		req.ping ||
-		parsed.control_eliciting ||
-		parsed.stream ||
-		parsed.reset ||
-		parsed.stop ||
-		parsed.max_data ||
-		parsed.max_stream_data ||
-		parsed.max_streams_bidi ||
-		parsed.max_streams_uni
-	shadow := scratch_take()
-
-	if shadow == nil {
-		return .Capacity
-	}
-
-	defer scratch_give(shadow)
-	if len(datagram) > len(shadow) ||
-	   !shadow_packet(
-			   c,
-			   shadow[:len(datagram)],
-			   space,
-			   fields.packet_number_length,
-			   u64(fields.packet_number),
-			   req,
-			   parsed.stream_off,
-		   ) {
-		fail(c, "shadow")
-		return .Protocol
-	}
-
 	counted = true
-	if err := recovery_receive(&c.model, now, model_path, shadow[:len(datagram)]);
-	   err != .None && err != .Closed {
-		if err == .Discarded {
-			return .None
-		}
+	arrival := packet_arrival(c, path, space, full, len(datagram), &parsed)
+	noted := recovery_receive(&c.model, now, arrival)
 
-		code: u64 = 0xa
-		#partial switch err {
-		case .Flow_Control:
-			code = 0x4 if stream_limit_exceeded(c, &parsed) else 0x3
-		case .Capacity, .Allocation:
-			code = 0x1
-		}
-
-		fail(c, "harness receive", code)
-		return map_recovery(err)
-	} else if err == .Closed {
+	#partial switch noted {
+	case .None:
+	case .Closed:
 		enter_drain(c, now)
+	case .Discarded:
+		return .None
+	case:
+		fail(c, "packet accounting")
+		return map_recovery(noted)
 	}
 
 	if c.migration.enabled && c.migration.receiving != c.migration.active {
@@ -2192,50 +2145,33 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 	return buf, false, .None
 }
 
-stream_limit_exceeded :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
-	beyond :: proc(c: ^Connection, id: u64) -> bool {
-		return id % 2 != u64(c.role) &&
-			id >> 2 >= c.recv_streams[id >> 1 & 1] &&
-			find_buf(c, id) == nil
+packet_arrival :: proc(
+	c: ^Connection,
+	path: u32,
+	space: Space,
+	number: u64,
+	bytes: int,
+	parsed: ^Parsed,
+) -> Recovery_Arrival {
+	return {
+		space = space,
+		number = number,
+		bytes = bytes,
+		path = c.model.path if c.migration.enabled else path,
+		eliciting = parsed.ping ||
+			parsed.crypto ||
+			parsed.handshake_done ||
+			parsed.control_eliciting ||
+			parsed.stream ||
+			parsed.reset ||
+			parsed.stop ||
+			parsed.max_data ||
+			parsed.max_stream_data ||
+			parsed.max_streams_bidi ||
+			parsed.max_streams_uni,
+		handshake_confirmed = parsed.handshake_done,
+		connection_close = parsed.close,
 	}
-
-	streams_walk: Parsed_Walk = ---
-	walk_start(&streams_walk, parsed)
-
-	for f in walk_streams(&streams_walk) {
-		if beyond(c, f.id) {
-			return true
-		}
-	}
-
-	resets_walk: Parsed_Walk = ---
-	walk_start(&resets_walk, parsed)
-
-	for f in walk_resets(&resets_walk) {
-		if beyond(c, f.id) {
-			return true
-		}
-	}
-
-	stops_walk: Parsed_Walk = ---
-	walk_start(&stops_walk, parsed)
-
-	for f in walk_stops(&stops_walk) {
-		if f.id & 2 == 0 && beyond(c, f.id) {
-			return true
-		}
-	}
-
-	credits_walk: Parsed_Walk = ---
-	walk_start(&credits_walk, parsed)
-
-	for f in walk_credits(&credits_walk) {
-		if f.id & 2 == 0 && beyond(c, f.id) {
-			return true
-		}
-	}
-
-	return false
 }
 
 reap :: proc(c: ^Connection) {
@@ -2715,34 +2651,6 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
-	req: Recovery_Emit
-	req.attach_ack = parsed.ack
-	req.ack_largest = parsed.ack_largest
-	req.ack_smallest = parsed.ack_smallest
-	req.ping = parsed.ping || parsed.crypto || parsed.handshake_done
-	req.stream = parsed.stream
-	req.stream_id = parsed.stream_id
-	req.stream_len = len(parsed.stream_data)
-	req.fin = parsed.fin
-	req.reset = parsed.reset
-	if parsed.reset {
-		req.stream_id = parsed.reset_id
-		req.reset_final = parsed.reset_final
-	}
-
-	req.stop_sending = parsed.stop
-	if parsed.stop {
-		req.stream_id = parsed.stop_id
-	}
-
-	req.max_data = parsed.max_data
-	req.max_data_value = parsed.max_data_v
-	req.connection_close = parsed.close
-	req.handshake_confirmed = parsed.handshake_done
-	return req
-}
-
 stream_news :: proc(c: ^Connection, f: Stream_Frame) -> (b: ^Buf, from, end: u64, fresh: bool) {
 	b = find_buf(c, f.id)
 	base := b.recv_base if b != nil else 0
@@ -3152,7 +3060,7 @@ send_crypto :: proc(
 		return 0, .Protocol
 	}
 
-	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, err := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if err != .None {
 		return 0, err
@@ -3201,7 +3109,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 	}
 
 	pn := c.model.spaces[2].next_send
-	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, err := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if err != .None {
 		return 0, err
@@ -3253,7 +3161,7 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: Space) -> (int,
 		return 0, .Protocol
 	}
 
-	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, err := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if err != .None {
 		return 0, err
@@ -3306,7 +3214,7 @@ send_close_with :: proc(
 		return 0, .Protocol
 	}
 
-	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, err := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if err != .None {
 		return 0, err
@@ -3372,7 +3280,7 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_E
 			return 0, .Protocol, true
 		}
 
-		n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+		n, err := seal_and_emit(c, now, dst, req, frame[:at])
 
 		return n, err, true
 	}
@@ -3435,7 +3343,6 @@ seal_and_emit :: proc(
 	dst: []u8,
 	req: Recovery_Emit,
 	content: []u8,
-	stream_off: u64,
 ) -> (
 	int,
 	Connection_Error,
@@ -3455,25 +3362,16 @@ seal_and_emit :: proc(
 		return 0, .Discarded
 	}
 
-	natural, pn_len, trunc, ok := recovery_natural(c, req)
+	sp := &c.model.spaces[int(req.space)]
+	pn_len, trunc, numbered := pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
 
-	if !ok {
-		c.reason = "datagram size"
+	if numbered != .None {
+		c.reason = "packet number"
 		return 0, .Protocol
 	}
 
-	structured := structured_size(req)
-	min_plain := len(content)
-
-	if min_plain < 4 {
-		min_plain = 4
-	}
-
-	if min_plain + 16 < structured {
-		min_plain = structured - 16
-	}
-
-	goal := max(natural, req.bytes)
+	min_plain := max(len(content), PACKET_PLAIN_LEAST)
+	goal := max(req.bytes, recovery_least_bytes(&c.model, req), RESET_MARGIN + c.local_cid_len)
 
 	if req.space == .Application && c.full_size && !req.connection_close && c.max_datagram > goal {
 		goal = c.max_datagram
@@ -3534,7 +3432,7 @@ seal_and_emit :: proc(
 	}
 
 	level := Encryption_Level.Initial
-	full := c.model.spaces[int(req.space)].next_send
+	full := sp.next_send
 
 	if req.space == .Handshake {
 		level = .Handshake
@@ -3544,27 +3442,19 @@ seal_and_emit :: proc(
 
 	sent := req
 	sent.bytes = total
-	sent.caller_writes = true
-	n, err := recovery_emit(&c.model, now, dst, sent)
 
-	if err != .None {
-		c.reason = "harness emit"
-		#partial switch err {case .Congestion_Limited:
-			c.reason = "harness congestion"
-			case .Datagram_Too_Small:
-			c.reason = "harness datagram size"
-			case .Invalid_Input:
-			c.reason = "harness invalid input"
-			case .Protocol:
-			c.reason = "harness protocol"
+	if err := recovery_emit(&c.model, now, sent); err != .None {
+		c.reason = "packet refused"
+		#partial switch err {
+		case .Congestion_Limited:
+			c.reason = "congestion"
+		case .Datagram_Too_Small:
+			c.reason = "datagram size"
+		case .Invalid_Input:
+			c.reason = "invalid packet"
 		}
 
 		return 0, map_recovery(err)
-	}
-
-	if n != total {
-		fail(c, "size")
-		return 0, .Protocol
 	}
 
 	plaintext := content
@@ -3672,7 +3562,6 @@ seal_and_emit :: proc(
 		aead_packet_sealed(c)
 	}
 
-	_ = stream_off
 	return total, .None
 }
 
@@ -3899,7 +3788,6 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 			dst,
 			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
 			frame[:at],
-			0,
 		)
 		if e != .None {
 			return n, e, true
@@ -4146,32 +4034,6 @@ reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 	return oe == .None || oe == .Invalid_Header && fields.reserved_bits != 0
 }
 
-structured_size :: proc(req: Recovery_Emit) -> int {
-	n := 6
-
-	if req.attach_ack {
-		n += 33
-	}
-
-	if req.stream {
-		n += 19 + req.stream_len
-	}
-
-	if req.reset {
-		n += 16
-	}
-
-	if req.max_data {
-		n += 8
-	}
-
-	if req.stop_sending {
-		n += 8
-	}
-
-	return n
-}
-
 long_header_len :: proc(c: ^Connection, space: Space, pn_len, body: int) -> (int, bool) {
 	token := 0
 
@@ -4187,161 +4049,6 @@ long_header_len :: proc(c: ^Connection, space: Space, pn_len, body: int) -> (int
 	}
 
 	return 7 + c.model.peer_cid_len + c.model.local_cid_len + token + lw + pn_len, true
-}
-
-recovery_natural :: proc(c: ^Connection, req: Recovery_Emit) -> (int, int, u64, bool) {
-	sp := c.model.spaces[int(req.space)]
-	pn_len, trunc, err := pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
-
-	if err != .None {
-		return 0, 0, 0, false
-	}
-
-	structured := structured_size(req)
-	eliciting :=
-		req.ping ||
-		req.stream ||
-		req.reset ||
-		req.stop_sending ||
-		req.max_data ||
-		req.handshake_confirmed
-	min_size := 0
-
-	if req.space == .Initial && (c.model.role == .Client || eliciting) {
-		min_size = K_MIN_INITIAL_DATAGRAM
-	}
-
-	if req.space == .Application && (c.model.handshake_confirmed||req.connection_close) {
-		header := 1 + c.model.peer_cid_len + pn_len
-		natural := header + structured
-
-		if natural < min_size {
-			natural = min_size
-		}
-
-		return natural, pn_len, trunc, natural <= c.model.max_datagram_size &&
-			natural >= header + structured
-	}
-
-	body := structured
-
-	for _ in 0 ..< 4 {
-		header, ok := long_header_len(c, req.space, pn_len, body)
-
-		if !ok {
-			return 0, 0, 0, false
-		}
-
-		natural := header + body
-		want := natural
-
-		if want < min_size {
-			want = min_size
-		}
-
-		if want > c.model.max_datagram_size {
-			want = c.model.max_datagram_size
-		}
-
-		if want < min_size || want < header + structured || want > c.model.max_datagram_size {
-			return 0, 0, 0, false
-		}
-
-		if natural == want {
-			return want, pn_len, trunc, true
-		}
-
-		body = want - header
-	}
-
-	return 0, 0, 0, false
-}
-
-put_u16 :: proc(dst: []u8, v: u16) {
-	dst[0] = u8(v >> 8)
-	dst[1] = u8(v)
-}
-
-put_u32 :: proc(dst: []u8, v: u32) {
-	for i in 0 ..< 4 {
-		dst[i] = u8((v >> uint((3 - i) * 8)) & 255)
-	}
-}
-
-put_u64 :: proc(dst: []u8, v: u64) {
-	for i in 0 ..< 8 {
-		dst[i] = u8((v >> uint((7 - i) * 8)) & 255)
-	}
-}
-
-write_body :: proc(dst: []u8, req: Recovery_Emit, stream_off: u64) -> (int, bool) {
-	need := structured_size(req)
-
-	if len(dst) < need {
-		return 0, false
-	}
-
-	for i in 0 ..< need {
-		dst[i] = 0
-	}
-
-	put_u32(dst, RECOVERY_WIRE_MAGIC)
-	dst[4] = RECOVERY_WIRE_VERSION
-	flags: u8
-	at := 6
-
-	if req.attach_ack {
-		flags |= RECOVERY_FLAG_ACK
-		put_u64(dst[at:], req.ack_largest)
-		put_u64(dst[at + 8:], req.ack_smallest)
-		put_u64(dst[at + 16:], u64(req.ack_delay))
-		dst[at + 24] = 0
-		put_u64(dst[at + 25:], 0)
-		at += 33
-	}
-
-	if req.ping {
-		flags |= RECOVERY_FLAG_PING
-	}
-
-	if req.stream {
-		flags |= RECOVERY_FLAG_STREAM
-		put_u64(dst[at:], req.stream_id)
-		put_u64(dst[at + 8:], stream_off)
-		put_u16(dst[at + 16:], u16(req.stream_len))
-		dst[at + 18] = 1 if req.fin else 0
-		at += 19 + req.stream_len
-	}
-
-	if req.reset {
-		flags |= RECOVERY_FLAG_RESET
-		put_u64(dst[at:], req.stream_id)
-		put_u64(dst[at + 8:], req.reset_final)
-		at += 16
-	}
-
-	if req.max_data {
-		flags |= RECOVERY_FLAG_MAX_DATA
-		put_u64(dst[at:], req.max_data_value)
-		at += 8
-	}
-
-	if req.stop_sending {
-		flags |= RECOVERY_FLAG_STOP
-		put_u64(dst[at:], req.stream_id)
-		at += 8
-	}
-
-	if req.connection_close {
-		flags |= RECOVERY_FLAG_CLOSE
-	}
-
-	if req.handshake_confirmed {
-		flags |= RECOVERY_FLAG_CONFIRM
-	}
-
-	dst[5] = flags
-	return need, true
 }
 
 already_received :: proc(sp: Recovery_Space_State, pn: u64) -> bool {
@@ -4360,91 +4067,6 @@ already_received :: proc(sp: Recovery_Space_State, pn: u64) -> bool {
 	bit := uint(pn - sp.recv_base)
 
 	return sp.recv_bits & (u64(1) << bit) != 0
-}
-
-shadow_packet :: proc(
-	c: ^Connection,
-	dst: []u8,
-	space: Space,
-	pn_len: int,
-	truncated: u64,
-	req: Recovery_Emit,
-	stream_off: u64,
-) -> bool {
-	if len(dst) == 0 || pn_len < 1 || pn_len > 4 {
-		return false
-	}
-
-	header := 0
-
-	if space == .Application {
-		n, _, err := short_header_encode_v1(dst, {
-			destination_id = c.local_cid[:c.local_cid_len],
-			packet_number = u32(truncated),
-			packet_number_length = pn_len,
-		})
-		if err != .None || n >= len(dst) {
-			return false
-		}
-
-		header = n
-	} else {
-		kind := Packet_Kind.Initial
-
-		if space == .Handshake {
-			kind = .Handshake
-		}
-
-		solved := 0
-
-		for _ in 0 ..< 4 {
-			if solved >= len(dst) {
-				return false
-			}
-
-			next, ok := long_header_len(c, space, pn_len, len(dst) - solved)
-
-			if !ok {
-				return false
-			}
-
-			if next == solved && solved != 0 {
-				break
-			}
-
-			solved = next
-		}
-
-		if solved <= 0 || solved >= len(dst) {
-			return false
-		}
-
-		n, _, err := long_header_encode_v1(dst, {
-			kind = kind,
-			destination_id = c.local_cid[:c.local_cid_len],
-			source_id = c.peer_cid[:c.peer_cid_len],
-			packet_number = u32(truncated),
-			packet_number_length = pn_len,
-			ciphertext_length = u64(len(dst) - solved),
-		})
-		if err != .None || n != solved {
-			return false
-		}
-
-		header = n
-	}
-
-	written, ok := write_body(dst[header:], req, stream_off)
-
-	if !ok {
-		return false
-	}
-
-	for i in header + written ..< len(dst) {
-		dst[i] = 0
-	}
-
-	return true
 }
 
 POST_HANDSHAKE_CAP :: 4096
@@ -4971,7 +4593,7 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connec
 	}
 
 	pn := c.model.spaces[int(Space.Application)].next_send
-	written, e := seal_and_emit(c, now, dst, request, frame[:at], 0)
+	written, e := seal_and_emit(c, now, dst, request, frame[:at])
 
 	if e != .None {
 		return 0, e, true

@@ -23,26 +23,10 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 			p.stream_n = 1
 			p.streams[0] = {id = 9, data = []u8{1}}
 		}
-		testing.expect(t, stream_limit_exceeded(&c, &p))
 		testing.expect_value(t, apply_parsed(&c, .One_RTT, &p), Connection_Error.Flow_Control)
 		testing.expect_value(t, c.phase, Connection_Phase.Failed)
 		testing.expect_value(t, c.fail_code, u64(0x4))
 	}
-	c: Connection
-	cid_fixture(&c)
-	c.recv_streams = {2, 2}
-	p: Parsed
-	p.stream_n = 1
-	p.streams[0] = {id = 5, data = []u8{1}}
-	testing.expect(t, !stream_limit_exceeded(&c, &p), "the second stream is within the limit")
-	q: Parsed
-	q.stop_n = 1
-	q.stops[0] = {id = 11}
-	q.credit_n = 1
-	q.credits[0] = {id = 11, value = 10}
-	testing.expect(t, !stream_limit_exceeded(&c, &q), "a peer unidirectional stream past the limit in STOP_SENDING")
-	q.stops[0] = {id = 9}
-	testing.expect(t, stream_limit_exceeded(&c, &q), "a peer bidirectional stream past the limit in STOP_SENDING")
 }
 
 @(test)
@@ -496,8 +480,8 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 			post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = 3 * u64(i), n = 3})
 		}
 
-		c.flight.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
-		c.flight.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+		c.flight.app_pkts[0] = {active = true, number = 7}
+		c.flight.app_pkts[1] = {active = true, number = 9}
 		order_injected(&c.model, int(Space.Application))
 		if named {
 			post_handshake_lost(c, []u64{8})
@@ -1176,17 +1160,11 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(t, queue_post_handshake(c, crypto_bytes[:]), Connection_Error.None)
 	c.post_handshake.send_off = CONNECTION_PACKETS
 	sp := &c.model.spaces[int(Space.Application)]
-	dst: [K_MIN_INITIAL_DATAGRAM]u8
 
 	for i in 0 ..< CONNECTION_PACKETS {
 		pn := 3 * u64(i)
 		sp.next_send = pn
-		_, e := recovery_emit(
-			&c.model,
-			1000 + i64(i),
-			dst[:],
-			{space = .Application, ping = true, probe = true},
-		)
+		_, e := unit_emit(&c.model, 1000 + i64(i), {space = .Application, ping = true, probe = true})
 		testing.expect_value(t, e, Recovery_Error.None)
 
 		b := new_record(c, 4 * u64(i))
@@ -1409,9 +1387,8 @@ ack_drop_fixture :: proc(t: ^testing.T, c: ^Connection, pns: []u64, next: u64) {
 }
 
 ack_drop_send :: proc(t: ^testing.T, c: ^Connection, pn: u64) {
-	dst: [K_MIN_INITIAL_DATAGRAM]u8
 	c.model.spaces[int(Space.Application)].next_send = pn
-	_, e := recovery_emit(&c.model, 1000, dst[:], {space = .Application, ping = true, probe = true})
+	_, e := unit_emit(&c.model, 1000, {space = .Application, ping = true, probe = true})
 	testing.expect_value(t, e, Recovery_Error.None)
 	slot := recovery_last_packet(&c.model, int(Space.Application), pn)
 	testing.expect(t, slot >= 0)

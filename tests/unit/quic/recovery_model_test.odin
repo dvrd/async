@@ -24,19 +24,12 @@ init_sets_the_rfc_9002_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.rttvar, K_INITIAL_RTT / 2)
 	testing.expect_value(t, m.max_ack_delay, K_MAX_ACK_DELAY)
 	testing.expect_value(t, m.peer_ack_delay_exponent, K_ACK_DELAY_EXPONENT)
-	testing.expect_value(t, m.next_send_stream, u64(0))
-	testing.expect_value(t, m.next_recv_stream, u64(1))
 	testing.expect_value(t, m.local_cid[0], u8(1))
 	testing.expect_value(t, m.peer_cid[0], u8(2))
-	for p in h.ip {
-		testing.expect_value(t, p.stream_slot, -1)
-	}
 	testing.expect(t, recovery_audit(m))
 
 	server: Unit_Hold
 	unit_boot(t, &server, .Server)
-	testing.expect_value(t, server.m.next_send_stream, u64(1))
-	testing.expect_value(t, server.m.next_recv_stream, u64(0))
 }
 
 @(test)
@@ -138,15 +131,8 @@ windows_follow_rfc_9002_section_7_2 :: proc(t: ^testing.T) {
 }
 
 @(test)
-published_constants_and_self_check :: proc(t: ^testing.T) {
+the_first_handshake_timeout_follows_rfc_9002 :: proc(t: ^testing.T) {
 	testing.expect_value(t, initial_handshake_pto(), 999 * MICROS)
-	period, duration, persistent := persistent_congestion_example()
-	testing.expect_value(t, period, 7)
-	testing.expect_value(t, duration, 6)
-	testing.expect(t, persistent)
-	testing.expect(t, recovery_self_check())
-	peer, ok := darwin_vs_linux_gate()
-	testing.expect(t, !peer && ok)
 }
 
 @(test)
@@ -253,8 +239,8 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	h.ip[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 100, stream_slot = -1}
-	h.ap[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 200, stream_slot = -1}
+	h.ip[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 100}
+	h.ap[0] = {active = true, number = 0, in_flight = true, ack_eliciting = true, sent_bytes = 200}
 	order_injected(m, 0)
 	order_injected(m, 2)
 	m.live_packets = 2

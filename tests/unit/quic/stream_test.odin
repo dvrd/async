@@ -546,7 +546,7 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	testing.expect_value(t, journal_free(c), FLOOR_FRAMES)
 
 	for slot in 0 ..< FLOOR_PACKETS {
-		c.floor.app_pkts[slot] = {active = true, number = 100 + u64(slot), stream_slot = -1}
+		c.floor.app_pkts[slot] = {active = true, number = 100 + u64(slot)}
 		c.model.packet_active[APP] |= u64(1) << uint(slot)
 		c.model.order_slot[APP][slot] = u8(slot)
 	}
@@ -601,11 +601,11 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 	}
 
 	for p in c.model.packets[APP][FLOOR_PACKETS:] {
-		testing.expect(t, !p.active && p.stream_slot == -1)
+		testing.expect(t, !p.active)
 	}
 
 	for p in c.floor.app_pkts {
-		testing.expect(t, !p.active && p.stream_slot == -1)
+		testing.expect(t, !p.active)
 	}
 
 	testing.expect_value(t, c.floor.tx, [FLOOR_FRAMES]Tx_Packet{})
@@ -616,11 +616,11 @@ flight_take_moves_the_floor_to_the_same_indices :: proc(t: ^testing.T) {
 }
 
 @(test)
-floor_holds_the_initial_window_in_2720_bytes :: proc(t: ^testing.T) {
+floor_holds_the_initial_window_in_2560_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, FLOOR_PACKETS, K_INITIAL_WINDOW_PACKETS)
 	testing.expect_value(t, FLOOR_FRAMES, 40)
-	testing.expect_value(t, size_of(Connection_Floor), 2720)
-	testing.expect_value(t, size_of(Connection_Flight), 19968)
+	testing.expect_value(t, size_of(Connection_Floor), 2560)
+	testing.expect_value(t, size_of(Connection_Flight), 18944)
 	testing.expect(t, FLOOR_PACKETS * K_MIN_INITIAL_DATAGRAM >= initial_window(K_MIN_INITIAL_DATAGRAM))
 }
 
@@ -2049,7 +2049,7 @@ journal_send_held :: proc(t: ^testing.T, c: ^Connection, slot: int, pn: u64) {
 		testing.expect(t, record_tx(c, {pn = pn, done = true}))
 	}
 
-	c.flight.app_pkts[slot] = {active = true, number = pn, stream_slot = -1}
+	c.flight.app_pkts[slot] = {active = true, number = pn}
 }
 
 journal_acknowledge_every_other :: proc(c: ^Connection) {

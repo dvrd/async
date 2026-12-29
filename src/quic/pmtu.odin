@@ -120,7 +120,7 @@ pmtu_send :: proc(
 	}
 
 	ping := [1]u8{ 0x01 }
-	n, e = seal_and_emit(c, now, dst, probe, ping[:], 0)
+	n, e = seal_and_emit(c, now, dst, probe, ping[:])
 	pmtu_set(c, floor)
 
 	if e == .Congestion {
