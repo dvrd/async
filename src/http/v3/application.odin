@@ -1402,12 +1402,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 		return
 	}
 
-	n, e := bounded_stream_write(
-		&s.transport,
-		out.id,
-		out_waiting(out, quic.CONNECTION_STREAM_BYTES),
-		false,
-	)
+	n, e := bounded_stream_write(&s.transport, out.id, out_waiting(out, out.n), false)
 
 	if e != .None && !stream_write_wait(e) {
 		if critical_stream_stopped(&s.transport, out.id) {
@@ -1432,7 +1427,7 @@ live_write_critical :: proc(s: ^Live) {
 	}
 }
 
-STREAM_WRITE_STEPS :: 320
+STREAM_WRITE_STEPS :: 80
 
 live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 	if slot.released {
@@ -1465,12 +1460,11 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		}
 
 		if slot.response_at < slot.response_n {
-			to := min(slot.response_n, slot.response_at + quic.CONNECTION_STREAM_BYTES)
-			fin := to == slot.response_n && live_response_ended(slot) && !duplex
+			fin := live_response_ended(slot) && !duplex
 			n, e := bounded_stream_write(
 				&s.transport,
 				slot.id,
-				slot.response_wire[slot.response_at:to],
+				slot.response_wire[slot.response_at:slot.response_n],
 				fin,
 			)
 
@@ -1486,13 +1480,9 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			slot.response_at += n
 
-			if slot.response_at < to {
+			if slot.response_at < slot.response_n {
 				slot.rate_blocked = true
 				return
-			}
-
-			if slot.response_at < slot.response_n {
-				continue
 			}
 
 			slot.response_at = 0
@@ -2692,12 +2682,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 		return true
 	}
 
-	n, e := bounded_stream_write(
-		&c.transport,
-		out.id,
-		out_waiting(out, quic.CONNECTION_STREAM_BYTES),
-		false,
-	)
+	n, e := bounded_stream_write(&c.transport, out.id, out_waiting(out, out.n), false)
 
 	if e != .None && !stream_write_wait(e) {
 		if critical_stream_stopped(&c.transport, out.id) {
@@ -2793,11 +2778,10 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if c.request_at < c.request_n {
-			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at +
-				quic.CONNECTION_STREAM_BYTES)]
-			n, e :=
-				bounded_stream_write(&c.transport, c.want_id, piece, false); if e != .None &&
-				!stream_write_wait(e) {
+			piece := c.request_wire[c.request_at:c.request_n]
+			n, e := bounded_stream_write(&c.transport, c.want_id, piece, false)
+
+			if e != .None && !stream_write_wait(e) {
 				if _, stopped := quic.receive_stop_error(&c.transport, c.want_id); stopped {
 					c.request_fin = true
 					return true
@@ -2814,10 +2798,6 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 			if n < len(piece) {
 				return true
-			}
-
-			if c.request_at < c.request_n {
-				continue
 			}
 		}
 
@@ -3582,32 +3562,25 @@ bounded_stream_write :: proc(
 	data: []u8,
 	fin: bool,
 ) -> (int, quic.Connection_Error) {
-	if len(data) == 0 {
-		return quic.write(transport, id, data, fin)
-	}
-
-	assert(len(data) <= quic.CONNECTION_STREAM_BYTES)
-	#assert(quic.CONNECTION_STREAM_BYTES <= 256)
 	n, error := quic.write(transport, id, data, fin)
 
-	if error != .Flow_Control || n != 0 || len(data) == 1 {
+	if !stream_write_wait(error) {
 		return n, error
 	}
 
-	amount := max(1, len(data) / 2)
+	written := 0
 
-	for _ in 0 ..< 8 {
-		n, error = quic.write(transport, id, data[:amount], false)
+	for amount := len(data) / 2; amount > 0; amount /= 2 {
+		n, error = quic.write(transport, id, data[written:][:amount], false)
 
-		if error != .Flow_Control || n != 0 || amount == 1 {
-			assert(n < len(data))
-			return n, error
+		if error != .None && !stream_write_wait(error) {
+			return written, error
 		}
 
-		amount = max(1, amount / 2)
+		written += n
 	}
 
-	return 0, .Flow_Control
+	return written, .None if written > 0 else error
 }
 
 request_phase_handler_start :: proc(s: ^Live, slot: ^In_Stream, duration: time.Duration, now: i64) {

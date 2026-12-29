@@ -765,7 +765,8 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 		return 0, .Protocol
 	}
 
-	fresh := find_buf(c, id) == nil
+	buf := find_buf(c, id)
+	fresh := buf == nil
 	limit, count := send_limits(c, id)
 
 	if fresh && id % 2 == u64(c.role) && id >> 2 >= count {
@@ -777,10 +778,14 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 		return 0, .Flow_Control
 	}
 
-	buf, e := open_local(c, id)
+	if fresh {
+		opened, e := open_local(c, id)
 
-	if e != .None {
-		return 0, e
+		if e != .None {
+			return 0, e
+		}
+
+		buf = opened
 	}
 
 	if buf.reset || buf.fin || buf.stop {

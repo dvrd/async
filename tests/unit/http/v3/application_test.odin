@@ -103,6 +103,51 @@ h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
 }
 
 @(test)
+h3_a_write_takes_nearly_all_there_is_room_for :: proc(t: ^testing.T) {
+	Limit :: enum {
+		Window,
+		Stream,
+		Connection,
+	}
+
+	s := live_alone()
+	defer free(s)
+	defer live_slots_free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	data: [1027]u8
+	id := u64(1)
+
+	for limit in Limit {
+		for room in ([]int{0, 1, 2, 67, 200, quic.CONNECTION_STREAM_BYTES}) {
+			c := &s.transport
+			c.model.max_data = c.model.data_sent + 5000
+			c.model.max_stream_data_send = 5000
+
+			switch limit {
+			case .Window:
+				_, filled := quic.write(c, id, data[:quic.CONNECTION_STREAM_BYTES - room], false)
+				testing.expect_value(t, filled, quic.Connection_Error.None)
+			case .Stream:
+				c.model.max_stream_data_send = u64(room)
+			case .Connection:
+				c.model.max_data = c.model.data_sent + u64(room)
+			}
+
+			before := c.model.data_sent
+			n, e := bounded_stream_write(c, id, data[:], true)
+			testing.expectf(t, n <= room && n >= room - 8 && (n > 0) == (room > 0), "%v: %d of %d", limit, n, room)
+			testing.expectf(t, u64(n) == c.model.data_sent - before, "%v %d: another amount was written", limit, room)
+			testing.expectf(t, (e == .None) == (room > 0) && (room > 0 || stream_write_wait(e)), "%v %d: %v", limit, room, e)
+			buf := quic.find_buf(c, id)
+			testing.expectf(t, buf == nil || !buf.fin, "%v %d: ended with octets left", limit, room)
+			testing.expect_value(t, quic.reset_stream_with_error(c, id, 0), quic.Connection_Error.None)
+			id += 4
+		}
+	}
+}
+
+@(test)
 h3_streams_that_are_over_give_their_records_back :: proc(t: ^testing.T) {
 	s := live_alone()
 	defer free(s)

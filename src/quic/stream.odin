@@ -1724,7 +1724,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			)
 			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
-			win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
+			if sent.retry_pending {
+				win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
+			}
+
 			sent.sent = max(sent.sent, f.off + f.n)
 
 			if f.fin {
