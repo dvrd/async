@@ -4369,6 +4369,10 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 		return
 	}
 
+	if !complete && !server_ready_urgent(s, now) {
+		return
+	}
+
 	s.ready, s.serving = s.serving, s.ready
 	clear(&s.ready)
 
@@ -4388,6 +4392,18 @@ server_service :: proc(l: ^quic.Listener, complete: bool) {
 	when ODIN_TEST {
 		server_ready_check(s, now)
 	}
+}
+
+server_ready_urgent :: proc(s: ^Server, now: i64) -> bool {
+	for i in s.ready {
+		p := live_of(s.peers[i])
+
+		if p == nil || !p.adopted || p.dead || p.transport.idle_expired || p.next_due_us <= now {
+			return true
+		}
+	}
+
+	return false
 }
 
 server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {

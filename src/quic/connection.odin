@@ -1031,7 +1031,9 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		return { armed = now < c.draining_until, at = c.draining_until }
 	}
 
-	if idle_tick(c, now) {
+	live_at, live := liveness_deadline(c)
+
+	if c.idle_expired || live && now >= live_at && idle_tick(c, now) {
 		return {}
 	}
 
@@ -1044,48 +1046,52 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		got = { armed = true, at = at, kind = .Pacing, space = .Application }
 	}
 
-	if at, armed := liveness_deadline(c); armed && (!got.armed || at < got.at) {
-		return { armed = true, at = at, idle = true }
+	if live && (!got.armed || live_at < got.at) {
+		return { armed = true, at = live_at, idle = true }
 	}
 
 	return { armed = got.armed, at = got.at, kind = got.kind, space = got.space }
 }
 
 liveness_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
-	at, armed = idle_deadline(&c.idle, recovery_base_pto(&c.model))
-
-	if unacknowledged, held := ack_deadline(c); held && (!armed || unacknowledged < at) {
-		return unacknowledged, true
-	}
-
-	return at, armed
-}
-
-ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
-	m := &c.model
-	space := int(Space.Application)
-
-	if m.order_n[space] == 0 { return 0, false }
-	if !m.handshake_confirmed { return 0, false }
-	if !connection_confirmed(c) { return 0, false }
-
-	period := idle_period(&c.idle, recovery_base_pto(m))
+	period := idle_period(&c.idle, recovery_base_pto(&c.model))
 
 	if period == 0 {
 		return 0, false
 	}
 
-	oldest, held := ack_eliciting_oldest(c)
+	since := c.idle.last_activity
 
-	if !held {
+	if oldest, held := unacknowledged_since(c); held {
+		since = min(since, oldest)
+	}
+
+	return idle_saturating_add(since, period), true
+}
+
+ack_deadline :: proc(c: ^Connection) -> (at: i64, armed: bool) {
+	period := idle_period(&c.idle, recovery_base_pto(&c.model))
+	since, held := unacknowledged_since(c)
+
+	if !held || period == 0 {
 		return 0, false
 	}
 
-	if c.unacked_held {
-		oldest = min(oldest, c.unacked_since)
+	return idle_saturating_add(since, period), true
+}
+
+unacknowledged_since :: proc(c: ^Connection) -> (at: i64, held: bool) {
+	if !c.model.handshake_confirmed || !connection_confirmed(c) {
+		return 0, false
 	}
 
-	return idle_saturating_add(oldest, period), true
+	at, held = ack_eliciting_oldest(c)
+
+	if held && c.unacked_held {
+		at = min(at, c.unacked_since)
+	}
+
+	return at, held
 }
 
 ack_eliciting_oldest :: proc(c: ^Connection) -> (sent_at: i64, held: bool) {
@@ -3854,19 +3860,12 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 		return false
 	}
 
-	pto := recovery_base_pto(&c.model)
-	reason := "idle timeout"
-
-	if !idle_expired(&c.idle, pto, now) {
-		at, armed := ack_deadline(c)
-
-		if !armed || now < at {
-			return false
-		}
-
-		reason = "no acknowledgment"
+	if at, armed := liveness_deadline(c); !armed || now < at {
+		return false
 	}
 
+	pto := recovery_base_pto(&c.model)
+	reason := "idle timeout" if idle_expired(&c.idle, pto, now) else "no acknowledgment"
 	clock := c.idle
 	connection_destroy(c)
 	c.idle = clock

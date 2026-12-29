@@ -2835,6 +2835,52 @@ h3_pass_that_only_probes_ends_the_requests_of_an_expired_connection_as_its_idle_
 }
 
 @(test)
+h3_pass_between_datagrams_visits_only_when_something_cannot_wait :: proc(t: ^testing.T) {
+	U :: quic.MICROS
+	NOW :: 1_000 * U
+	tick, wall := quic.turn_begin()
+	defer quic.turn_end(tick, wall)
+	turn_at(NOW)
+	s := scheduled_server_open(1)
+	defer scheduled_server_close(s)
+	p := scheduled_live_open(s, 30_000)
+	p.bytes_in += 100
+	p.next_due_us = NOW + 1
+
+	between :: proc(s: ^Server) -> int {
+		before := s.visits
+		server_service(&s.ln, false)
+
+		return int(s.visits - before)
+	}
+
+	testing.expect_value(t, between(s), 0)
+	testing.expect_value(t, len(s.ready), 1)
+	testing.expect(t, p.sent_bytes_in != p.bytes_in, "its datagram waits for the end of the turn")
+
+	p.next_due_us = NOW
+	testing.expect_value(t, between(s), 1)
+	testing.expect_value(t, len(s.ready), 1)
+
+	p.next_due_us = NOW + 1
+	p.adopted = false
+	testing.expect(t, server_ready_urgent(s, NOW), "a handshake is answered at once")
+	p.adopted = true
+	p.dead = true
+	testing.expect(t, server_ready_urgent(s, NOW), "a dead connection is retired at once")
+	p.dead = false
+	p.transport.idle_expired = true
+	testing.expect(t, server_ready_urgent(s, NOW), "so is an expired one")
+	p.transport.idle_expired = false
+	testing.expect(t, !server_ready_urgent(s, NOW), "nothing is left that cannot wait")
+
+	before := s.visits
+	server_service(&s.ln, true)
+	testing.expect_value(t, int(s.visits - before), 1)
+	testing.expect_value(t, p.sent_bytes_in, p.bytes_in)
+}
+
+@(test)
 h3_timer_read_that_expires_a_connection_arms_the_listener_to_pass_at_once :: proc(t: ^testing.T) {
 	U :: quic.MICROS
 	IDLE :: 3_000
