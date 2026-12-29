@@ -763,6 +763,8 @@ h1_response_take_frames_what_waits_behind_the_head :: proc(t: ^testing.T) {
 	defer free(c)
 	h1_test_arena(c)
 	defer h1_server_free(c)
+	stream: Stream
+	c._stream = &stream
 	c._out = make([]u8, 32)
 	defer delete(c._out)
 	c._chunked, c._body_allowed = true, true
@@ -808,11 +810,44 @@ h1_response_take_frames_what_waits_behind_the_head :: proc(t: ^testing.T) {
 }
 
 @(test)
+h1_output_parts_gathers_what_one_write_can_take :: proc(t: ^testing.T) {
+	Case :: struct {
+		kind:   Stream_Kind,
+		octets: int,
+	}
+	BODY :: 2 * STREAM_TLS_WRITE_BYTES
+	HEAD :: 20
+
+	for expected in ([2]Case{{.TCP, HEAD + BODY}, {.TLS_Server, STREAM_TLS_WRITE_BYTES}}) {
+		c := new(H1_Server)
+		defer free(c)
+		h1_test_arena(c)
+		defer h1_server_free(c)
+		c._out = make([]u8, HEAD)
+		defer delete(c._out)
+		c._out_used = HEAD
+		stream := Stream{kind = expected.kind}
+		c._stream = &stream
+		body := make([]u8, BODY)
+		defer delete(body)
+		stored: budget.Error
+		c._pieces, stored = budget.arena_store(&c._arena, body)
+		testing.expect_value(t, stored, nil)
+		parts: [WRITE_PARTS_MAX][]u8
+		octets := 0
+		for part in parts[:h1_output_parts(c, parts[:])] do octets += len(part)
+		testing.expect_value(t, octets, expected.octets)
+	}
+}
+
+@(test)
 h1_response_take_drops_a_body_the_answer_may_not_have :: proc(t: ^testing.T) {
 	c := new(H1_Server)
 	defer free(c)
 	h1_test_arena(c)
 	defer h1_server_free(c)
+	stream: Stream
+	c._stream = &stream
 	c._out = make([]u8, 32)
 	defer delete(c._out)
 

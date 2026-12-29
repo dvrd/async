@@ -4984,6 +4984,7 @@ internal	sleep_until	target	proc(r: ^Runtime, deadline: Deadline) -> Error
 internal	sleep_until_earlier	alias	rt.sleep_until_earlier
 internal	sleep_until_earlier	target	proc(r: ^Runtime, deadline: Deadline) -> Error
 internal	stream_abandon	proc	proc(s: ^Stream)
+internal	stream_at_rest	proc	proc(s: ^Stream) -> bool
 internal	stream_begin_check	proc	proc(s: ^Stream, task: ^Task) -> Error
 internal	stream_bind	proc	proc(s: ^Stream) -> Error
 internal	stream_blocked	proc	proc(s: ^Stream) -> bool
@@ -5015,6 +5016,7 @@ internal	stream_phase_error	proc	proc(s: ^Stream) -> Error
 internal	stream_progress	proc	proc(s: ^Stream) -> [6]bool
 internal	stream_pump	proc	proc(s: ^Stream) -> (Resume_Result, Error)
 internal	stream_read_done	proc	proc(op: ^net.Async_Operation)
+internal	stream_read_dry	proc	proc(s: ^Stream) -> bool
 internal	stream_reset	proc	proc(s: ^Stream)
 internal	stream_sending	proc	proc(s: ^Stream) -> bool
 internal	stream_sent	proc	proc(s: ^Stream) -> int
@@ -5032,6 +5034,7 @@ internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
 internal	stream_tls_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_has_room	proc	proc(s: ^Stream) -> bool
+internal	stream_tls_holds_input	proc	proc(s: ^Stream) -> bool
 internal	stream_tls_new	proc	proc(s: ^Stream, lazy_staging := false) -> Error
 internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)

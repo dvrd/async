@@ -137,13 +137,40 @@ stream_drive :: proc(s: ^Stream) -> Error {
 		return error
 	}
 
-	if s._bridge == nil {
+	if s._bridge == nil || stream_at_rest(s) {
 		return {}
 	}
 
 	_, error := stream_pump(s)
 
 	return error
+}
+
+stream_at_rest :: proc(s: ^Stream) -> bool {
+	return(
+		stream_tls_direct_idle(s) &&
+		s._tls.outgoing == nil &&
+		!tls_api.server_async_records_stalled(s._tls.server)
+	)
+}
+
+stream_read_dry :: proc(s: ^Stream) -> bool {
+	if !rt.read_would_block(s._socket) {
+		return false
+	}
+
+	return s.kind == .TCP || stream_at_rest(s) && !stream_tls_holds_input(s)
+}
+
+stream_tls_holds_input :: proc(s: ^Stream) -> bool {
+	t := s._tls
+
+	return(
+		t.read_started ||
+		t.read_error != nil ||
+		t.staged_at < t.staged_end ||
+		tls_api.server_async_direct_pending(t.server)
+	)
 }
 
 stream_tls_try_read :: proc(

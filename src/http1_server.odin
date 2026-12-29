@@ -1492,6 +1492,10 @@ h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 }
 
 h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
+	if stream_read_dry(c._stream) {
+		return false, nil
+	}
+
 	n, error := stream_read(c._stream, c._input[c._used:], {})
 
 	if n > 0 {
@@ -1666,11 +1670,18 @@ h1_output_parts :: proc(c: ^H1_Server, parts: [][]u8) -> (count: int) {
 		count = 1
 	}
 
-	if c._store != nil {
-		return count + budget.arena_pieces_parts(c._store.unsent, parts[count:], c._sending)
+	most := max(int)
+
+	if c._stream.kind != .TCP {
+		most = STREAM_TLS_WRITE_BYTES - (c._out_used - c._out_at)
 	}
 
-	return count + budget.arena_pieces_parts(c._pieces, parts[count:])
+	if c._store != nil {
+		most = min(most, c._sending)
+		return count + budget.arena_pieces_parts(c._store.unsent, parts[count:], most)
+	}
+
+	return count + budget.arena_pieces_parts(c._pieces, parts[count:], most)
 }
 
 h1_output_advance :: proc(c: ^H1_Server, octets: int) {
