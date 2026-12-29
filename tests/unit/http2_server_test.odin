@@ -5822,6 +5822,25 @@ h2_server_a_request_waits_until_there_is_memory_for_it :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_server_a_burst_leaves_room_for_the_answers_of_its_requests :: proc(t: ^testing.T) {
+	for first in ([2]u8{5, 4}) {
+		w := h2_waiting_make()
+		defer h2_waiting_free(w)
+		d := &w.s._driver
+		h2_waiting_give(w, H2_WAITING_BLOCKS)
+		h2_waiting_ask(w, first, 1)
+		h2_waiting_ask(w, 5, 3, 5)
+
+		for open in 1 ..= 3 {
+			_ = h2_driver_feed(d)
+			testing.expect(t, !h2_server_wait_begin(w.s) && d.wait_until == {}, "it waits before its handlers had their turn")
+			h2_waiting_expect(t, w, open < 3, open, 0)
+			_ = h2_server_run_handlers(w.s)
+		}
+	}
+}
+
+@(test)
 h2_server_requests_that_find_no_memory_in_time_are_refused_together :: proc(t: ^testing.T) {
 	for work in ([2]int{32_768, 24}) {
 		w := h2_waiting_make(1, 3, 5)
@@ -6075,6 +6094,19 @@ h2_server_a_request_waits_from_the_moment_it_is_there :: proc(t: ^testing.T) {
 	h2_waiting_give(h.waiting, h.taken)
 	for step := 0; d.ingress_len > 0 && step < 10; step += 1 do _ = h2_waiting_pass(h.waiting)
 	h2_waiting_expect(t, h.waiting, false, 1, 0)
+}
+
+@(test)
+h2_server_a_connection_keeps_its_buffer_between_the_parts_of_a_burst :: proc(t: ^testing.T) {
+	h := h2_held_make(t, 45, 6)
+	defer h2_held_free(h)
+	h2_waiting_give(h.waiting, h.taken)
+
+	for open in 1 ..= 3 {
+		_ = h2_waiting_pass(h.waiting)
+		h2_waiting_expect(t, h.waiting, open < 3, open, 0)
+		testing.expect_value(t, h.s._driver.buffer != nil, open < 3)
+	}
 }
 
 @(test)

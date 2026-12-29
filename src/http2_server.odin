@@ -96,6 +96,7 @@ H2_Server :: struct {
 	_own_blocks:  ^budget.Block_Pool,
 	_tally:       budget.Block_Tally,
 	_over_until:  Deadline,
+	_fresh:       int,
 	_pledged:     int,
 	_starved:     bool,
 	_dirty_head:  ^H2_Server_Stream,
@@ -3859,6 +3860,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	st.slot = slot
 	s._requests[slot] = st
+	s._fresh += 1
 	s._high = max(s._high, slot + 1)
 	s._slot_from = slot + 1
 	h2_server_slot_set(s, st)
@@ -4589,6 +4591,7 @@ h2_server_unmark :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 
 h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	progress := false
+	s._fresh = 0
 
 	if s._high == 0 {
 		return false
@@ -6568,13 +6571,16 @@ h2_server_memory_left :: proc(s: ^H2_Server, blocks: int) -> bool {
 }
 
 H2_REQUEST_WAIT :: 2 * time.Second
-H2_REQUEST_BLOCKS :: 4
+H2_ANSWER_BLOCKS :: 8
+H2_REQUEST_BLOCKS :: 4 + H2_ANSWER_BLOCKS
+
+#assert(H2_REQUEST_BLOCKS <= budget.BLOCK_TALLY_KEPT.blocks)
 
 h2_server_admits :: proc(user: rawptr) -> bool {
 	s := cast(^H2_Server)user
 	d := &s._driver
 
-	if h2_server_memory_left(s, H2_REQUEST_BLOCKS) {
+	if h2_server_memory_left(s, H2_REQUEST_BLOCKS * (s._fresh + 1)) {
 		d.wait_over, d.wait_until = false, {}
 		return true
 	}
@@ -6585,6 +6591,10 @@ h2_server_admits :: proc(user: rawptr) -> bool {
 h2_server_refuses :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
 	d := &s._driver
+
+	if s._fresh > 0 {
+		return false
+	}
 
 	expired := d.wait_until != {} && h2_driver_expired(d, d.wait_until)
 
@@ -6599,7 +6609,7 @@ h2_server_wait_begin :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
 	begun := d.wait_until != {}
 
-	if !d.request_waits || d.ingress_len == 0 || begun {
+	if !d.request_waits || d.ingress_len == 0 || s._fresh > 0 || begun {
 		return false
 	}
 

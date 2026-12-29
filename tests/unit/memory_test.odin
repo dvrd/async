@@ -351,6 +351,11 @@ server_memory_plan_never_takes_from_a_pool_when_the_limit_grows :: proc(t: ^test
 			testing.expectf(t, !server_memory_enough_at(least - 1, needs), "%v: %d is not the least", protocols, least)
 			before := server_memory_plan_counts(least, needs)
 
+			if .HTTP2 in protocols {
+				blocks := before.specs[SERVER_POOL_REQUEST_BLOCK].count / (workers + 1)
+				testing.expectf(t, blocks >= H2_REQUEST_BLOCKS, "%v %d workers: %d blocks a share admit no request", protocols, workers, blocks)
+			}
+
 			for limit := least + STEP; limit < least + SCANNED; limit += STEP {
 				plan := server_memory_plan_counts(limit, needs)
 				enough := server_memory_plan_enough(plan, needs)

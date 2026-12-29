@@ -1735,6 +1735,7 @@ internal	H1_Transfer.confirmed	field	int
 internal	H1_Upgrade	struct	struct
 internal	H1_Upgrade.stream	field	^Stream
 internal	H1_Upgrade.prefetched	field	[]u8
+internal	H2_ANSWER_BLOCKS	const	untyped integer
 internal	H2_BATCH_REQUESTS	const	untyped integer
 internal	H2_Buffer_Source	alias	http2_api.Buffer_Source
 internal	H2_Buffer_Source	target	struct
@@ -2053,7 +2054,7 @@ internal	H2_REAP_ROUNDS	const	untyped integer
 internal	H2_REFILL_TOKENS	const	untyped integer
 internal	H2_REQUESTS_INITIAL	const	untyped integer
 internal	H2_REQUESTS_KEPT	const	untyped integer
-internal	H2_REQUEST_BLOCKS	const	untyped integer
+internal	H2_REQUEST_BLOCKS	const	type_of(H2_ANSWER_BLOCKS)
 internal	H2_REQUEST_WAIT	const	type_of(time.Second)
 internal	H2_Ready_Event	alias	http2_api.Ready_Event
 internal	H2_Ready_Event	target	struct
