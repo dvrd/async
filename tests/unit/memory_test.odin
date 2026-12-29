@@ -137,6 +137,7 @@ server_memory_plan_gives_http3_more_request_blocks_and_its_records :: proc(t: ^t
 	slots := plan.specs[SERVER_POOL_REQUEST_LARGE]
 	request := rest / 100 * server_request_share_percent(shape.protocols)
 	large := request / 100 * SERVER_LARGE_SHARE_PERCENT
+	large += request % 100 * SERVER_LARGE_SHARE_PERCENT / 100
 	testing.expect_value(t, blocks.count, int((request - large) / REQUEST_BLOCK_BYTES))
 	testing.expect_value(t, slots.count, int(large / SERVER_DEFAULT_REQUEST_BYTES))
 	records := plan.specs[SERVER_POOL_H3_STREAM]

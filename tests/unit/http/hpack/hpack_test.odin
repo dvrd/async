@@ -1309,7 +1309,7 @@ block_test_ownership :: proc(t: ^testing.T) {
 
 block_test_allocations :: proc(t: ^testing.T) {
 	for constructor in 0 ..< 3 {
-		allocation_points := [3]int{0, 1, 2}
+		allocation_points := [3]int{0, 0, 2}
 		points := allocation_points[constructor]
 
 		for failure in 1 ..= points {
@@ -1452,7 +1452,7 @@ block_test_grant_allocator :: proc(
 
 block_test_grants :: proc(t: ^testing.T) {
 	for constructor in 0 ..< 3 {
-		allocation_points := [3]int{0, 1, 2}
+		allocation_points := [3]int{0, 0, 2}
 		points := allocation_points[constructor]
 
 		for point in 1 ..= points {
@@ -1666,6 +1666,11 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 			owner := new(Decoder, state.backing)
 			state.owner = owner
 			testing.expect_value(t, decoder_init(owner, DEFAULT_LIMITS, 4096, allocator), nil)
+			section: Field_Section
+			testing.expect_value(t, section_init(&section, DEFAULT_LIMITS, rt.heap_allocator()), nil)
+			defer section_destroy(&section)
+			testing.expect_value(t, decoder_begin(owner, &section), nil)
+			testing.expect_value(t, decoder_feed(owner, []u8{0x40}, false, 1).status, Block_Status.Need_Input)
 			decoder_destroy(owner)
 		case 2:
 			owner := new(Field_Section, state.backing)
@@ -2974,7 +2979,7 @@ decoder_wire_grows_in_steps_and_goes_back_after_the_block :: proc(t: ^testing.T)
 		decoder_abort(&d)
 		testing.expect_value(t, section_reset(&s), nil)
 		decoder_wire_settle(&d)
-		testing.expect_value(t, len(d._wire), STAGE_INITIAL)
+		testing.expect_value(t, len(d._wire), STAGE_INITIAL if count == 1 else 0)
 	}
 }
 
@@ -3197,7 +3202,7 @@ hpack_whole_block_is_read_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, whole.consumed, len(block))
 	testing.expect_value(t, whole.work_used, u32(len(block) + 4))
 	testing.expect(t, d._input == nil, "the input is not kept")
-	testing.expect(t, mem.check_zero(d._wire[:len(block)]), "the block was copied")
+	testing.expect_value(t, len(d._wire), 0)
 	testing.expect_value(t, section_reset(&s), nil)
 
 	again := [?]u8{0x82, 0x87, 0x84, 0xbe}

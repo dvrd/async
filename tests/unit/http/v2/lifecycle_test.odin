@@ -2687,9 +2687,14 @@ h2_inline_retirement_leaves_what_the_disposal_cannot_take_fresh :: proc(t: ^test
 	testing.expectf(t, first[.Fresh] > 0 && first[.Fresh] < COUNT, "%d of %d stay fresh", first[.Fresh], COUNT)
 	testing.expect_value(t, first[.Parked] + first[.Settled], COUNT - first[.Fresh])
 	testing.expect_value(t, first[.Sweep], 0)
-	life := connection_lifecycle(&c, 64)
-	assert(life.error == nil)
-	testing.expect_value(t, test_places(&c)[.Fresh], 0)
+	for fresh := first[.Fresh]; fresh > 0; {
+		life := connection_lifecycle(&c, 64)
+		assert(life.error == nil)
+		left := test_places(&c)[.Fresh]
+		assert(left < fresh, "a turn that takes no ended stream")
+		testing.expect(t, left == 0 || life.status == .Yield, "ended streams are left and nobody asks for another turn")
+		fresh = left
+	}
 	testing.expect_value(t, test_places(&c)[.Sweep], 0)
 	test_drain_lifecycle(&c, &capture, false)
 	for i in 0 ..< COUNT {

@@ -2132,6 +2132,21 @@ internal	H2_Server_Config.request_allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
 internal	H2_Server_Credit.None	member	-
 internal	H2_Server_Credit.Stream	member	-
+internal	H2_Server_Settings	struct	struct
+internal	H2_Server_Settings.request_limits	field	Budget_Limits
+internal	H2_Server_Settings.max_request_body_bytes	field	i64
+internal	H2_Server_Settings.no_continue	field	bool
+internal	H2_Server_Settings.body_timeout	field	time.Duration
+internal	H2_Server_Settings.body_min_rate	field	int
+internal	H2_Server_Settings.body_rate_grace	field	time.Duration
+internal	H2_Server_Settings.response_min_rate	field	int
+internal	H2_Server_Settings.response_timeout	field	time.Duration
+internal	H2_Server_Settings.response_idle_timeout	field	time.Duration
+internal	H2_Server_Settings.request_bytes	field	int
+internal	H2_Server_Settings.heap	field	^budget.Slot_Heap
+internal	H2_Server_Settings.pressed	field	proc(user: rawptr) -> bool
+internal	H2_Server_Settings.allocator	field	mem.Allocator
+internal	H2_Server_Settings.request_allocator	field	mem.Allocator
 internal	H2_Server_Credit.Connection	member	-
 internal	H2_Server_Stats	struct	struct
 internal	H2_Server_Stats.resumes	field	u64

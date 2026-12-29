@@ -85,10 +85,27 @@ H2_Server_Config :: struct {
 	request_allocator:       mem.Allocator,
 }
 
+H2_Server_Settings :: struct {
+	request_limits:         Budget_Limits,
+	max_request_body_bytes: i64,
+	no_continue:            bool,
+	body_timeout:           time.Duration,
+	body_min_rate:          int,
+	body_rate_grace:        time.Duration,
+	response_min_rate:      int,
+	response_timeout:       time.Duration,
+	response_idle_timeout:  time.Duration,
+	request_bytes:          int,
+	heap:                   ^budget.Slot_Heap,
+	pressed:                proc(user: rawptr) -> bool,
+	allocator:              mem.Allocator,
+	request_allocator:      mem.Allocator,
+}
+
 H2_Server :: struct {
 	_driver:      H2_Driver,
 	_self:        ^H2_Server,
-	_config:      H2_Server_Config,
+	_config:      H2_Server_Settings,
 	_handler:     H2_Handler,
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
@@ -223,7 +240,7 @@ h2_server_begin :: proc(
 	options := http2.Engine_Options {
 		max_stream_capacity     = slots,
 		control_frame_bytes     = 256,
-		header_sections         = 4,
+		header_sections         = 1,
 		enable_push             = false,
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
@@ -286,7 +303,23 @@ h2_server_begin :: proc(
 	}
 
 	s._self = s
-	s._config = settings
+	s._config = {
+		request_limits         = settings.request_limits,
+		max_request_body_bytes = settings.max_request_body_bytes,
+		no_continue            = settings.no_continue,
+		body_timeout           = settings.body_timeout,
+		body_min_rate          = settings.body_min_rate,
+		body_rate_grace        = settings.body_rate_grace,
+		response_min_rate      = settings.response_min_rate,
+		response_timeout       = settings.response_timeout,
+		response_idle_timeout  = settings.response_idle_timeout,
+		request_bytes          = settings.request_bytes,
+		heap                   = settings.heap,
+		pressed                = settings.pressed,
+		allocator              = settings.allocator,
+		request_allocator      = settings.request_allocator,
+	}
+
 	s._blocks = settings.blocks
 	s._handler = handler
 	s._user = user
@@ -2145,7 +2178,7 @@ h2_engine_heap_bytes :: proc(limits: H2_Limits, slots: int) -> int {
 		sections            = source,
 		max_stream_capacity = slots,
 		control_frame_bytes = 256,
-		header_sections     = 4,
+		header_sections     = 1,
 		enable_push         = false,
 		promise_policy      = .Decline,
 		reserve_tables      = true,
