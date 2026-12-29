@@ -1017,8 +1017,8 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	raw := string(c._input[:c._used])
 
-	if length := v1.request_head_length(raw); length >= 0 {
-		h1_request_begin(c, length)
+	if length, lines, bare := v1.request_head_scan(raw); length >= 0 {
+		h1_request_begin(c, length, lines, bare)
 		return .Yield, true
 	}
 
@@ -1208,7 +1208,7 @@ h1_head_not_started :: proc(raw: string) -> bool {
 	return rest == "" || rest == "\r"
 }
 
-h1_request_begin :: proc(c: ^H1_Server, length: int) {
+h1_request_begin :: proc(c: ^H1_Server, length, lines: int, bare: bool) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
 	allocation: budget.Error
@@ -1233,7 +1233,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 
 	h1_request_seed(c)
 	internal := budget.arena_allocator(&c._arena)
-	count := min(strings.count(raw, "\n"), c._config.max_headers)
+	count := min(lines, c._config.max_headers)
 	rejected := budget_rejections(internal)
 	storage, error := mem.alloc_bytes_non_zeroed(
 		count * size_of(http.Header),
@@ -1255,7 +1255,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._headers = headers
-	head, status := v1.request_head_decode_framed(raw, headers, true)
+	head, status := v1.request_head_decode_scanned(raw, bare, headers)
 
 	if status == .None && c._config.max_header_value_bytes > 0 {
 		for field in head.headers {
@@ -1283,7 +1283,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
-	path, _, path_error := h1_request_target(raw, internal)
+	path, path_error := h1_request_target(head.target, internal)
 
 	if path_error != nil {
 		failure, refusal := allocation_failure_budget(internal, path_error, rejected)
@@ -2831,47 +2831,21 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 }
 
 h1_request_target :: proc(
-	raw: string,
+	target: string,
 	allocator := context.allocator,
-) -> (path: string, allocated: bool, err: mem.Allocator_Error) {
-	line := raw[v1.request_leading_empty(raw):]
-
-	if end := strings.index_byte(line, '\r'); end >= 0 {
-		line = line[:end]
+) -> (
+	path: string,
+	err: mem.Allocator_Error,
+) {
+	if target == "" {
+		return "/", nil
 	}
 
-	first := strings.index_byte(line, ' ')
-	last := strings.last_index_byte(line, ' ')
-
-	if first < 0 || last <= first {
-		return "", false, nil
+	if target[0] == '?' {
+		return strings.concatenate({ "/", target }, allocator)
 	}
 
-	target := line[first + 1:last]
-
-	if target == "*" || strings.has_prefix(target, "/") {
-		return target, false, nil
-	}
-
-	scheme := strings.index(target, "://")
-
-	if scheme < 0 {
-		return target, false, nil
-	}
-
-	rest := target[scheme + 3:]
-	end := strings.index_any(rest, "/?")
-
-	switch {
-	case end < 0:
-		return "/", false, nil
-	case rest[end] == '/':
-		return rest[end:], false, nil
-	}
-
-	path, err = strings.concatenate({ "/", rest[end:] }, allocator)
-
-	return path, err == nil, err
+	return target, nil
 }
 
 h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {

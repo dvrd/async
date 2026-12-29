@@ -74,21 +74,25 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 @(test)
 h1_server_request_helpers :: proc(t: ^testing.T) {
 	Target :: struct {
-		raw, path: string,
+		line, path: string,
 	}
 	for sample in ([]Target {
-			{"GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n", "/a?b=c"},
-			{"\r\nGET http://h/p HTTP/1.1\r\n\r\n", "/p"},
-			{"GET http://h/admin?q HTTP/1.1\r\n\r\n", "/admin?q"},
-			{"GET HTTPS://h:8443 HTTP/1.1\r\n\r\n", "/"},
-			{"GET http://h?q=1 HTTP/1.1\r\n\r\n", "/?q=1"},
-			{"OPTIONS * HTTP/1.1\r\n\r\n", "*"},
-			{"GET //h/p HTTP/1.1\r\n\r\n", "//h/p"},
+			{"GET /a?b=c HTTP/1.1", "/a?b=c"},
+			{"GET /a? HTTP/1.1", "/a?"},
+			{"GET http://h/p HTTP/1.1", "/p"},
+			{"GET http://h/admin?q HTTP/1.1", "/admin?q"},
+			{"GET HTTPS://h:8443 HTTP/1.1", "/"},
+			{"GET http://h?q=1 HTTP/1.1", "/?q=1"},
+			{"OPTIONS * HTTP/1.1", "*"},
+			{"GET //h/p HTTP/1.1", "//h/p"},
 		}) {
-		path, allocated, error := h1_request_target(sample.raw, context.temp_allocator)
+		head: v1.Request_Head
+		testing.expect_value(t, v1.request_line_decode(sample.line, &head), http.HTTP_Status.None)
+		path, error := h1_request_target(head.target, context.temp_allocator)
 		testing.expect_value(t, error, nil)
 		testing.expect_value(t, path, sample.path)
-		testing.expectf(t, allocated == (sample.path == "/?q=1"), "%q: allocated %v", sample.raw, allocated)
+		inside := raw_data(path) >= raw_data(sample.line) && raw_data(path) < raw_data(sample.line[len(sample.line):])
+		testing.expectf(t, inside == (head.target != "" && head.target[0] != '?'), "%q: a copy was made", sample.line)
 	}
 	free_all(context.temp_allocator)
 

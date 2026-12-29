@@ -4102,7 +4102,7 @@ internal	h1_refusing_allocator	proc	proc() -> mem.Allocator
 internal	h1_refusing_allocator_proc	proc	proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error)
 internal	h1_request_allocator	proc	proc(c: ^H1_Server) -> mem.Allocator
 internal	h1_request_arena	proc	proc(c: ^H1_Server) -> budget.Scope_Error
-internal	h1_request_begin	proc	proc(c: ^H1_Server, length: int)
+internal	h1_request_begin	proc	proc(c: ^H1_Server, length, lines: int, bare: bool)
 internal	h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)
 internal	h1_request_encode	proc	proc(dst: []u8, request: ^http.Request, profile: v1.Request_Profile, accept: bit_set[Coding], content_length: i64, chunked: bool) -> (int, http.Error)
@@ -4113,7 +4113,7 @@ internal	h1_request_release	proc	proc(c: ^H1_Server)
 internal	h1_request_seed	proc	proc(c: ^H1_Server)
 internal	h1_request_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_request_storage_allocator	proc	proc(c: ^H1_Server) -> mem.Allocator
-internal	h1_request_target	proc	proc(raw: string, allocator := context.allocator) -> (path: string, allocated: bool, err: mem.Allocator_Error)
+internal	h1_request_target	proc	proc(target: string, allocator := context.allocator) -> (path: string, err: mem.Allocator_Error)
 internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -> string
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
