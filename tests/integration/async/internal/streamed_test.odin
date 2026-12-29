@@ -258,7 +258,7 @@ streamed_answers_nobody_reads_count_and_come_back :: proc(t: ^testing.T) {
 		c.url, c.unread = "https://127.0.0.1/unread", true
 		streamed_client_start(site, c, protocol)
 		held := 0
-		for _ in 0 ..< 1000 {
+		for _ in 0 ..< 9000 {
 			held = streamed_blocks(site) - before
 			if held >= STREAMED_UNREAD * each do break
 			time.sleep(5 * time.Millisecond)

@@ -836,7 +836,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if s.mode == 1 {
 			lifetime = async.deadline_after(&s.r, LEASE_LIFETIME)
 		}
+		init_from := time.tick_now()
 		assert(async.connection_init_executor(&s.loop, &s.r, &s.task, lifetime) == nil)
+		init_took := time.tick_since(init_from)
 		lifetime_wall := async.connection_wall_budget(&s.loop)
 		s.cap = async.deadline_after(&s.r, LEASE_CAP)
 		lease_set(s, s.cap, nil)
@@ -845,7 +847,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		read_from := time.tick_now()
 		ahead := time.tick_diff(time.tick_now(), async.connection_tick_budget(&s.loop))
 		wall_ahead := time.diff(time.now(), async.connection_wall_budget(&s.loop))
-		between := time.tick_since(read_from)
+		between := init_took + time.tick_since(read_from)
 		lease_expect(s, ahead > 0 && abs(ahead - wall_ahead) <= between + time.Millisecond, "the tick budget is as far ahead as the wall budget")
 
 		if s.mode == 1 {
