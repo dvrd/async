@@ -1294,6 +1294,40 @@ server_unfinished_http3_handshakes_leave_half_the_table :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_cuts_handshakes_silent_since_their_hello_for_a_newcomer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 3 * SERVER_LOCKOUT_GUARD)
+	CAP :: 4
+	site := new(Server_Lockout_Site)
+	defer server_lockout_close(t, site)
+	if !server_lockout_credentials(t, site) {
+		return
+	}
+	config := Server_Config {
+		tls                   = Accept_TLS_Config{certificates = site.certificates[:], handshake_timeout = SERVER_LOCKOUT_OUT_OF_REACH},
+		protocols             = {.HTTP1},
+		max_handshakes        = CAP,
+		min_handshake_timeout = 50 * time.Millisecond,
+	}
+	if !server_lockout_open(t, site, config) {
+		return
+	}
+	hello := pool_client_hello(t, &site.roots)
+	defer delete(hello)
+	silent: [CAP]net.TCP_Socket
+	defer for socket in silent do net.close(socket)
+	for &socket in silent {
+		opened: bool
+		socket, opened = pool_silent_handshake(t, site.run.port, hello[:])
+		if !opened do return
+	}
+	for socket, i in silent {
+		testing.expectf(t, pool_handshake_answered(socket, SERVER_LOCKOUT_GUARD), "silent client %d got no answer", i)
+	}
+	server_lockout_expect_served(t, site, .HTTP1)
+	testing.expect(t, server_memory(&site.run.s).handshake_cuts > 0, "no silent handshake was cut")
+}
+
+@(test)
 server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 6 * SERVER_LOCKOUT_GUARD)
 	when ODIN_OS != .Windows {

@@ -2131,10 +2131,10 @@ server_handshake_runs :: proc(conn: ^Server_Connection, now: time.Tick) {
 	sync.unlock(&s._mutex)
 }
 
-server_handshake_awaits_client :: proc(conn: ^Server_Connection) -> bool {
+server_handshake_awaits_client :: proc(conn: ^Server_Connection, result: Resume_Result) -> bool {
 	tls := conn.stream._tls
 
-	return tls != nil && tls_api.server_async_awaits_peer(tls.server)
+	return result == .Waiting && tls != nil && tls_api.server_async_awaits_peer(tls.server)
 }
 
 server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
@@ -2650,11 +2650,12 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			}
 
 			if error == .Pending {
-				server_handshake_waits(conn, server_handshake_awaits_client(conn), rt.clock_tick())
-
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
 
 				if failed == nil {
+					on_client := server_handshake_awaits_client(conn, result)
+					server_handshake_waits(conn, on_client, rt.clock_tick())
+
 					return result
 				}
 

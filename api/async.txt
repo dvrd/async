@@ -4888,7 +4888,7 @@ internal	server_h3_slot_bytes	proc	proc() -> int
 internal	server_h3_stats	proc	proc(s: ^Server) -> H3_Server_Stats
 internal	server_h3_table_bytes	proc	proc(needs: Server_Memory_Shape) -> i64
 internal	server_handler_run	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
-internal	server_handshake_awaits_client	proc	proc(conn: ^Server_Connection) -> bool
+internal	server_handshake_awaits_client	proc	proc(conn: ^Server_Connection, result: Resume_Result) -> bool
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_expire	proc	proc(s: ^Server, now: time.Tick) -> (cut: int)
 internal	server_handshake_full_timeout	proc	proc(s: ^Server) -> time.Duration

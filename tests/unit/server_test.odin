@@ -1193,7 +1193,23 @@ server_handshake_waits_charge_only_the_time_on_the_client :: proc(t: ^testing.T)
 	server_handshake_waits(greeted, true, tick(100))
 	testing.expect(t, !greeted.waited, "the silent rule's clock is for handshakes that sent no record")
 	testing.expect(t, greeted.awaiting)
-	testing.expect(t, !server_handshake_awaits_client(greeted), "a connection without a TLS engine waits on no client")
+}
+
+@(test)
+server_handshake_awaits_its_client_once_it_parks :: proc(t: ^testing.T) {
+	conn := new(Server_Connection)
+	defer free(conn)
+	testing.expect(t, !server_handshake_awaits_client(conn, .Waiting), "a connection without a TLS engine waits on no client")
+
+	engine := new(tls_api.Server_Async_Conn)
+	defer free(engine)
+	engine._self, engine._phase = engine, .Handshaking
+	tls := Stream_TLS{server = engine}
+	conn.stream._tls = &tls
+	testing.expect(t, !server_handshake_awaits_client(conn, .Waiting), "nothing is asked of the client yet")
+	engine._rx.pending = true
+	testing.expect(t, server_handshake_awaits_client(conn, .Waiting))
+	testing.expect(t, !server_handshake_awaits_client(conn, .Yield), "a connection that goes on at once waits on no client")
 }
 
 @(test)
