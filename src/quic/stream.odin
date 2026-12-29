@@ -456,7 +456,7 @@ stream_account :: proc(c: ^Connection, b: ^Buf, octets: []u8) -> Connection_Erro
 	end := b.recv_base + u64(len(octets))
 	contiguous := end
 
-	if b.held[.Recv] > 0 {
+	if b.recv_held > 0 {
 		ahead := max(c.streams.window[.Recv] - len(octets), 0)
 		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, ahead, true))
 	}
@@ -536,11 +536,18 @@ stream_unique :: proc(
 	from: u64,
 	octets: []u8,
 ) -> (unique: int, same: bool) {
-	if b.held[.Recv] == 0 {
-		return len(octets), true
+	frontier := b.recv_base + u64(b.recv_n)
+	known := int(min(max(frontier, from) - from, u64(len(octets))))
+
+	if !win_same(c, b, .Recv, from, octets[:known]) {
+		return 0, false
 	}
 
-	for done := 0; done < len(octets); {
+	if b.recv_held == b.recv_n {
+		return len(octets) - known, true
+	}
+
+	for done := known; done < len(octets); {
 		block, at, count := win_segment(c, b, .Recv, from + u64(done), len(octets) - done)
 		unique += count
 
@@ -651,10 +658,11 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 
 	if lo <= frontier && end > frontier {
 		contiguous = end
-	}
 
-	if lo <= frontier && end > frontier && b.held[.Recv] > 0 {
-		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
+		if b.recv_held > b.recv_n {
+			ahead := int(b.recv_base + window - end)
+			contiguous += u64(win_run(c, b, .Recv, PRESENT, end, ahead, true))
+		}
 	}
 
 	admitted := recovery_stream_receive_admit(
@@ -683,7 +691,10 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	}
 
 	win_write(c, b, .Recv, lo, data)
-	win_set(c, b, .Recv, PRESENT, lo, len(data), true)
+	if lo > frontier {
+		win_set(c, b, .Recv, PRESENT, lo, len(data), true)
+	}
+
 	b.recv_held += unique
 	b.recv_n = int(contiguous - b.recv_base)
 	c.credit.delivered += contiguous - frontier
@@ -2976,6 +2987,24 @@ win_written :: proc(b: ^Buf, d: Direction, end: u64) {
 	if d == .Recv {
 		b.recv_written = max(b.recv_written, end)
 	}
+}
+
+win_same :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, octets: []u8) -> bool {
+	done := 0
+
+	for done < len(octets) {
+		block, at, count := win_segment(c, b, d, off + u64(done), len(octets) - done)
+
+		assert(block != nil, "octets that arrived are held")
+
+		if !slice.equal(block[at:][:count], octets[done:][:count]) {
+			return false
+		}
+
+		done += count
+	}
+
+	return true
 }
 
 win_write :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, src: []u8) {

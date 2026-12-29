@@ -2976,10 +2976,19 @@ stream_unique_counts_what_is_new_and_compares_what_is_held :: proc(t: ^testing.T
 		if round % 3 == 0 && n > 0 && new_ones > n / 2 {
 			testing.expect(t, win_fill(c, b, .Recv, u64(at), u64(at + n)))
 			win_write(c, b, .Recv, u64(at), octets)
-			win_set(c, b, .Recv, PRESENT, u64(at), n, true)
+
+			if at > b.recv_n {
+				win_set(c, b, .Recv, PRESENT, u64(at), n, true)
+			}
 
 			for &known in held[at:][:n] {
 				known = true
+			}
+
+			b.recv_held += new_ones
+
+			for b.recv_n < SPAN && held[b.recv_n] {
+				b.recv_n += 1
 			}
 		}
 	}
@@ -2991,6 +3000,115 @@ stream_unique_counts_what_is_new_and_compares_what_is_held :: proc(t: ^testing.T
 	}
 
 	testing.expect(t, whole > SPAN / 2, "too little was held to compare anything")
+}
+
+@(test)
+receive_stream_joins_pieces_in_any_order_and_refuses_changed_octets :: proc(t: ^testing.T) {
+	SPAN :: 24 * POOL_BLOCK
+	PIECE :: 3 * POOL_BLOCK
+	c := new(Connection)
+	defer free(c)
+	c.role = .Server
+	c.initialized = true
+	c.phase = .Established
+	made := recovery_init(
+		&c.model,
+		.Server,
+		[]u8{1},
+		[]u8{2},
+		nil,
+		nil,
+		c.floor.app_pkts[:],
+		c.model_streams[:],
+		1200,
+	)
+	testing.expect_value(t, made, Recovery_Error.None)
+	defer recovery_destroy(&c.model)
+	windows := Stream_Windows {
+		send      = 8 * POOL_BLOCK,
+		recv      = 8 * POOL_BLOCK,
+		send_pool = 8 * POOL_BLOCK,
+		recv_pool = 9 * POOL_BLOCK,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	c.recv_streams = {4, 4}
+	c.model.max_streams_recv = 4
+	c.model.recv_max_data = SPAN
+	c.model.max_stream_data_recv = SPAN
+	state := rand.create(9127)
+	context.random_generator = rand.default_random_generator(&state)
+	data := make([]u8, SPAN)
+	defer delete(data)
+	held := make([]bool, SPAN)
+	defer delete(held)
+
+	for &octet in data {
+		octet = u8(rand.int_max(256))
+	}
+
+	taken, refused, late := 0, 0, 0
+
+	for round := 0; taken < SPAN && round < 20_000; round += 1 {
+		at := max(taken + rand.int_max(windows.recv) - PIECE / 2, 0)
+		n := min(rand.int_max(PIECE) + 1, taken + windows.recv - at, SPAN - at)
+
+		if n <= 0 {
+			continue
+		}
+
+		frame := Stream_Frame {
+			offset = u64(at),
+			data   = data[at:][:n],
+			fin    = at + n == SPAN,
+		}
+		changed := at + rand.int_max(n)
+
+		if changed >= taken && held[changed] {
+			data[changed] ~= 0x40
+			testing.expect_value(t, receive_stream(c, frame), Connection_Error.Protocol)
+			data[changed] ~= 0x40
+			refused += 1
+		}
+
+		b := find_buf(c, 0)
+		late += 1 if b != nil && at > taken + b.recv_n else 0
+		testing.expect_value(t, receive_stream(c, frame), Connection_Error.None)
+
+		for &known in held[at:][:n] {
+			known = true
+		}
+
+		b = find_buf(c, 0)
+		ready, all := 0, 0
+
+		for taken + ready < SPAN && held[taken + ready] {
+			ready += 1
+		}
+
+		for known in held[taken:] {
+			all += 1 if known else 0
+		}
+
+		testing.expectf(t, b.recv_n == ready, "round %d: %d octets to read, not %d", round, b.recv_n, ready)
+		testing.expectf(t, b.recv_held == all, "round %d: %d octets held, not %d", round, b.recv_held, all)
+
+		if rand.int_max(3) == 0 {
+			out: [PIECE]u8
+			got, _, e := read(c, 0, out[:rand.int_max(PIECE) + 1])
+			testing.expect_value(t, e, Connection_Error.None)
+			testing.expect(t, slice.equal(out[:got], data[taken:][:got]), "an octet was read that was not sent")
+			taken += got
+		}
+
+		if testing.failed(t) {
+			return
+		}
+	}
+
+	testing.expect_value(t, taken, SPAN)
+	testing.expectf(t, refused > 20 && late > 20, "%d changed and %d early pieces prove little", refused, late)
 }
 
 @(test)
