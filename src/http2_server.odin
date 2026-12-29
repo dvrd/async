@@ -2774,9 +2774,10 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	sending := stream_sending(d.stream)
+	refused := stream_blocked(d.stream) && h2_driver_output_pending(d)
+	sending := refused || stream_sending(d.stream)
 
-	if sending && !streams {
+	if (sending || d.request_waits) && !streams {
 		d.idle_deadline = h2_driver_idle(d)
 	}
 
@@ -6570,7 +6571,7 @@ h2_server_memory_left :: proc(s: ^H2_Server, blocks: int) -> bool {
 	return budget.block_tally_may_take(budget.block_tally_read(&s._tally), s._blocks, blocks)
 }
 
-H2_REQUEST_WAIT :: 2 * time.Second
+H2_REQUEST_WAIT :: 5 * time.Second
 H2_ANSWER_BLOCKS :: 8
 H2_REQUEST_BLOCKS :: 4 + H2_ANSWER_BLOCKS
 

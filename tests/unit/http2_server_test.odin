@@ -2314,6 +2314,37 @@ h2_driver_closes_after_its_last_octets_left :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_driver_that_still_owes_something_is_not_idle :: proc(t: ^testing.T) {
+	ping := [17]u8{2 = 8, 3 = 6}
+	for owes in 0 ..< 8 {
+		output, refused, waits := owes & 1 != 0, owes & 2 != 0, owes & 4 != 0
+		o: H2_One
+		block := H2_ONE_GET
+		h2_one_init(&o, block[:], true)
+		defer h2_one_destroy(&o)
+		d := &o.s._driver
+		tls: Stream_TLS
+		stream := Stream{kind = .TLS_Server, _tls = &tls, _refused = refused}
+		d.stream, d.request_waits = &stream, waits
+		d.idle_timeout, d.close_timeout = 3 * time.Second, time.Hour
+		d.idle_deadline = h2_driver_idle(d)
+		d.hooks.streams = proc(_: rawptr) -> bool { return false }
+		if output {
+			fed := http2.connection_feed(&d.engine, ping[:], 1 << 20)
+			testing.expect_value(t, fed.consumed, len(ping))
+		}
+		testing.expect_value(t, h2_driver_output_pending(d), output)
+
+		for _ in 0 ..< 10 {
+			h2_driver_deadlines(d)
+			h2_one_advance(&o, time.Second)
+		}
+		busy := output && refused || waits
+		testing.expectf(t, (d.close_deadline == {}) == busy, "output %v, refused %v, request waits %v: closing %v", output, refused, waits, d.close_deadline != {})
+	}
+}
+
+@(test)
 h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 	o: H2_One
 	block := H2_ONE_GET
