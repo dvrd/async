@@ -378,7 +378,7 @@ heap_count_h2c_serve :: proc(t: ^testing.T, body: []u8) -> (allocations: int, se
 	}
 	defer heap_count_h2c_close(&c)
 	block := []u8{0x82, 0x86, 0x84, 0x41, 0x01, 'a', 0x0f, 0x2b, 0x01, 'h'}
-	testing.expect(t, heap_count_h2c_requests(t, &c, 256, 16, block), "the warm-up fills the tables")
+	testing.expect(t, heap_count_h2c_requests(t, &c, 256, 64, block), "the warm-up fills the tables")
 	heap_count_begin(run.worker)
 	served = heap_count_h2c_requests(t, &c, 320, 16, block)
 	allocations = heap_count_end()

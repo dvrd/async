@@ -1704,7 +1704,12 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	case .Serve_H2:
 		h := conn.h2
 
-		return h._self == h && !sync.atomic_load(&h._shutdown) && !h2_server_any_request(h)
+		return(
+			h._self == h &&
+			!sync.atomic_load(&h._shutdown) &&
+			!h2_server_any_request(h) &&
+			!h._driver.request_waits \
+		)
 	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
 	}
 
@@ -2457,7 +2462,7 @@ server_connection_unparked :: proc(conn: ^Server_Connection) {
 server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result) {
 	on_peer := result == .Waiting && server_connection_on_peer(conn)
 	sends_one := on_peer && tls_api.server_async_sends_record(conn.stream._tls.server)
-	tls_record_source_settle(&conn._records, sends_one)
+	tls_record_source_settle(&conn._records, sends_one, server_connection_holds_request(conn))
 	conn._records.established = conn.exchanged || server_connection_in_exchange(conn)
 	sync.atomic_store(&conn.unit_records, conn._records.unit_size)
 
@@ -2468,6 +2473,10 @@ server_connection_parked :: proc(conn: ^Server_Connection, result: Resume_Result
 		sync.atomic_store(&conn.unit_moved, stream_moved(&conn.stream))
 		sync.atomic_store(&conn.unit_until, max(until, 1))
 	}
+}
+
+server_connection_holds_request :: proc(conn: ^Server_Connection) -> bool {
+	return conn.phase == .Serve_H2 && conn.h2 != nil && conn.h2._driver.request_waits
 }
 
 server_connection_progressed :: proc(
@@ -2548,7 +2557,7 @@ server_connection_on_peer :: proc(conn: ^Server_Connection) -> bool {
 
 		d := &conn.h2._driver
 
-		return d.ingress_len > 0 || h2_driver_output_pending(d)
+		return d.ingress_len > 0 && !d.request_waits || h2_driver_output_pending(d)
 	}
 
 	return false

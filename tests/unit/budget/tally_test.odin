@@ -153,6 +153,8 @@ a_tally_may_take_what_its_rule_and_the_pool_allow :: proc(t: ^testing.T) {
 	assert(arena_init(&others, &f.pool) == .None)
 	testing.expect(t, block_tally_may_take({ blocks = 59 }, &f.pool))
 	testing.expect(t, !block_tally_may_take({ blocks = 60 }, &f.pool), "half of what is left")
+	testing.expect(t, block_tally_may_take({ blocks = 56 }, &f.pool, 4))
+	testing.expect(t, !block_tally_may_take({ blocks = 57 }, &f.pool, 4), "the last of four is over it")
 	testing.expect_value(t, tally_fill(&others, TALLY_SMALL_OCTETS, TALLY_BLOCKS - 1), TALLY_BLOCKS - 1)
 	testing.expect(t, block_tally_may_take({ blocks = 19 }, &f.pool), "the last block is for the small")
 	testing.expect(t, !block_tally_may_take({ blocks = 20 }, &f.pool))

@@ -21,11 +21,17 @@ Engine_Options :: struct {
 	reserve_tables:          bool,
 	stream_allocator:        mem.Allocator,
 	window:                  Window_Source,
+	stream_gate:             Stream_Gate,
 }
 
 Window_Source :: struct {
 	size: proc(user: rawptr, least, most: i64) -> i64,
 	user: rawptr,
+}
+
+Stream_Gate :: struct {
+	admits: proc(user: rawptr) -> bool,
+	user:   rawptr,
 }
 
 Buffer_Source :: struct {
@@ -46,6 +52,7 @@ Resolved_Engine_Options :: struct {
 	reserve_tables:                                            bool,
 	stream_allocator:                                          mem.Allocator,
 	window:                                                    Window_Source,
+	stream_gate:                                               Stream_Gate,
 }
 
 Connection :: struct {
@@ -202,6 +209,7 @@ connection_options_resolve :: proc(
 		options.reserve_tables,
 		options.stream_allocator,
 		options.window,
+		options.stream_gate,
 	}, {}
 }
 

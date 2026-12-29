@@ -9,6 +9,7 @@ import "core:time"
 import "budget"
 import http_api "http"
 import rt "runtime"
+import tls_api "tls"
 
 @(test)
 server_date_is_the_current_second :: proc(t: ^testing.T) {
@@ -1832,6 +1833,48 @@ server_connection_renews_its_record_time_once_it_holds_nothing :: proc(t: ^testi
 	testing.expect_value(t, conn.unit_credit, i64(SERVER_RECORD_EVICT_QUIET))
 	testing.expect_value(t, conn.unit_records, 0)
 	testing.expect_value(t, conn.unit_until, 0)
+}
+
+@(test)
+server_connection_whose_request_waits_is_neither_idle_nor_on_its_client :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	conn, h, server := new(Server_Connection), new(H2_Server), new(tls_api.Server_Async_Conn)
+	defer {
+		free(conn)
+		free(h)
+		free(server)
+	}
+	tls := Stream_TLS{server = server}
+	conn.phase, conn.h2, h._self, conn.stream._tls = .Serve_H2, h, h, &tls
+	records := tls_record_source_init(&conn._records, &pool, context.allocator)
+	defer tls_record_source_end(&conn._records)
+	conn._records.settles = true
+	input := records.take(records.user, TLS_RECORD_BYTES)
+	d := &h._driver
+	d.ingress, d.ingress_len = input[:64], 14
+
+	server_connection_parked(conn, .Waiting)
+	testing.expect(t, server_connection_idle(conn), "a part of a frame is no request")
+	testing.expect(t, server_connection_on_peer(conn), "its client owes the rest of the frame")
+	testing.expect_value(t, conn._records.unit_size, TLS_UNIT_RECORDS)
+
+	d.request_waits = true
+	server_connection_parked(conn, .Waiting)
+	testing.expect(t, !server_connection_idle(conn), "a connection with a request is shed as idle")
+	testing.expect(t, !server_connection_on_peer(conn), "it is the server that has no memory")
+	testing.expect_value(t, conn._records.unit_size, 1)
+
+	records.give(records.user, input, TLS_RECORD_BYTES)
+	d.ingress, d.ingress_len, d.request_waits = nil, 0, false
+	server_connection_parked(conn, .Waiting)
+	testing.expect_value(t, conn._records.unit_size, 0)
 }
 
 @(test)

@@ -225,14 +225,35 @@ A worker served a connection again and again without a pause although nothing co
 - One that read no answer until 64 frames waited for it, and then sent more: requests, uploads, resets or SETTINGS.
 - One whose requests the server reset, the newest first, and that acknowledged nothing. 20 requests and a faulty frame of 13 octets for each are enough.
 
-Four such clients kept every core of a server with v0.16.2 busy. Such a connection now waits. Of 33 ways to stay silent, each measured with 4 and with 60 clients, none takes more than 4% of one core.
+Four such clients kept every core of a server with v0.16.2 busy. Such a connection now waits. Of 33 ways to stay silent, none takes more than 1% of one core with 4 clients, or 10% with 60.
 
 **Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba)** sees more exact answers:
 
-- `connection_lifecycle` goes on until a whole round over the closing streams moved nothing. It stopped at the first one that had to wait. `.Yield` now means that the work budget was used up. `.Backpressure` with `.Control` means that a stream waits for an acknowledgement or for room in the output queue: call again after input or a write. It answered `.Yield` for as long as a closing stream was unfinished.
+- `connection_lifecycle` goes on until a whole round over the closing streams moved nothing. It stopped at the first one that had to wait. `.Yield` means that another call moves on. `.Backpressure` with `.Control` means that a stream waits for an acknowledgement or for room in the output queue: call again after input or a write. It answered `.Yield` for as long as a closing stream was unfinished.
 - `work_used` counts what moved, and the closed streams that wait for `connection_reap`. An attempt that failed no longer counts, so it can tell whether another call is worth it.
 - A faulty frame no longer waits for one of the few PING and SETTINGS places (`pending_pings`, `pending_settings`) that its reset needs. The acknowledgement that frees a place can lie behind that frame in the same input, and a host with a small work budget then stood still.
 - New: `connection_frame_refused` tells whether heads and other frames would be answered with `Limit_Exceeded` now. It turns false once the queued output is written, or once a reset on its way is queued.
+
+### A crowd over HTTP/2 gets its answers instead of losing its connections
+
+A browser asks for a page and its 30 files in one packet. When thousands of clients do that at the same moment, the server needs more memory for an instant than it has. A connection held six TLS records (100 KB) while its requests were taken in several turns, the others waited in line for records, and the server closes the newest connections when that line gets long. A request that found no memory was refused at once. Clients with one such burst each, 50 ms away from a server with four workers:
+
+| Server | Clients × requests | Answered by v0.16.2 | Answered now |
+| --- | --- | --- | --- |
+| 1 GiB | 1,500 × 100 | 137,400 of 150,000 | 148,600 |
+| 1 GiB | 3,000 × 31 | 59,900 of 93,000, 1,049 connections closed | 92,800, none closed |
+| 1 GiB | 6,000 × 31 | 26,900 of 186,000, 5,123 closed | 184,300, none closed |
+| 1 GiB | 10,000 × 31 | 28,300 of 310,000, 9,079 closed | 267,200, 1,297 turned away with a GOAWAY |
+| 256 MB | 1,000 × 31 | 6,900 of 31,000, 775 closed | 24,500, 223 closed |
+| 256 MB | 2,500 × 31 | 11,500 of 77,500, 2,127 closed | 25,000, 1,707 closed |
+
+- A connection takes what its client sent in one go and gives the records back. It answers after every 32 requests, so that its queue has room for the answers.
+- A request that finds no memory waits, for up to 2 s, and is then refused with REFUSED_STREAM as before. Requests over HTTP/1.1 wait already. A waiting request stays in the record it came in and holds nothing else. It is refused at once while less than a quarter of the TLS records are free, and while another request of its connection waits for the client: for the rest of an upload, or for window.
+
+**Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba):**
+
+- `connection_feed` ended with `.Yield` after a request that its host refused, with input left. It now goes on until the input or the work budget is used up.
+- New, and off unless a host sets it: `Engine_Options.stream_gate`. The engine asks `admits` before it opens a stream for a request. After a `false`, `connection_feed` answers `.Backpressure` with the reason `.Streams` and keeps the request. The host feeds again when it has room, and the engine asks again. No timer runs for such a request, so the host has to end the wait.
 
 ### A client that reads no answer holds one TLS record, not six
 
@@ -244,7 +265,7 @@ A TLS connection takes its records from the pool as a unit of six, 100 KB. It ke
 Measured on that server with attackers that come back as soon as they are cut, while other clients send single requests, pages of 31 requests and uploads. With 800 attackers every request over HTTP/1.1 failed. Now all are served, as fast as without them. With 5,000, of which 2,550 are connected and hold every record all the time, all are still served, and an upload of 1 MiB now and then takes 1 to 1.8 s instead of 0.6.
 
 - **Hosts check:** nothing in code. While connections wait for records, a client that stops reading for more than `record_wait_timeout / 2` can be closed, however much it read before.
-- Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one`. `server_connection_moved` is `stream_moved`.
+- Root: `TLS_Record_Source.unit_held` is `unit_size`, the records of its unit a connection still holds, and `tls_record_source_settle` takes `sends_one` and `waits`. `server_connection_moved` is `stream_moved`.
 - `Server_Async_Stats.moved_bytes` and `server_async_moved` in `shared:async/tls` are gone.
 
 ### An unread answer leaves 22 KB in the kernel, not 417 (Linux)

@@ -365,12 +365,22 @@ tls_record_shelve :: proc(source: ^TLS_Record_Source, buffer: [^]u8, size: int) 
 	}
 }
 
-tls_record_source_settle :: proc(source: ^TLS_Record_Source, sends_one: bool) {
+tls_record_source_settle :: proc(source: ^TLS_Record_Source, sends_one: bool, waits := false) {
 	out := source.unit_size - source.unit_home
 
-	if out == 0 || out == 1 && sends_one {
+	if out == 0 || out == 1 && sends_one || waits {
 		tls_record_unit_give(source)
 	}
+}
+
+tls_records_ample :: proc(source: ^TLS_Record_Source) -> bool {
+	if source.pool.storage == nil || source.worker == 0 {
+		return true
+	}
+
+	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
+
+	return 4 * budget.block_pool_reach(shard) >= budget.block_pool_capacity(shard)
 }
 
 tls_record_charge :: proc(source: ^TLS_Record_Source, charged: int) -> bool {

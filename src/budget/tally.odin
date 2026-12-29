@@ -67,14 +67,16 @@ block_tally_most :: proc(pool: ^Block_Pool) -> int {
 	return min(capacity, max(BLOCK_TALLY_KEPT.blocks, alone))
 }
 
-block_tally_may_take :: proc(tally: Block_Tally, pool: ^Block_Pool) -> bool {
+block_tally_may_take :: proc(tally: Block_Tally, pool: ^Block_Pool, count := 1) -> bool {
+	assert(count > 0)
+
 	if !pool.fixed {
 		return true
 	}
 
-	admitted := block_tally_admits(tally.blocks, BLOCK_TALLY_KEPT.blocks, pool)
+	last := tally.blocks + count - 1
 
-	return admitted && block_pool_has(pool, 1)
+	return block_tally_admits(last, BLOCK_TALLY_KEPT.blocks, pool) && block_pool_has(pool, count)
 }
 
 block_tally_above_kept :: proc(tally: Block_Tally) -> bool {

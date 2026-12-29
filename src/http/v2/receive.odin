@@ -54,6 +54,7 @@ Receive_State :: struct {
 	_phase:                               Receive_Phase,
 	_first_settings_seen, _ready:         bool,
 	_credit_defer_input:                  bool,
+	_stream_waits:                        bool,
 	_frame_connection_charged, _frame_stream_charged, _data_prepared, _data_committed: bool,
 	_selected_handle:              Stream_Handle,
 	_selected_runtime:             ^Stream_Runtime,
@@ -210,9 +211,13 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 	c._busy = true
 	result := receive_feed(s, src, budget)
 
-	for s._sink._pending != nil {
+	for s._sink._pending != nil || lifecycle_disposal_pending(s) {
 		lifecycle_disposal_finish(c)
-		sink_deliver(c)
+
+		if s._sink._pending != nil {
+			sink_deliver(c)
+		}
+
 		c._busy = true
 
 		if result.error != nil { break }
@@ -240,6 +245,18 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 	}
 
 	return result
+}
+
+receive_stream_waits :: proc(s: ^Connection_State) -> bool {
+	gate, header := s._options.stream_gate, s._inbound._header
+
+	if gate.admits == nil || s._config.role != .Server { return false }
+	if header.kind != .Headers || header.length == 0 { return false }
+	if header.stream_id & 1 == 0 { return false }
+	if header.stream_id <= s._streams._last_remote { return false }
+	if !lifecycle_remote_open_allowed(s, header.stream_id) { return false }
+
+	return !gate.admits(gate.user)
 }
 
 Stream_Receive :: struct {
@@ -291,7 +308,7 @@ connection_receive_progress :: proc(c: ^Connection) -> (Receive_Progress, bool) 
 	case .Preface:
 		receiving = r._preface_at > 0
 	case .Header:
-		receiving = r._header_at > 0 || open_block
+		receiving = r._header_at > 0 && !r._stream_waits || open_block
 	case .Payload:
 		borrowed := r._scratch != nil && c._state._options.scratch.take != nil
 		receiving = r._header.kind != .Data || open_block || borrowed
@@ -587,6 +604,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				r._phase = .Header
 			}
 		case .Header:
+			r._stream_waits = false
+
 			if result.consumed == len(src) {
 				result.status = .Need_Input
 				return result
@@ -641,6 +660,12 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				if error, scope := continuation_frame_gate(&r._block, header); error != nil {
 					receive_terminal(s, error, scope)
 					continue
+				}
+
+				if receive_stream_waits(s) {
+					r._stream_waits = true
+					result.status, result.reason = .Backpressure, .Streams
+					return result
 				}
 
 				if u8(header.kind) == FRAME_PRIORITY_UPDATE && r._priority_left > 0 {

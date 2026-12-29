@@ -1735,6 +1735,7 @@ internal	H1_Transfer.confirmed	field	int
 internal	H1_Upgrade	struct	struct
 internal	H1_Upgrade.stream	field	^Stream
 internal	H1_Upgrade.prefetched	field	[]u8
+internal	H2_BATCH_REQUESTS	const	untyped integer
 internal	H2_Buffer_Source	alias	http2_api.Buffer_Source
 internal	H2_Buffer_Source	target	struct
 internal	H2_Buffer_Source.take	field	proc(user: rawptr) -> []u8
@@ -1851,6 +1852,9 @@ internal	H2_Driver.stream_settled	field	bool
 internal	H2_Driver.yield	field	bool
 internal	H2_Driver.engine_more	field	bool
 internal	H2_Driver.fed_yield	field	bool
+internal	H2_Driver.request_waits	field	bool
+internal	H2_Driver.wait_over	field	bool
+internal	H2_Driver.wait_until	field	Deadline
 internal	H2_Driver.held_resumes	field	int
 internal	H2_Driver.scope	field	budget.Scope
 internal	H2_Driver.scope_owned	field	bool
@@ -1890,6 +1894,7 @@ internal	H2_Driver_Hooks.busy	field	proc(owner: rawptr) -> bool
 internal	H2_Driver_Hooks.pool_admit	field	proc(owner: rawptr, state: ^H2_Tunnel_State, room, wants, blocked: bool) -> bool
 internal	H2_Driver_Hooks.pool_took	field	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	H2_Driver_Hooks.unstored	field	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
+internal	H2_Driver_Hooks.refuses	field	proc(owner: rawptr) -> bool
 internal	H2_ENGINE_PROBE_BYTES	const	type_of(mem.Megabyte)
 internal	H2_Engine_Options	alias	http2_api.Engine_Options
 internal	H2_Engine_Options	target	struct
@@ -1906,6 +1911,7 @@ internal	H2_Engine_Options.sections	field	Buffer_Source
 internal	H2_Engine_Options.reserve_tables	field	bool
 internal	H2_Engine_Options.stream_allocator	field	mem.Allocator
 internal	H2_Engine_Options.window	field	Window_Source
+internal	H2_Engine_Options.stream_gate	field	Stream_Gate
 internal	H2_Error	alias	http2_api.Error
 internal	H2_Error	target	union #shared_nil
 internal	H2_Error	variant	HTTP2_Error
@@ -2046,6 +2052,8 @@ internal	H2_REAP_ROUNDS	const	untyped integer
 internal	H2_REFILL_TOKENS	const	untyped integer
 internal	H2_REQUESTS_INITIAL	const	untyped integer
 internal	H2_REQUESTS_KEPT	const	untyped integer
+internal	H2_REQUEST_BLOCKS	const	untyped integer
+internal	H2_REQUEST_WAIT	const	type_of(time.Second)
 internal	H2_Ready_Event	alias	http2_api.Ready_Event
 internal	H2_Ready_Event	target	struct
 internal	H2_Request	struct	struct
@@ -4166,6 +4174,7 @@ internal	h2_credit_wait_paid	proc	proc(w: H2_Credit_Wait, rate, sent_stream, sen
 internal	h2_credit_wait_park	proc	proc(w: ^H2_Credit_Wait, awaited: H2_Server_Credit, now, sent_stream, sent_connection: i64)
 internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
+internal	h2_driver_batch_taken	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_ready	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_settle	proc	proc(d: ^H2_Driver)
@@ -4181,6 +4190,7 @@ internal	h2_driver_event_tunnel	proc	proc(d: ^H2_Driver, event: ^http2.Event_Pay
 internal	h2_driver_expired	proc	proc(d: ^H2_Driver, deadline: Deadline) -> bool
 internal	h2_driver_fatal	proc	proc(error: http2.Error) -> bool
 internal	h2_driver_feed	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_find_record	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_finished	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_forget_clock	proc	proc(d: ^H2_Driver)
 internal	h2_driver_frame_progress	proc	proc(d: ^H2_Driver)
@@ -4205,6 +4215,7 @@ internal	h2_driver_output_tick	proc	proc(d: ^H2_Driver) -> i64
 internal	h2_driver_read	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_reap	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_record	proc	proc(d: ^H2_Driver, error: Error)
+internal	h2_driver_records_ample	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_refuses	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> bool
 internal	h2_driver_response_fields	proc	proc(d: ^H2_Driver, head: ^H2_Head, status: HTTP_Status, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := "") -> ([]hpack.Field, bool)
@@ -4220,7 +4231,7 @@ internal	h2_driver_trim	proc	proc(d: ^H2_Driver)
 internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_tunnels_stepped	proc	proc(d: ^H2_Driver)
-internal	h2_driver_unstored	proc	proc(d: ^H2_Driver, error: http2.Error) -> bool
+internal	h2_driver_unstored	proc	proc(d: ^H2_Driver, error: http2.Error)
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
@@ -4291,8 +4302,10 @@ internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status
 internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
+internal	h2_server_admits	proc	proc(user: rawptr) -> bool
 internal	h2_server_answer	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, x: ^Exchange_Body, store: ^Exchange_Store)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool
+internal	h2_server_awaits_client	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_begin	proc	proc(s: ^H2_Server, task: ^Task, stream: ^Stream, config: H2_Server_Config, handler: H2_Handler, user: rawptr) -> Error
 internal	h2_server_blocks	proc	proc(s: ^H2_Server) -> ^budget.Block_Pool
 internal	h2_server_blocks_destroy	proc	proc(s: ^H2_Server)
@@ -4335,6 +4348,7 @@ internal	h2_server_frame_release	proc	proc(storage: []u8, user: rawptr)
 internal	h2_server_free_slot	proc	proc(s: ^H2_Server) -> int
 internal	h2_server_free_stream	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
+internal	h2_server_head_waits	proc	proc(d: ^H2_Driver, st: ^H2_Server_Stream) -> bool
 internal	h2_server_heap_bytes	proc	proc(config: H2_Server_Config, tls: bool) -> int
 internal	h2_server_keep_head	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, head: http.Response_Head) -> Error
 internal	h2_server_list_first	proc	proc(s: ^H2_Server) -> int
@@ -4342,6 +4356,7 @@ internal	h2_server_list_fit	proc	proc(s: ^H2_Server, list: ^[]^H2_Server_Stream,
 internal	h2_server_lists_free	proc	proc(s: ^H2_Server, allocator: mem.Allocator)
 internal	h2_server_lists_init	proc	proc(s: ^H2_Server, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_memory_left	proc	proc(s: ^H2_Server, blocks: int) -> bool
 internal	h2_server_newest	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_next_tick	proc	proc(s: ^H2_Server, period: time.Duration) -> Deadline
@@ -4378,6 +4393,7 @@ internal	h2_server_ready_take	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_ready_woken	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_refused	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_refused_wake	proc	proc(s: ^H2_Server)
+internal	h2_server_refuses	proc	proc(owner: rawptr) -> bool
 internal	h2_server_release	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_request	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> ^H2_Server_Stream
 internal	h2_server_request_allocator	proc	proc(s: ^H2_Server) -> mem.Allocator
@@ -4802,6 +4818,7 @@ internal	server_connection_h2	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_h2_allocator	proc	proc(conn: ^Server_Connection) -> mem.Allocator
 internal	server_connection_h2_heap	proc	proc(conn: ^Server_Connection) -> ^budget.Slot_Heap
 internal	server_connection_h2_record	proc	proc(conn: ^Server_Connection) -> ^H2_Server
+internal	server_connection_holds_request	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
@@ -5033,7 +5050,7 @@ internal	tls_record_shelve	proc	proc(source: ^TLS_Record_Source, buffer: [^]u8, 
 internal	tls_record_source	proc	proc(records: TLS_Records) -> ^TLS_Record_Source
 internal	tls_record_source_end	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
-internal	tls_record_source_settle	proc	proc(source: ^TLS_Record_Source, sends_one: bool)
+internal	tls_record_source_settle	proc	proc(source: ^TLS_Record_Source, sends_one: bool, waits := false)
 internal	tls_record_source_waits	proc	proc(source: ^TLS_Record_Source, records: ^tls_api.Server_Async_Records, runtime: ^Runtime, task: ^Task, control: []u8)
 internal	tls_record_source_wake	proc	proc(user: rawptr) -> bool
 internal	tls_record_stand	proc	proc(records: TLS_Records, bytes: int) -> bool
@@ -5046,6 +5063,7 @@ internal	tls_record_unstand	proc	proc(records: TLS_Records)
 internal	tls_record_wait	proc	proc(user: rawptr, size, count: int) -> TLS_Record_Wait
 internal	tls_record_wait_end	proc	proc(source: ^TLS_Record_Source)
 internal	tls_record_wait_overdue	proc	proc(source: ^TLS_Record_Source, now, limit: i64) -> bool
+internal	tls_records_ample	proc	proc(source: ^TLS_Record_Source) -> bool
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram

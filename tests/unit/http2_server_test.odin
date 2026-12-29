@@ -588,21 +588,15 @@ h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
 	d.refill_at = deadline_after(&r, 0)
 	testing.expect(t, !h2_driver_output_full(d), "an empty queue")
 
-	PING :: "\x00\x00\x08\x06\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00"
-	input := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" +
-		PING + PING + PING + PING
-	ingress: [256]u8
-	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], input)
-
-	for _ in 0 ..< 16 {
-		h2_driver_feed(d)
+	payload: [8]u8
+	for http2.control_enqueue_state(d.engine._state, {length = 8, kind = .Ping}, payload[:]) == nil {
+		testing.expect(t, !d.failed, "the connection lives")
 	}
 
 	status, _ := http2.connection_output_status(&d.engine)
 	testing.expect_value(t, status.limit, 4)
 	testing.expect_value(t, status.count, 4)
 	testing.expect(t, h2_driver_output_full(d), "a queue at its limit")
-	testing.expect(t, !d.failed, "the connection lives")
 }
 
 @(test)
@@ -3055,11 +3049,18 @@ H2_Refused_Answer :: enum {
 @(test)
 h2_server_a_refused_answer_waits_without_a_yield :: proc(t: ^testing.T) {
 	for kind in H2_Refused_Answer {
-		h2_refused_answer_case(t, kind)
+		h2_refused_answer_case(t, kind, true)
 	}
 }
 
-h2_refused_answer_case :: proc(t: ^testing.T, kind: H2_Refused_Answer) {
+@(test)
+h2_server_builds_an_answer_only_once_there_is_room :: proc(t: ^testing.T) {
+	for kind in H2_Refused_Answer {
+		h2_refused_answer_case(t, kind, false)
+	}
+}
+
+h2_refused_answer_case :: proc(t: ^testing.T, kind: H2_Refused_Answer, sendable: bool) {
 	o: H2_One
 	block := H2_ONE_GET
 	h2_one_init(&o, block[:], true)
@@ -3079,6 +3080,17 @@ h2_refused_answer_case :: proc(t: ^testing.T, kind: H2_Refused_Answer) {
 	}
 
 	defer st.response_trailers = nil
+	impossible := http.Response_Head{status = HTTP_Status(1000)}
+	many: [256]http.Header
+
+	if !sendable {
+		switch kind {
+		case .Head:      st.head = &impossible
+		case .Too_Large: st.answer = 1000
+		case .Trailers:  st.response_trailers = many[:]
+		}
+	}
+
 	output :: proc(kind: H2_Refused_Answer, s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		if kind == .Trailers {
 			moved, _ := h2_server_output_trailers(s, st)
@@ -3094,9 +3106,11 @@ h2_refused_answer_case :: proc(t: ^testing.T, kind: H2_Refused_Answer) {
 	d.yield, st.ready = false, false
 	testing.expectf(t, !output(kind, s, st), "%v: the engine refuses it", kind)
 	testing.expectf(t, st.ready && !d.yield, "%v: the stream is ready, the turn may end", kind)
+	testing.expectf(t, !st.request.closed, "%v: built without room", kind)
 
 	h2_one_written(&d.engine)
 	testing.expectf(t, output(kind, s, st), "%v: it goes out once there is room", kind)
+	testing.expectf(t, st.request.closed == !sendable, "%v: closed is %v", kind, st.request.closed)
 }
 
 @(test)
@@ -4945,7 +4959,7 @@ h2_refusal_sink :: proc(user: rawptr, event: ^http2.Event_Payload) {
 	_ = h2_server_event(k.server, event)
 }
 
-h2_refusal_server :: proc(r: ^Runtime, request_bytes: int, streams := 4) -> ^H2_Server {
+h2_refusal_server :: proc(r: ^Runtime, request_bytes: int, streams := 4, records := 0, waits := false) -> ^H2_Server {
 	heap := runtime.heap_allocator()
 	s := new(H2_Server, heap)
 	s._self = s
@@ -4970,10 +4984,14 @@ h2_refusal_server :: proc(r: ^Runtime, request_bytes: int, streams := 4) -> ^H2_
 		enable_push         = false,
 		promise_policy      = .Decline,
 	}
+	if waits {
+		options.stream_gate = {admits = h2_server_admits, user = s}
+		s._driver.hooks = {owner = s, refuses = h2_server_refuses}
+	}
 	config := http2.Config {
 		role                    = .Server,
 		limits                  = limits,
-		initial_stream_capacity = 2 * streams,
+		initial_stream_capacity = records if records > 0 else 2 * streams,
 	}
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	return s
@@ -5453,11 +5471,15 @@ h2_server_tells_a_request_whose_body_found_no_memory :: proc(t: ^testing.T) {
 	h2_pool_frame(&wire, 0, 1, 3, body[:])
 	h2_pool_frame(&wire, 1, 5, 5, get[:])
 	ingress: [512]u8
-	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], wire[:])
+	first := 9 + len(post) + 9
+	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], wire[:first])
 	memory := &d.engine._state._stream_allocator
 	kept := memory^
 	memory^ = { coding_test_refusing_allocator, nil }
 	rounds := 0
+	for h2_driver_feed(d) && rounds < 100 do rounds += 1
+	testing.expect_value(t, d.ingress_len, 0)
+	d.ingress_len = copy(ingress[:], wire[first:])
 	for h2_driver_feed(d) && rounds < 100 do rounds += 1
 	memory^ = kept
 
@@ -5476,6 +5498,447 @@ h2_server_tells_a_request_whose_body_found_no_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, codes[1], u32(http2.Error_Code.Cancel))
 	testing.expect_value(t, codes[3], u32(http2.Error_Code.Refused_Stream))
 	testing.expect_value(t, codes[5], 0)
+}
+
+H2_Burst_Case :: struct {
+	requests: int,
+	memory:   bool,
+	work:     int,
+	taken:    int,
+	open:     int,
+	refused:  int,
+}
+
+@(test)
+h2_driver_one_feed_takes_a_burst_of_requests :: proc(t: ^testing.T) {
+	bursts := [?]H2_Burst_Case {
+		{8, true, 32_768, 8, 8, 0},
+		{8, false, 32_768, 8, 1, 7},
+		{8, false, 60, 2, 1, 0},
+		{H2_BATCH_REQUESTS + 8, true, 32_768, H2_BATCH_REQUESTS + 1, H2_BATCH_REQUESTS, 0},
+	}
+
+	for burst in bursts {
+		h2_burst_case(t, burst)
+	}
+}
+
+H2_Burst :: struct {
+	r:       Runtime,
+	s:       ^H2_Server,
+	sink:    H2_Refusal_Sink,
+	peer:    H2_Pool_Peer,
+	ingress: [1024]u8,
+	octets:  int,
+}
+
+h2_burst_make :: proc(requests: int, records := 1) -> ^H2_Burst {
+	heap := runtime.heap_allocator()
+	b := new(H2_Burst, heap)
+	assert(init(&b.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	b.s = h2_refusal_server(&b.r, 0, requests, records)
+	b.sink = {b.s}
+	d := &b.s._driver
+	d.refill_at = deadline_after(&b.r, 0)
+	assert(http2.connection_sink(&d.engine, h2_refusal_sink, &b.sink) == nil)
+	b.peer.out.allocator, b.peer.inbox.allocator = heap, heap
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	h2_refusal_feed(b.s, wire[:], &b.peer)
+	clear(&wire)
+	get := H2_ONE_GET
+	for i in 0 ..< requests do h2_pool_frame(&wire, 1, 5, u32(2 * i + 1), get[:])
+	d.ingress, d.ingress_len = b.ingress[:], copy(b.ingress[:], wire[:])
+	assert(d.ingress_len == len(wire))
+	b.octets = len(wire)
+	return b
+}
+
+h2_burst_free :: proc(b: ^H2_Burst) {
+	h2_refusal_server_free(b.s)
+	delete(b.peer.out)
+	delete(b.peer.inbox)
+	assert(destroy(&b.r) == nil)
+	free(b, runtime.heap_allocator())
+}
+
+h2_burst_case :: proc(t: ^testing.T, burst: H2_Burst_Case) {
+	b := h2_burst_make(burst.requests)
+	defer h2_burst_free(b)
+	s, d := b.s, &b.s._driver
+	d.limits.work_per_feed = burst.work
+	memory := &d.engine._state._streams._allocator
+	kept := memory^
+	if !burst.memory do memory^ = { coding_test_refusing_allocator, nil }
+	fed := h2_driver_feed(d)
+	memory^ = kept
+
+	frame := b.octets / burst.requests
+	testing.expectf(t, fed && !d.failed, "%v: the feed moved nothing", burst)
+	testing.expectf(t, (b.octets - d.ingress_len) / frame == burst.taken, "%v: %d octets of %d are left", burst, d.ingress_len, b.octets)
+	h2_pool_drain(&d.engine, &b.peer, 1 << 30)
+	codes := h2_refusal_codes(b.peer.out[:], 2 * burst.requests)
+	defer delete(codes)
+	refused := 0
+	for code in codes do if code == u32(http2.Error_Code.Refused_Stream) do refused += 1
+	testing.expectf(t, refused == burst.refused, "%v: %d are refused", burst, refused)
+	testing.expectf(t, len(h2_server_slots(s)) == burst.open, "%v: %d are open", burst, len(h2_server_slots(s)))
+
+	if burst.memory {
+		_ = h2_driver_feed(d)
+		testing.expectf(t, d.ingress_len == 0, "%v: the next feed leaves %d octets", burst, d.ingress_len)
+	}
+}
+
+@(test)
+h2_driver_a_feed_that_grows_its_records_does_no_more_than_one_that_need_not :: proc(t: ^testing.T) {
+	for work in 1 ..= 400 {
+		taken: [2]int
+
+		for records, i in ([2]int{1, 24}) {
+			b := h2_burst_make(12, records)
+			defer h2_burst_free(b)
+			d := &b.s._driver
+			d.limits.work_per_feed = work
+			_ = h2_driver_feed(d)
+			taken[i] = b.octets - d.ingress_len
+		}
+
+		testing.expectf(t, taken[0] <= taken[1], "%d units of work: %d octets, %d", work, taken[0], taken[1])
+	}
+}
+
+H2_WAITING_BLOCKS :: 2 * H2_REQUEST_BLOCKS
+
+H2_Waiting :: struct {
+	r:       Runtime,
+	region:  []u8,
+	pool:    budget.Block_Pool,
+	blocks:  [H2_WAITING_BLOCKS][^]u8,
+	taken:   int,
+	s:       ^H2_Server,
+	sink:    H2_Refusal_Sink,
+	peer:    H2_Pool_Peer,
+	ingress: [512]u8,
+}
+
+h2_waiting_make :: proc(requests: ..u32) -> ^H2_Waiting {
+	heap := runtime.heap_allocator()
+	w := new(H2_Waiting, heap)
+	assert(init(&w.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	region, allocated := mem.alloc_bytes(H2_WAITING_BLOCKS * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	w.region = region
+	assert(budget.block_pool_init_fixed(&w.pool, region, REQUEST_BLOCK_BYTES, H2_WAITING_BLOCKS, nil) == .None)
+	w.s = h2_refusal_server(&w.r, 0, waits = true)
+	w.s._blocks = &w.pool
+	w.sink = {w.s}
+	d := &w.s._driver
+	d.refill_at = deadline_after(&w.r, 0)
+	assert(http2.connection_sink(&d.engine, h2_refusal_sink, &w.sink) == nil)
+	w.peer.out.allocator, w.peer.inbox.allocator = heap, heap
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	h2_refusal_feed(w.s, wire[:], &w.peer)
+	h2_waiting_take(w, len(w.blocks))
+	h2_waiting_ask(w, 5, ..requests)
+	return w
+}
+
+h2_waiting_free :: proc(w: ^H2_Waiting) {
+	h2_refusal_server_free(w.s)
+	h2_waiting_give(w, w.taken)
+	budget.block_pool_destroy(&w.pool)
+	pool_region_free(w.region)
+	delete(w.peer.out)
+	delete(w.peer.inbox)
+	assert(destroy(&w.r) == nil)
+	free(w, runtime.heap_allocator())
+}
+
+h2_waiting_take :: proc(w: ^H2_Waiting, count: int) {
+	assert(budget.block_take_all(&w.pool, w.blocks[w.taken:][:count]) == nil)
+	w.taken += count
+}
+
+h2_waiting_give :: proc(w: ^H2_Waiting, count: int) {
+	for _ in 0 ..< count {
+		w.taken -= 1
+		budget.block_give(&w.pool, w.blocks[w.taken])
+	}
+}
+
+h2_waiting_ask :: proc(w: ^H2_Waiting, flags: u8, requests: ..u32) {
+	d := &w.s._driver
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	get := H2_ONE_GET
+	for id in requests do h2_pool_frame(&wire, 1, flags, id, get[:])
+	d.ingress = w.ingress[:]
+	d.ingress_len += copy(d.ingress[d.ingress_len:], wire[:])
+}
+
+h2_waiting_expect :: proc(
+	t: ^testing.T,
+	w: ^H2_Waiting,
+	waits: bool,
+	open, refused: int,
+	loc := #caller_location,
+) {
+	d := &w.s._driver
+	h2_pool_drain(&d.engine, &w.peer, 1 << 30)
+	_, code, resets := h2_refusal_resets(&w.peer)
+	held := 0
+	for st in h2_server_slots(w.s) do if st != nil do held += 1
+	testing.expect_value(t, d.request_waits, waits, loc = loc)
+	testing.expect_value(t, held, open, loc = loc)
+	testing.expect_value(t, resets, refused, loc = loc)
+	testing.expect(t, resets == 0 || code == u32(http2.Error_Code.Refused_Stream), loc = loc)
+	testing.expect(t, (d.ingress_len == 0) == !waits, "input is left only while a request waits", loc = loc)
+	testing.expect(t, waits || !d.wait_over && d.wait_until == {}, "a wait that is over left a trace", loc = loc)
+}
+
+h2_waiting_advance :: proc(w: ^H2_Waiting, d: time.Duration) {
+	w.r.started._nsec -= i64(d)
+}
+
+@(test)
+h2_driver_one_feed_takes_no_more_than_its_work :: proc(t: ^testing.T) {
+	for work in 1 ..= 128 {
+		w := h2_waiting_make(1, 3, 5, 7)
+		defer h2_waiting_free(w)
+		d := &w.s._driver
+		d.limits.work_per_feed = work
+		d.wait_until = h2_driver_after(d, 0)
+		h2_waiting_advance(w, time.Millisecond)
+		octets := d.ingress_len
+		_ = h2_driver_feed(d)
+		taken := octets - d.ingress_len
+		testing.expectf(t, taken > 0 && taken <= work, "%d octets for %d units of work", taken, work)
+	}
+}
+
+@(test)
+h2_server_a_request_waits_until_there_is_memory_for_it :: proc(t: ^testing.T) {
+	w := h2_waiting_make(1, 3)
+	defer h2_waiting_free(w)
+	d := &w.s._driver
+
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, true, 0, 0)
+	h2_waiting_advance(w, H2_REQUEST_WAIT - 200 * time.Millisecond)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, true, 0, 0)
+
+	h2_waiting_give(w, H2_REQUEST_BLOCKS - 1)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, true, 0, 0)
+	h2_waiting_give(w, 1)
+	testing.expect(t, h2_driver_feed(d), "a request that is served moves the connection on")
+	h2_waiting_expect(t, w, true, 1, 0)
+	h2_waiting_advance(w, H2_REQUEST_WAIT - 200 * time.Millisecond)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, true, 1, 0)
+
+	h2_waiting_give(w, 1)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, false, 2, 0)
+}
+
+@(test)
+h2_server_requests_that_find_no_memory_in_time_are_refused_together :: proc(t: ^testing.T) {
+	for work in ([2]int{32_768, 24}) {
+		w := h2_waiting_make(1, 3, 5)
+		defer h2_waiting_free(w)
+		d := &w.s._driver
+
+		for round in 0 ..< 2 {
+			d.limits.work_per_feed = 32_768
+			_ = h2_driver_feed(d)
+			h2_waiting_expect(t, w, true, 0, 3 * round)
+			h2_waiting_advance(w, H2_REQUEST_WAIT + time.Millisecond)
+			d.limits.work_per_feed = work
+			for step := 0; d.ingress_len > 0 && step < 100; step += 1 {
+				_ = h2_driver_feed(d)
+				testing.expect(t, !d.request_waits, "the wait began again within one burst")
+			}
+
+			_ = h2_driver_feed(d)
+			h2_waiting_expect(t, w, false, 0, 3 * round + 3)
+			h2_waiting_ask(w, 5, 7, 9, 11)
+		}
+	}
+}
+
+@(test)
+h2_server_a_request_takes_what_is_left_once_its_wait_is_over :: proc(t: ^testing.T) {
+	w := h2_waiting_make(1, 3)
+	defer h2_waiting_free(w)
+	d := &w.s._driver
+	h2_waiting_give(w, 1)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, true, 0, 0)
+	h2_waiting_advance(w, H2_REQUEST_WAIT + time.Millisecond)
+	_ = h2_driver_feed(d)
+	h2_waiting_expect(t, w, false, 1, 1)
+}
+
+@(test)
+h2_server_a_waiting_request_wakes_its_connection_soon :: proc(t: ^testing.T) {
+	w := h2_waiting_make(1)
+	defer h2_waiting_free(w)
+	testing.expect_value(t, h2_server_next_deadline(w.s), Deadline{})
+	_ = h2_driver_feed(&w.s._driver)
+	now := deadline_after(&w.r, 0).at
+	wake := h2_server_next_deadline(w.s).at
+	testing.expectf(t, wake > now && wake <= now + i64(EXCHANGE_STORE_RETRY) + i64(time.Second), "in %v", time.Duration(wake - now))
+}
+
+@(test)
+h2_server_a_waiting_request_wakes_a_connection_above_its_part_seldom :: proc(t: ^testing.T) {
+	w := h2_waiting_make(1)
+	defer h2_waiting_free(w)
+	d := &w.s._driver
+	_ = h2_driver_feed(d)
+	testing.expect(t, d.request_waits)
+	budget.block_tally_add(&w.s._tally, false, budget.BLOCK_TALLY_KEPT.blocks + 1)
+	defer budget.block_tally_add(&w.s._tally, false, -budget.BLOCK_TALLY_KEPT.blocks - 1)
+	tick := h2_server_next_deadline(w.s)
+	testing.expect_value(t, tick.at % i64(H2_FIT_PERIOD), 0)
+
+	d.wait_until = { at = tick.at - 1, epoch = tick.epoch }
+	testing.expect_value(t, h2_server_next_deadline(w.s), d.wait_until)
+}
+
+@(test)
+h2_server_a_request_waits_only_while_its_client_owes_nothing :: proc(t: ^testing.T) {
+	Owing :: struct {
+		whole, over, waits: bool,
+	}
+	owed := [?]Owing {
+		{whole = true, waits = true},
+		{whole = false, waits = false},
+		{whole = false, over = true, waits = true},
+	}
+
+	for owing in owed {
+		w := h2_waiting_make()
+		defer h2_waiting_free(w)
+		h2_waiting_give(w, H2_REQUEST_BLOCKS)
+		h2_waiting_ask(w, 5 if owing.whole else 4, 1)
+		_ = h2_driver_feed(&w.s._driver)
+		h2_waiting_expect(t, w, false, 1, 0)
+		w.s._requests[0].request.closed = owing.over
+		h2_waiting_take(w, H2_REQUEST_BLOCKS - 1)
+		h2_waiting_ask(w, 5, 3)
+		_ = h2_driver_feed(&w.s._driver)
+		h2_waiting_expect(t, w, owing.waits, 1, 0 if owing.waits else 1)
+	}
+}
+
+@(test)
+h2_server_an_answer_without_window_awaits_its_client :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 0, {false, true, true})
+	defer h2_credit_destroy(&q)
+	testing.expect(t, !h2_server_awaits_client(q.s), "answers that nobody has tried to send")
+	h2_credit_passes(&q, 4)
+	testing.expect_value(t, q.streams[0].credit, H2_Server_Credit.Stream)
+	testing.expect(t, h2_server_awaits_client(q.s), "an answer waits for the window of its stream")
+	h2_credit_send(&q, 8, 0, 1, []u8{0, 0x10, 0, 0})
+	h2_credit_passes(&q, 4)
+	testing.expect(t, !h2_server_awaits_client(q.s), "every answer is sent")
+}
+
+@(test)
+h2_server_a_queued_answer_without_window_awaits_its_client :: proc(t: ^testing.T) {
+	q: H2_Credit
+	h2_credit_init(&q, 65535, {false, false, false})
+	defer h2_credit_destroy(&q)
+	s := q.s
+	window := &s._driver.engine._state._inbound._send_window
+	kept := window^
+	h2_server_outputs(s)
+	output, _ := http2.connection_stream_output(&s._driver.engine, q.streams[0].handle)
+	testing.expect(t, output.chunks > 0 && q.streams[0].credit == .None, "the engine holds the answer")
+	testing.expect(t, !h2_server_awaits_client(s), "there is window for it")
+	window^ = 0
+	testing.expect(t, h2_server_awaits_client(s), "it waits for the window of the connection")
+	window^ = kept
+}
+
+@(test)
+h2_server_a_request_waits_only_beside_records_for_others :: proc(t: ^testing.T) {
+	RECORDS :: 4 * TLS_UNIT_RECORDS
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	source: TLS_Record_Source
+	tls: Stream_TLS
+	stream := Stream{_tls = &tls}
+	records := tls_record_source_init(&source, &pool, context.allocator)
+	defer tls_record_source_end(&source)
+	tls.records, source.settles = records, true
+	input := records.take(records.user, TLS_RECORD_BYTES)
+	defer tls_record_source_settle(&source, false)
+	defer records.give(records.user, input, TLS_RECORD_BYTES)
+	tls_record_source_settle(&source, false, waits = true)
+	testing.expect_value(t, source.unit_size, 1)
+	loan: [RECORDS - 1][^]u8
+	shard := tls_record_shard(&pool, 1, TLS_RECORD_BYTES)
+
+	for left in ([2]int{RECORDS / 4, RECORDS / 4 - 1}) {
+		w := h2_waiting_make(1)
+		defer h2_waiting_free(w)
+		d := &w.s._driver
+		d.stream = &stream
+		defer d.stream = nil
+		ample := left == RECORDS / 4
+		assert(budget.block_take_all(shard, loan[left:]) == nil)
+		testing.expect_value(t, h2_driver_records_ample(d), ample)
+		_ = h2_driver_feed(d)
+		h2_waiting_expect(t, w, ample, 0, 0 if ample else 1)
+		for block in loan[left:] do budget.block_give(shard, block)
+	}
+}
+
+@(test)
+h2_driver_a_burst_takes_the_records_of_closed_requests :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer assert(destroy(&r) == nil)
+	s := h2_refusal_server(&r, 0, 1)
+	defer h2_refusal_server_free(s)
+	d := &s._driver
+	d.refill_at = deadline_after(&r, 0)
+	sink := H2_Refusal_Sink{s}
+	assert(http2.connection_sink(&d.engine, h2_refusal_sink, &sink) == nil)
+	stats, _ := http2.connection_stats(&d.engine)
+	testing.expect_value(t, stats.max_stream_capacity, 2)
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	get := H2_ONE_GET
+	for id in ([3]u32{1, 3, 5}) {
+		h2_pool_frame(&wire, 1, 5, id, get[:])
+		if id < 5 do h2_pool_frame(&wire, 3, 0, id, []u8{0, 0, 0, 8})
+	}
+	ingress: [512]u8
+	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], wire[:])
+	_ = h2_driver_feed(d)
+	testing.expect_value(t, d.ingress_len, 0)
+	last := s._requests[s._high - 1]
+	testing.expect(t, last != nil && last.handle.stream_id == 5 && !last.request.closed, "the third request is refused")
 }
 
 @(test)

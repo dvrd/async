@@ -6451,3 +6451,178 @@ h2_credit_without_room_in_the_queue_is_no_work :: proc(t: ^testing.T) {
 	testing.expect_value(t, control_credit_step(s, 64).status, Status.Ready)
 	testing.expect(t, !control_credit_active(s), "the credit is on its way")
 }
+
+@(test)
+h2_one_feed_takes_all_its_input :: proc(t: ^testing.T) {
+	REQUESTS :: 24
+	limits := DEFAULT_LIMITS
+	limits.streams = 4
+	c: Connection
+	assert(connection_init(&c, {role = .Server, limits = limits, initial_stream_capacity = 2 * REQUESTS}, {}, rt.heap_allocator()) == nil)
+	recorder: Event_Recorder
+	recorder_attach(&c, &recorder)
+	defer recorder_destroy(&recorder)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64).error == nil)
+	_ = test_receive_output(&c, &capture)
+
+	wire.n = 0
+	for i in 0 ..< REQUESTS {
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, u32(2 * i + 1), []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	fed := connection_feed(&c, wire.bytes[:wire.n], 32_768)
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, fed.consumed, wire.n)
+	_ = test_receive_output(&c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 3, 0), REQUESTS - limits.streams)
+
+	_ = connection_abort(&c)
+	for _ in 0 ..< 64 do _ = connection_lifecycle(&c, 1000)
+	assert(connection_destroy(&c) == nil)
+}
+
+Test_Gated :: struct {
+	c:        Connection,
+	recorder: Event_Recorder,
+	capture:  Test_Receive_Capture,
+	scratch:  Test_Buffer_Source,
+	admits:   bool,
+	asked:    int,
+}
+
+test_gated_admits :: proc(user: rawptr) -> bool {
+	g := cast(^Test_Gated)user
+	g.asked += 1
+	return g.admits
+}
+
+test_gated_make :: proc(role: Role) -> ^Test_Gated {
+	g := new(Test_Gated, rt.heap_allocator())
+	options := Engine_Options {
+		scratch     = { take = test_buffer_take, give = test_buffer_give, user = &g.scratch },
+		stream_gate = { admits = test_gated_admits, user = g },
+	}
+	config := Config{ role = role, limits = DEFAULT_LIMITS }
+	assert(connection_init(&g.c, config, options, rt.heap_allocator()) == nil)
+	recorder_attach(&g.c, &g.recorder)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, role)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	_ = test_receive_output(&g.c, &g.capture)
+	fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+	assert(fed.error == nil && fed.consumed == wire.n)
+	test_gated_events(g)
+	return g
+}
+
+test_gated_events :: proc(g: ^Test_Gated) {
+	_ = test_receive_output(&g.c, &g.capture)
+	_ = test_receive_events(&g.c, &g.capture)
+}
+
+test_gated_free :: proc(g: ^Test_Gated) {
+	_ = connection_abort(&g.c)
+	for _ in 0 ..< 64 do _ = connection_lifecycle(&g.c, 1000)
+	assert(connection_destroy(&g.c) == nil)
+	recorder_destroy(&g.recorder)
+	free(g, rt.heap_allocator())
+}
+
+@(test)
+h2_a_request_waits_at_the_head_of_its_frame_until_it_is_admitted :: proc(t: ^testing.T) {
+	g := test_gated_make(.Server)
+	defer test_gated_free(g)
+	taken := g.scratch.taken
+	block: [256]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+	rest := wire.bytes[FRAME_HEADER_SIZE:wire.n]
+	expect_wait :: proc(t: ^testing.T, g: ^Test_Gated, fed: Feed_Result, consumed: int, loc := #caller_location) {
+		testing.expect_value(t, fed.error, nil, loc = loc)
+		testing.expect_value(t, fed.status, Status.Backpressure, loc = loc)
+		testing.expect_value(t, fed.reason, Backpressure_Reason.Streams, loc = loc)
+		testing.expect_value(t, fed.consumed, consumed, loc = loc)
+		progress, _ := connection_receive_progress(&g.c)
+		testing.expect(t, !progress.receiving, "a frame that we hold runs against its client's time", loc = loc)
+	}
+
+	expect_wait(t, g, connection_feed(&g.c, wire.bytes[:wire.n], 32_768), FRAME_HEADER_SIZE)
+	for _ in 0 ..< 3 do expect_wait(t, g, connection_feed(&g.c, rest, 32_768), 0)
+	testing.expect_value(t, g.asked, 4)
+	testing.expect_value(t, g.scratch.taken, taken)
+
+	fed := connection_feed(&g.c, nil, 32_768)
+	testing.expect_value(t, fed.status, Status.Need_Input)
+	testing.expect_value(t, g.asked, 4)
+	progress, _ := connection_receive_progress(&g.c)
+	testing.expect(t, progress.receiving, "a client that owes the rest of its frame has its time back")
+
+	expect_wait(t, g, connection_feed(&g.c, rest, 32_768), 0)
+	g.admits = true
+	fed = connection_feed(&g.c, rest, 32_768)
+	testing.expect_value(t, fed.error, nil)
+	testing.expect_value(t, fed.consumed, len(rest))
+	test_gated_events(g)
+	testing.expect_value(t, g.capture.headers, 1)
+	testing.expect_value(t, g.asked, 6)
+}
+
+Test_Gated_Frame :: struct {
+	name:        string,
+	role:        Role,
+	kind, flags: u8,
+	id:          u32,
+	octets:      int,
+	last_goaway: bool,
+	asked:       int,
+}
+
+@(test)
+h2_only_a_request_that_may_be_served_is_asked_about :: proc(t: ^testing.T) {
+	HEAD :: FLAG_END_HEADERS | FLAG_END_STREAM
+	frames := [?]Test_Gated_Frame {
+		{ "a new request", .Server, 1, HEAD, 5, 5, false, 1 },
+		{ "trailers", .Server, 1, HEAD, 3, 5, false, 0 },
+		{ "a request with an old number", .Server, 1, HEAD, 1, 5, false, 0 },
+		{ "a request with a server's number", .Server, 1, HEAD, 6, 5, false, 0 },
+		{ "a request without a head", .Server, 1, HEAD, 5, 0, false, 0 },
+		{ "a priority for a request to come", .Server, 2, 0, 5, 5, false, 0 },
+		{ "a request after the last GOAWAY", .Server, 1, HEAD, 5, 5, true, 0 },
+		{ "an answer", .Client, 1, HEAD, 3, 5, false, 0 },
+	}
+	payload := [5]u8{0x82, 0x87, 0x84, 0x01, 0}
+
+	for frame in frames {
+		g := test_gated_make(frame.role)
+		defer test_gated_free(g)
+
+		if frame.role == .Server {
+			block: [256]u8
+			wire: Test_Receive_Wire
+			test_receive_frame(&wire, 1, FLAG_END_HEADERS, 3, block[:test_receive_request(block[:])])
+			g.admits = true
+			fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+			assert(fed.error == nil && fed.consumed == wire.n)
+			g.admits, g.asked = false, 0
+		}
+
+		if frame.last_goaway {
+			assert(connection_shutdown_begin(&g.c, barrier = false) == nil)
+			for _ in 0 ..< 8 do _ = connection_lifecycle(&g.c, 1000)
+			test_gated_events(g)
+			stats, _ := connection_shutdown_status(&g.c)
+			assert(stats.phase == .Draining && stats.last_stream_id == 3)
+		}
+
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, frame.kind, frame.flags, frame.id, payload[:frame.octets])
+		fed := connection_feed(&g.c, wire.bytes[:wire.n], 32_768)
+		testing.expectf(t, g.asked == frame.asked, "%s: asked %d times", frame.name, g.asked)
+		waits := fed.status == .Backpressure && fed.reason == .Streams
+		testing.expectf(t, waits == (frame.asked > 0), "%s: waits is %v", frame.name, waits)
+	}
+}
