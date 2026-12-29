@@ -1148,6 +1148,42 @@ tls_direct_stream_that_wants_no_input_leaves_it_with_the_system :: proc(t: ^test
 	}
 }
 
+td_rest_script :: proc(f: ^TD_Filler) -> (Resume_Result, bool) {
+	s, t := &f.stream, f.stream._tls
+	half: [2]u8
+	n, _ := stream_read(s, half[:], {})
+
+	if n == 0 {
+		return .Waiting if error_is(stream_wait(s, true, false, {}), .Pending) else .Yield, false
+	}
+
+	probe: [1]u8
+	_, probed := rt.read(s._socket, probe[:])
+	assert(error_is(error_from_runtime(probed), .Pending) && rt.read_would_block(s._socket))
+	f.noticed = !stream_read_dry(s)
+	rest, _ := stream_read(s, half[:], {})
+	f.received = n == 2 && rest == 2 && stream_at_rest(s) && stream_read_dry(s)
+
+	t.server._records_stalled = true
+	assert(!stream_at_rest(s) && !stream_read_dry(s))
+	assert(stream_drive(s) == nil)
+	f.arrived = !tls_api.server_async_records_stalled(t.server)
+
+	return .Done, true
+}
+
+@(test)
+tls_direct_stream_is_at_rest_only_when_tls_holds_and_awaits_nothing :: proc(t: ^testing.T) {
+	td_filler_run(t, { script = td_rest_script }, proc(t: ^testing.T, f: ^TD_Filler, conn: ^tls_api.Conn) {
+		_, sent := tls_api.write(conn, transmute([]u8)string("ping"))
+		testing.expect_value(t, sent, nil)
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 20 * time.Second), "the script never ended")
+		testing.expect(t, f.noticed, "a stream is dry while TLS holds half of what came")
+		testing.expect(t, f.received, "a stream that gave all it had is not dry")
+		testing.expect(t, f.arrived, "a stream that waits for a record does not ask again when it is driven")
+	})
+}
+
 td_expect_direct :: proc(t: ^testing.T, s: ^Server, location := #caller_location) {
 	stats, _ := td_stats(s)
 	testing.expectf(t, stats.direct_reads > 0 && stats.direct_writes > 0, "the direct path served: %d reads, %d writes", stats.direct_reads, stats.direct_writes, loc = location)
