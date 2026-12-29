@@ -31,7 +31,8 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.head_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
-	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_WRITE_TIMEOUT)
+	testing.expect_value(t, H1_DEFAULT_WRITE_TIMEOUT, 60 * time.Second)
 	testing.expect_value(t, resolved.request_bytes, H1_DEFAULT_REQUEST_BYTES)
 	_, small := h1_server_config({request_bytes = REQUEST_BLOCK_BYTES - 1})
 	testing.expect(t, !small, "a request cap below one block")
@@ -1347,6 +1348,43 @@ h1_cut_answer_looks_whole_only_if_the_connection_ends_it :: proc(t: ^testing.T) 
 	testing.expect(t, !h1_cut_answer_looks_whole(&c), "all of it left")
 	tls.write_started = true
 	testing.expect(t, h1_cut_answer_looks_whole(&c), "its last octets still wait")
+}
+
+@(test)
+h1_server_cuts_a_silent_client_sooner_while_the_server_is_pressed :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	Case :: struct {
+		pressed_from, took, cut: int,
+	}
+
+	for the_case in ([]Case{{1000, 0, 60}, {0, 0, 5}, {3, 0, 5}, {20, 0, 20}, {0, 100, 7}, {1000, 2000, 0}, {0, 2000, 0}}) {
+		tls := Stream_TLS{write_started = true}
+		stream := Stream{kind = .TLS_Server, _tls = &tls}
+		c := new(H1_Server)
+		defer free(c)
+		config, valid := h1_server_config({pressed = proc(user: rawptr) -> bool { return (cast(^bool)user)^ }})
+		testing.expect(t, valid)
+		pressed := false
+		c._self, c._runtime, c._stream, c._config, c._user = c, &r, &stream, config, &pressed
+		h1_write_begin(c)
+		cut := 0
+
+		for second in 1 ..= 100 {
+			pressed = second >= the_case.pressed_from
+			_ = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
+			r.started._nsec -= i64(time.Second)
+			stream._sent += the_case.took
+			h1_transfer_resume(c, &c._write)
+			if h1_write_refused(c, .Pending) != .Pending {
+				cut = second
+				break
+			}
+		}
+
+		testing.expectf(t, cut == the_case.cut, "%v: cut in second %d", the_case, cut)
+	}
 }
 
 @(test)

@@ -437,6 +437,10 @@ block_pool_capacity :: proc(pool: ^Block_Pool) -> int {
 	return pool.own + pool.overflow.count
 }
 
+block_pool_ample :: proc(pool: ^Block_Pool) -> bool {
+	return !pool.fixed || 4 * block_pool_reach(pool) >= block_pool_capacity(pool)
+}
+
 block_pool_has :: proc(pool: ^Block_Pool, need: int) -> bool {
 	return block_pool_gather(pool, need)
 }

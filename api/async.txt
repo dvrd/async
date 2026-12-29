@@ -1644,6 +1644,7 @@ internal	H1_DEFAULT_MAX_DRAIN_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_MIN_TRANSFER_RATE	const	untyped integer
 internal	H1_DEFAULT_REQUEST_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_TIMEOUT	const	type_of(time.Second)
+internal	H1_DEFAULT_WRITE_TIMEOUT	const	type_of(time.Second)
 internal	H1_DRAIN_OFF	const	untyped integer
 internal	H1_ENCODED_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_Exchange	struct	struct
@@ -1714,6 +1715,7 @@ internal	H1_Server_Config.allocator	field	mem.Allocator
 internal	H1_Server_Config.blocks	field	^Budget_Block_Pool
 internal	H1_Server_Config.request_bytes	field	int
 internal	H1_Server_Config.buffers	field	^Budget_Block_Pool
+internal	H1_Server_Config.pressed	field	proc(user: rawptr) -> bool
 internal	H1_Server_Phase	enum	enum u8
 internal	H1_Server_Phase.Empty	member	-
 internal	H1_Server_Phase.Head	member	-
@@ -1727,7 +1729,6 @@ internal	H1_Server_Stats.bytes_received	field	u64
 internal	H1_Server_Stats.bytes_sent	field	u64
 internal	H1_Server_Stats.starved	field	u64
 internal	H1_Transfer	struct	struct
-internal	H1_Transfer.stall	field	time.Duration
 internal	H1_Transfer.account	field	http.Rate_Account
 internal	H1_Transfer.moved	field	time.Duration
 internal	H1_Transfer.deadline	field	Deadline
@@ -1779,8 +1780,10 @@ internal	H2_DEFAULT_IDLE_TIMEOUT	const	type_of(time.Second)
 internal	H2_DEFAULT_INFORMATIONAL	const	untyped integer
 internal	H2_DEFAULT_INGRESS	const	type_of(mem.Kilobyte)
 internal	H2_DEFAULT_RESPONSE_IDLE_TIMEOUT	const	type_of(time.Minute)
+internal	H2_DEFAULT_RESPONSE_RATE_GRACE	const	type_of(time.Second)
 internal	H2_DEFAULT_RESPONSE_TIMEOUT	const	type_of(time.Second)
 internal	H2_DEFAULT_SETTINGS_TIMEOUT	const	type_of(time.Second)
+internal	H2_DEFAULT_WRITE_TIMEOUT	const	type_of(time.Second)
 internal	H2_Data_Event	alias	http2_api.Data_Event
 internal	H2_Data_Event	target	struct
 internal	H2_Data_Event.stream	field	Stream_Handle
@@ -1823,6 +1826,7 @@ internal	H2_Driver.reap_max	field	int
 internal	H2_Driver.idle_timeout	field	time.Duration
 internal	H2_Driver.settings_timeout	field	time.Duration
 internal	H2_Driver.close_timeout	field	time.Duration
+internal	H2_Driver.write_timeout	field	time.Duration
 internal	H2_Driver.refill_at	field	Deadline
 internal	H2_Driver.idle_deadline	field	Deadline
 internal	H2_Driver.settings_deadline	field	Deadline
@@ -1881,6 +1885,7 @@ internal	H2_Driver_Config.ingress_bytes	field	int
 internal	H2_Driver_Config.idle_timeout	field	time.Duration
 internal	H2_Driver_Config.settings_timeout	field	time.Duration
 internal	H2_Driver_Config.close_timeout	field	time.Duration
+internal	H2_Driver_Config.write_timeout	field	time.Duration
 internal	H2_Driver_Config.output_rate	field	int
 internal	H2_Driver_Config.output_grace	field	time.Duration
 internal	H2_Driver_Config.tunnels	field	int
@@ -1898,6 +1903,7 @@ internal	H2_Driver_Hooks.pool_admit	field	proc(owner: rawptr, state: ^H2_Tunnel_
 internal	H2_Driver_Hooks.pool_took	field	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	H2_Driver_Hooks.unstored	field	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
 internal	H2_Driver_Hooks.refuses	field	proc(owner: rawptr) -> bool
+internal	H2_Driver_Hooks.pressed	field	proc(owner: rawptr) -> bool
 internal	H2_ENGINE_PROBE_BYTES	const	type_of(mem.Megabyte)
 internal	H2_Engine_Options	alias	http2_api.Engine_Options
 internal	H2_Engine_Options	target	struct
@@ -2107,6 +2113,7 @@ internal	H2_Server_Config.settings_timeout	field	time.Duration
 internal	H2_Server_Config.body_timeout	field	time.Duration
 internal	H2_Server_Config.body_min_rate	field	int
 internal	H2_Server_Config.body_rate_grace	field	time.Duration
+internal	H2_Server_Config.write_timeout	field	time.Duration
 internal	H2_Server_Config.response_min_rate	field	int
 internal	H2_Server_Config.response_rate_grace	field	time.Duration
 internal	H2_Server_Config.response_timeout	field	time.Duration
@@ -2118,6 +2125,7 @@ internal	H2_Server_Config.lifetime_pairs	field	^budget.Block_Pool
 internal	H2_Server_Config.buffers	field	^budget.Block_Pool
 internal	H2_Server_Config.reserve_tables	field	bool
 internal	H2_Server_Config.heap	field	^budget.Slot_Heap
+internal	H2_Server_Config.pressed	field	proc(user: rawptr) -> bool
 internal	H2_Server_Config.allocator	field	mem.Allocator
 internal	H2_Server_Config.request_allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
@@ -4141,6 +4149,7 @@ internal	h1_transfer_resume	proc	proc(c: ^H1_Server, t: ^H1_Transfer)
 internal	h1_transfer_wait	proc	proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline
 internal	h1_unanswer	proc	proc(c: ^H1_Server)
 internal	h1_write_begin	proc	proc(c: ^H1_Server)
+internal	h1_write_patience	proc	proc(c: ^H1_Server, t: ^H1_Transfer)
 internal	h1_write_progress	proc	proc(c: ^H1_Server)
 internal	h1_write_refused	proc	proc(c: ^H1_Server, error: Error) -> Error
 internal	h1_written	proc	proc(c: ^H1_Server, n: int)
@@ -4396,6 +4405,7 @@ internal	h2_server_pool_park	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_took	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	h2_server_pool_unwake	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_pool_wake	proc	proc(s: ^H2_Server, reclaim: bool) -> bool
+internal	h2_server_pressed	proc	proc(owner: rawptr) -> bool
 internal	h2_server_progress_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> i64
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)
@@ -4837,6 +4847,7 @@ internal	server_connection_idle	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_in_exchange	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_on_peer	proc	proc(conn: ^Server_Connection) -> bool
 internal	server_connection_parked	proc	proc(conn: ^Server_Connection, result: Resume_Result)
+internal	server_connection_pressed	proc	proc(user: rawptr) -> bool
 internal	server_connection_progressed	proc	proc(conn: ^Server_Connection, until, now: i64, rate: f64) -> bool
 internal	server_connection_record_bytes	proc	proc(tls: bool) -> int
 internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result

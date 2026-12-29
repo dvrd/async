@@ -1773,6 +1773,27 @@ server_shed_idle :: proc(s: ^Server) -> int {
 	return shed
 }
 
+server_connection_pressed :: proc(user: rawptr) -> bool {
+	conn := cast(^Server_Connection)user
+	s := conn.server
+
+	blocks := block_pools_current(&s._blocks)
+
+	if blocks != nil && !budget.block_pool_ample(blocks) {
+		return true
+	}
+
+	if server_load_reached(server_accounted_bytes(s), s._config.memory_limit, SERVER_LOAD_SHED) {
+		return true
+	}
+
+	sync.lock(&s._mutex)
+	held := len(s._connections)
+	sync.unlock(&s._mutex)
+
+	return 100 * held >= SERVER_LOAD_SHED * s._max
+}
+
 server_load_admit :: proc(s: ^Server) -> bool {
 	limit := s._config.memory_limit
 
@@ -2703,6 +2724,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				http1 := s._config.http1
 				http1.blocks = block_pools_current(&s._blocks)
 				http1.buffers = block_pools_buffers(&s._blocks)
+				http1.pressed = server_connection_pressed
 				if h1_server_begin(
 					&conn.h1,
 					&conn.task,
@@ -2839,6 +2861,7 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	config.blocks = block_pools_current(&s._blocks)
 	config.lifetime_pairs = block_pools_pairs(&s._blocks)
 	config.buffers = block_pools_h2_buffers(&s._blocks)
+	config.pressed = server_connection_pressed
 
 	if h2_server_begin(conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false

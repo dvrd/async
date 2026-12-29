@@ -2,6 +2,14 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## Unreleased
+
+### A silent client is cut after a minute, not after 5 seconds
+
+A client that takes nothing of its answer is cut after 60 seconds, as with nginx's `send_timeout`; it was 5 seconds, so a phone that lost its signal for longer lost its download. An interruption of up to about 25 seconds is now survived. A longer one depends on when the system next repeats what was lost, because it does so at doubling intervals. This is `http1.write_timeout`, and over HTTP/2 the new `http2.write_timeout` and `http2.response_rate_grace`, which was 20 seconds. Set them to keep the old limits. `http2.response_timeout` stays at 5 seconds and no longer bounds a stalled client, only the wait for a handler's answer and the end of a connection: a host that set it to cut stalled clients sets `http2.write_timeout` instead.
+
+While the server is short of room (less than a quarter of the memory for requests is free, or 95% of `memory_limit` or of `max_connections` is used) such a client is still cut after 5 seconds, whatever the limits say.
+
 ## v0.17.0
 
 The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe. A host that drives `shared:async/http/v3` itself must change its code for the first one.

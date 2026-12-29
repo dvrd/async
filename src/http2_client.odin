@@ -222,6 +222,7 @@ h2_client_begin :: proc(
 		ingress_bytes    = settings.ingress_bytes,
 		settings_timeout = settings.settings_timeout,
 		close_timeout    = H2_CLIENT_CLOSE_TIMEOUT,
+		write_timeout    = H2_CLIENT_CLOSE_TIMEOUT,
 		tunnels          = slots,
 		allocator        = allocator,
 	}

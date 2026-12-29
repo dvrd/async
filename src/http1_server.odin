@@ -25,6 +25,7 @@ H1_OUT_FIXED_BYTES :: 256
 H1_CHUNK_LINE_BYTES :: 16 + len("\r\n")
 H1_LAST_CHUNK :: "0\r\n\r\n"
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
+H1_DEFAULT_WRITE_TIMEOUT :: 60 * time.Second
 H1_DEFAULT_REQUEST_BYTES :: 64 * mem.Kilobyte
 H1_MAX_REQUEST_BYTES :: 1 << 30
 H1_HEAD_BLOCKS :: 2
@@ -55,6 +56,7 @@ H1_Server_Config :: struct {
 	blocks:                             ^Budget_Block_Pool,
 	request_bytes:                      int,
 	buffers:                            ^Budget_Block_Pool,
+	pressed:                            proc(user: rawptr) -> bool,
 }
 
 h1_buffer_bytes :: proc(max_head_bytes: int) -> int {
@@ -204,7 +206,6 @@ H1_Body_Framing :: enum u8 {
 }
 
 H1_Transfer :: struct {
-	stall:    time.Duration,
 	account:  http.Rate_Account,
 	moved:    time.Duration,
 	deadline: Deadline,
@@ -964,7 +965,7 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	}
 
 	if result.write_timeout == 0 {
-		result.write_timeout = H1_DEFAULT_TIMEOUT
+		result.write_timeout = H1_DEFAULT_WRITE_TIMEOUT
 	}
 
 	if result.min_transfer_rate == 0 {
@@ -1933,6 +1934,7 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 		case error == nil:
 			continue
 		case error_is(error, .Pending):
+			h1_write_patience(c, &c._continue_wait)
 			if h1_transfer_expired(&c._continue_wait, 0) {
 				return h1_body_fail(c, .Deadline_Exceeded, .Request_Timeout, .Deadline_Failed)
 			}
@@ -2130,6 +2132,12 @@ h1_write_progress :: proc(c: ^H1_Server) {
 	confirmed := stream_confirmed(c._stream)
 	h1_transfer_progress(t, confirmed - t.confirmed, rate)
 	t.confirmed, t.looked = confirmed, t.account.charged
+	h1_write_patience(c, t)
+}
+
+h1_write_patience :: proc(c: ^H1_Server, t: ^H1_Transfer) {
+	pressed := c._config.pressed != nil && c._config.pressed(c._user)
+	http.rate_patience(&t.account, c._config.write_timeout, pressed)
 }
 
 h1_server_reusable :: proc(c: ^H1_Server) -> bool {
@@ -2749,7 +2757,7 @@ h1_out_bound :: proc(fields: []http.Header) -> int {
 }
 
 h1_transfer_begin :: proc(t: ^H1_Transfer, stall: time.Duration) {
-	t^ = { stall = stall }
+	t^ = {}
 	http.rate_begin(&t.account, 0, stall)
 }
 
@@ -2776,10 +2784,10 @@ h1_transfer_resume :: proc(c: ^H1_Server, t: ^H1_Transfer) {
 }
 
 h1_transfer_left :: proc(t: ^H1_Transfer, rate: i64) -> time.Duration {
-	left := t.stall - (t.account.charged - t.moved)
+	left := t.account.grace - (t.account.charged - t.moved)
 
 	if rate > 0 {
-		left = min(left, t.stall - t.account.debt)
+		left = min(left, t.account.grace - t.account.debt)
 	}
 
 	return left

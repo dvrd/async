@@ -520,6 +520,7 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			limits              = limits,
 			idle_timeout        = time.Minute,
 			response_timeout    = time.Second,
+			write_timeout       = time.Second,
 			response_rate_grace = time.Minute,
 		}
 		if requests && !budget {

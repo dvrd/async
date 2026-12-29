@@ -51,7 +51,7 @@ no_write_limit_cuts_a_client_whose_machine_confirms_octets :: proc(t: ^testing.T
 	k.h1._config.write_timeout, k.h1._config.min_transfer_rate = limit, 500
 	h1_write_begin(&k.h1)
 	k.h2.runtime, k.h2.engine_ready, k.h2.stream = &k.clock, true, &k.stream
-	k.h2.close_timeout, k.h2.output_rate, k.h2.output_grace = limit, 500, limit
+	k.h2.write_timeout, k.h2.output_rate, k.h2.output_grace = limit, 500, limit
 	k.h2.output_blocked, k.h2.hooks.busy, k.h2.hooks.rated = true, yes, yes
 	http.rate_begin(&k.h2.output, k.h2.output_rate, k.h2.output_grace)
 	k.ws._self, k.ws._runtime, k.ws._transport, k.ws._phase = &k.ws, &k.clock, .Stream, .Open
@@ -95,7 +95,7 @@ cut_client_hears_of_it :: proc(t: ^testing.T, protocol: Unread_Protocol) {
 	defer free(u)
 	config := Server_Config {
 		http1 = {write_timeout = 4 * UNREAD_LIMIT, idle_timeout = time.Hour},
-		http2 = {response_timeout = 4 * UNREAD_LIMIT, idle_timeout = time.Hour},
+		http2 = {write_timeout = 4 * UNREAD_LIMIT, idle_timeout = time.Hour},
 	}
 	if !unread_whole_start(t, u, protocol, config) do return
 	defer unread_whole_stop(t, u)

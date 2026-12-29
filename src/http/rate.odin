@@ -15,8 +15,15 @@ RATE_TICK :: time.Second
 
 RATE_MAX_DEBT :: 24 * time.Hour
 
+RATE_PRESSED_GRACE :: 5 * time.Second
+
 rate_begin :: proc(a: ^Rate_Account, rate: i64, grace: time.Duration) {
 	a^ = { rate = rate, grace = grace }
+}
+
+rate_patience :: proc(a: ^Rate_Account, grace: time.Duration, pressed: bool) {
+	a.grace = min(grace, RATE_PRESSED_GRACE) if pressed else grace
+	a.debt = max(a.debt, -a.grace)
 }
 
 rate_tick :: proc(a: ^Rate_Account, now: i64, waiting: bool) -> time.Duration {

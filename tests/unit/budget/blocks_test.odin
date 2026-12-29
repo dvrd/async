@@ -2154,6 +2154,32 @@ a_shed_in_a_pool_of_its_own_takes_its_newest_waiter :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_fixed_pool_is_ample_while_a_quarter_of_it_is_free :: proc(t: ^testing.T) {
+	region := fixed_region(8, 64)
+	defer fixed_region_free(region)
+	pool: Block_Pool
+	assert(block_pool_init_fixed(&pool, region, 64, 8, nil) == .None)
+	taken: [8][^]u8
+
+	for &block, count in taken {
+		testing.expectf(t, block_pool_ample(&pool) == (count <= 6), "%d of 8 taken", count)
+		got, error := block_take(&pool)
+		assert(error == nil)
+		block = got
+	}
+
+	testing.expect(t, !block_pool_ample(&pool), "all taken")
+
+	for block in taken {
+		block_give(&pool, block)
+	}
+
+	block_pool_destroy(&pool)
+	heap: Block_Pool
+	testing.expect(t, block_pool_ample(&heap), "a pool that grows is always ample")
+}
+
+@(test)
 a_fixed_pool_s_capacity_is_its_own_blocks_and_the_overflow_s :: proc(t: ^testing.T) {
 	whole := fixed_region(4, 64)
 	defer fixed_region_free(whole)

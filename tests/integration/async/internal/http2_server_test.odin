@@ -139,7 +139,7 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 				config := Server_Config {
 					endpoint     = {net.IP4_Loopback, 0},
 					protocols    = {.HTTP2},
-					http2        = {response_timeout = H2S_CLOSE, response_min_rate = -1},
+					http2        = {write_timeout = H2S_CLOSE, response_min_rate = -1},
 					memory_limit = 32 * H2S_BODY,
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, run)

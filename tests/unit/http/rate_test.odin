@@ -55,6 +55,26 @@ rate_tick_pauses_while_not_waiting :: proc(t: ^testing.T) {
 }
 
 @(test)
+rate_patience_shrinks_the_grace_and_its_credit_while_pressed :: proc(t: ^testing.T) {
+	a: Rate_Account
+	rate_begin(&a, 1000, time.Minute)
+	rate_tick(&a, at(0), true)
+	rate_pay(&a, 1_000_000)
+	testing.expect_value(t, a.debt, -time.Minute)
+	rate_patience(&a, time.Minute, true)
+	testing.expect_value(t, a.grace, RATE_PRESSED_GRACE)
+	testing.expect_value(t, a.debt, -RATE_PRESSED_GRACE)
+	a.debt = 20 * time.Second
+	testing.expect(t, rate_failed(a), "20 s behind while pressed")
+	rate_patience(&a, time.Minute, false)
+	testing.expect_value(t, a.grace, time.Minute)
+	testing.expect_value(t, a.debt, 20 * time.Second)
+	testing.expect(t, !rate_failed(a), "20 s behind while there is room")
+	rate_patience(&a, time.Second, true)
+	testing.expect_value(t, a.grace, time.Second)
+}
+
+@(test)
 rate_pay_banks_at_most_one_grace :: proc(t: ^testing.T) {
 	a: Rate_Account
 	rate_begin(&a, 1000, time.Second)
