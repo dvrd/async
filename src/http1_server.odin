@@ -205,9 +205,8 @@ H1_Body_Framing :: enum u8 {
 }
 
 H1_Transfer :: struct {
-	account:  http.Rate_Account,
-	moved:    time.Duration,
-	deadline: Deadline,
+	account:   http.Rate_Account,
+	moved:     time.Duration,
 	looked:    time.Duration,
 	confirmed: int,
 }
@@ -2827,8 +2826,8 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 	peer := !stream_waits_for_records(c._stream)
 	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, peer)
 	wait := min(h1_transfer_left(t, rate), http.RATE_TICK)
-	t.deadline = deadline_after(c._runtime, max(wait, time.Millisecond))
-	return t.deadline
+
+	return deadline_after(c._runtime, max(wait, time.Millisecond))
 }
 
 h1_request_target :: proc(

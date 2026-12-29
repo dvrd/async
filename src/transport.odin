@@ -93,11 +93,15 @@ Stream_Bridge :: struct {
 	abandoned:       bool,
 }
 
+Stream_TLS_Handshake :: struct #raw_union {
+	client_handshake: tls_api.Async_Handshake_Operation,
+	server_handshake: tls_api.Server_Async_Handshake_Operation,
+}
+
 Stream_TLS :: struct {
 	client:           ^tls_api.Async_Conn,
 	server:           ^tls_api.Server_Async_Conn,
-	client_handshake: tls_api.Async_Handshake_Operation,
-	server_handshake: tls_api.Server_Async_Handshake_Operation,
+	using handshake:  Stream_TLS_Handshake,
 	read, write:      net.Async_Operation,
 	staging:          []u8,
 	staging_class:    int,

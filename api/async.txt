@@ -1731,7 +1731,6 @@ internal	H1_Server_Stats.starved	field	u64
 internal	H1_Transfer	struct	struct
 internal	H1_Transfer.account	field	http.Rate_Account
 internal	H1_Transfer.moved	field	time.Duration
-internal	H1_Transfer.deadline	field	Deadline
 internal	H1_Transfer.looked	field	time.Duration
 internal	H1_Transfer.confirmed	field	int
 internal	H1_Upgrade	struct	struct
@@ -2132,6 +2131,7 @@ internal	H2_Server_Config.request_allocator	field	mem.Allocator
 internal	H2_Server_Credit	enum	enum u8
 internal	H2_Server_Credit.None	member	-
 internal	H2_Server_Credit.Stream	member	-
+internal	H2_Server_Credit.Connection	member	-
 internal	H2_Server_Settings	struct	struct
 internal	H2_Server_Settings.request_limits	field	Budget_Limits
 internal	H2_Server_Settings.max_request_body_bytes	field	i64
@@ -2147,7 +2147,6 @@ internal	H2_Server_Settings.heap	field	^budget.Slot_Heap
 internal	H2_Server_Settings.pressed	field	proc(user: rawptr) -> bool
 internal	H2_Server_Settings.allocator	field	mem.Allocator
 internal	H2_Server_Settings.request_allocator	field	mem.Allocator
-internal	H2_Server_Credit.Connection	member	-
 internal	H2_Server_Stats	struct	struct
 internal	H2_Server_Stats.resumes	field	u64
 internal	H2_Server_Stats.passes	field	u64
@@ -3402,8 +3401,7 @@ internal	Stream_Slot.keys	field	tls_api.Server_Async_Keys
 internal	Stream_TLS	struct	struct
 internal	Stream_TLS.client	field	^tls_api.Async_Conn
 internal	Stream_TLS.server	field	^tls_api.Server_Async_Conn
-internal	Stream_TLS.client_handshake	field	tls_api.Async_Handshake_Operation
-internal	Stream_TLS.server_handshake	field	tls_api.Server_Async_Handshake_Operation
+internal	Stream_TLS.handshake	field	using Stream_TLS_Handshake
 internal	Stream_TLS.read	field	net.Async_Operation
 internal	Stream_TLS.write	field	net.Async_Operation
 internal	Stream_TLS.staging	field	[]u8
@@ -3433,6 +3431,9 @@ internal	Stream_TLS.handshake_done	field	bool
 internal	Stream_TLS.handshake_error	field	net.Network_Error
 internal	Stream_TLS.handshake_failed	field	TLS_Error
 internal	Stream_TLS.slot	field	^Stream_Slot
+internal	Stream_TLS_Handshake	struct	struct #raw_union
+internal	Stream_TLS_Handshake.client_handshake	field	tls_api.Async_Handshake_Operation
+internal	Stream_TLS_Handshake.server_handshake	field	tls_api.Server_Async_Handshake_Operation
 internal	TLS_Async_Conn	alias	tls_api.Async_Conn
 internal	TLS_Async_Conn	target	struct
 internal	TLS_Async_Conn.protocol	field	Conn
