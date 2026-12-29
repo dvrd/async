@@ -415,12 +415,16 @@ trip more, while half of `max_handshakes` is held or `memory_limit` is 91%
 used (`SERVER_LOAD_H3_RETRY`), counting the memory planned for connections that
 have not come, also below `http3.retry_above`: Initial packets
 from forged addresses hold at most half of the table. A negative
-`http3.retry_above` turns that Retry off. A client that finds the whole table
-held gets no answer and finds a place when it sends its Initial again, a
-second later at first. What remains: from addresses that
-answer, `max_handshakes / min_handshake_timeout` stalled handshakes a second
-(64 at the defaults) still fill the table; `max_handshakes` moves that rate
-linearly and `max_connections_per_address` separates a single source.
+`http3.retry_above` turns that Retry off. A client that proved its address and
+finds the whole table held waits in a line of its worker, first come, first
+served, for at most 5 s (`quic.LISTENER_LINE_WAIT`), as a TCP client waits in
+the kernel's listen queue. The line holds at most 1,024 packets
+(`quic.LISTENER_LINE`) and never more than two for each connection the worker
+has free, since the first message of a client can take two. What remains: from
+addresses that answer, `max_handshakes / min_handshake_timeout` stalled
+handshakes a second (64 at the defaults) still fill the table;
+`max_handshakes` moves that rate linearly and `max_connections_per_address`
+separates a single source.
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 

@@ -118,6 +118,100 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 	testing.expect_value(t, server.listener.admitted, u64(6))
 }
 
+Admission_Exchange :: struct {
+	port:   int,
+	roots:  ^tls.Cert_Pool,
+	result: Client_Result,
+	done:   bool,
+}
+
+admission_exchange :: proc(exchange: ^Admission_Exchange) {
+	pool := new(Pool)
+	defer free(pool)
+	exchange.result = admission_request(pool, exchange.port, exchange.roots)
+	pool_close(pool)
+	sync.atomic_store(&exchange.done, true)
+}
+
+admission_place_take :: proc(user: rawptr) -> quic.Handshake_Admission {
+	free := cast(^int)user
+
+	if free^ == 0 {
+		return .Deferred
+	}
+
+	free^ -= 1
+
+	return .Admitted
+}
+
+admission_place_give :: proc(user: rawptr) {
+	(cast(^int)user)^ += 1
+}
+
+@(test)
+h3_proven_client_waits_for_a_handshake_place :: proc(t: ^testing.T) {
+	tokens: quic.Retry_Tokens
+	retry_test_tokens(&tokens)
+	defer quic.retry_tokens_destroy(&tokens)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	places := 0
+	server := new(Server)
+	defer free(server)
+	server.config = {
+		endpoint          = {net.IP4_Loopback, 0},
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request        = retry_test_handler,
+		on_request_user   = &probe,
+		max_connections   = 4,
+		handshake_timeout = 30 * time.Second,
+		retry             = &tokens,
+		handshake_admit   = admission_place_take,
+		handshake_release = admission_place_give,
+		handshake_user    = &places,
+	}
+
+	port, ok := listener_listen(server)
+	assert(ok)
+	defer listener_close(server)
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	exchange := Admission_Exchange{ port = port, roots = &roots }
+	client := thread.create_and_start_with_poly_data(&exchange, admission_exchange)
+	defer thread.destroy(client)
+	start := time.now()
+
+	for server.line.count == 0 && time.since(start) < ADMISSION_WAIT {
+		listener_step(server)
+		thread.yield()
+	}
+
+	testing.expect(t, server.line.count > 0, "the client waits")
+	testing.expect_value(t, server.admitted, u64(0))
+	places = 1
+	quic.listener_line_wake(&server.ln)
+	listener_step(server)
+	listener_step(server)
+	testing.expect_value(t, server.admitted, u64(1))
+
+	for !sync.atomic_load(&exchange.done) {
+		listener_step(server)
+		thread.yield()
+	}
+
+	thread.join(client)
+	testing.expect(t, exchange.result.error == .None && exchange.result.status == .OK)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, places, 1)
+	testing.expect_value(t, server.admitted, u64(1))
+}
+
 @(test)
 h3_server_limits_connections_per_address :: proc(t: ^testing.T) {
 	store := retry_test_store(t)

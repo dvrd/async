@@ -278,11 +278,15 @@ listener_leaves_an_initial_unanswered_at_the_handshake_cap :: proc(t: ^testing.T
 		refusal_feed(s, REFUSAL_BUSY)
 		testing.expect_value(t, s.refusals_sent, u64(0))
 		testing.expect_value(t, quic.listener_occupied(s), 0)
+		testing.expect_value(t, s.line.count, 0 if unvalidated else 1)
 	}
 
 	probe.admission = .Admitted
-	refusal_feed(s, REFUSAL_BUSY)
+	quic.listener_line_wake(s)
+	testing.expect(t, quic.listener_step(s))
 	testing.expect_value(t, quic.listener_occupied(s), 1)
+	testing.expect_value(t, s.line.count, 0)
+	testing.expect_value(t, s.refusals_sent, u64(0))
 }
 
 @(test)

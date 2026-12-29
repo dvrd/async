@@ -187,7 +187,7 @@ MAX_REQUEST_FIELD_BYTES :: 48 * 1024
 #assert(LIVE_STREAM_BUF <= STREAM_WINDOW_START)
 TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
-LISTENER_RETRY_MAX_AGE :: i64(10)
+LISTENER_RETRY_MAX_AGE :: quic.LISTENER_RETRY_MAX_AGE
 
 listener_config_default :: proc() -> Live_Config {
 	return {
@@ -1071,6 +1071,10 @@ live_handshake_release :: proc(state: ^Live) {
 	state.handshake_held = false
 	if release := state.config.handshake_release; release != nil {
 		release(state.config.handshake_user)
+	}
+
+	if state.server != nil {
+		quic.listener_line_wake(&state.server.ln)
 	}
 }
 
@@ -3962,6 +3966,7 @@ listener_drain :: proc(s: ^Server) {
 	}
 
 	s.draining = true
+	quic.listener_line_end(&s.ln)
 
 	for c in s.peers {
 		quic.listener_table_visit()
@@ -4102,6 +4107,10 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 
 	if held {
 		note(&earliest, now + i64(LISTENER_MAX_WAIT / time.Microsecond))
+	}
+
+	if wait, waits := quic.listener_line_due(&s.ln); waits {
+		note(&earliest, now + i64(wait / time.Microsecond))
 	}
 
 	if earliest == max(i64) {

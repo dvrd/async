@@ -404,8 +404,25 @@ A listener without `retry` answers new Initials with a Retry when handshakes tha
 The listener now also asks the server, which says yes from half of `max_handshakes`, and from 91% of `memory_limit` (`SERVER_LOAD_H3_RETRY`). Forged addresses hold at most half of the table, and a client that answers the Retry finds a slot. This applies below a host's own `http3.retry_above` too; a negative `retry_above` still turns the automatic Retry off.
 
 - **Behaviour.** While the table is half full a new HTTP/3 client needs one round trip more. Established connections are not touched.
-- **Behaviour.** A client that proved its address and finds the table full gets no answer, as one that did not. It was refused with `CONNECTION_REFUSED`, for good, although a place is free again within a round trip. Now its next Initial finds one, about a second later. A listener with `retry` refused such clients in every release. From 94% of `memory_limit` a client is refused as before.
+- **Behaviour.** A client that proved its address and finds the table full waits for a place (next section). It was refused with `CONNECTION_REFUSED`, for good, although a place is free again within a round trip. A listener with `retry` refused such clients in every release. From 94% of `memory_limit` a client is refused as before.
 - **New.** `H3_Server_Config.handshake_pressed`, `http3.Server.pressed` and `quic.Listener_Hooks.pressed`, which the server sets; `Server_Config` refuses a host's, as it does `http3.handshake_limit`.
+
+### New HTTP/3 clients wait in line for a handshake place
+
+At most `max_handshakes` (128) clients do their handshake at a time. A TCP client that finds no place waits in the kernel's listen queue. An HTTP/3 client heard nothing, sent its packet again 1, 3 and 7 s later, and was then refused with `INVALID_TOKEN`, because the proof of its address was good for only 10 s. Clients that all came in the same moment, 50 ms away from a 1 GiB server with four workers:
+
+| Clients | Connected with v0.16.2 | Connected now | After, on average | After, the last one |
+| --- | --- | --- | --- | --- |
+| 800 | 530 | all | 0.3 s | 1.5 s |
+| 1,500 | 530 | all | 0.4 s | 1.6 s |
+| 3,000 | 747 | all | 0.7 s | 2.3 s |
+| 6,000 | 1,125 | 5,996 | 2.1 s | 7.4 s |
+
+Each figure is the worst of three runs. The last client to connect to v0.16.2 waited 15 s.
+
+- A client that proved its address and finds no place now waits in a line of its worker, first come, first served, for at most 5 s (`quic.LISTENER_LINE_WAIT`). The line holds at most 1,024 packets (`quic.LISTENER_LINE`) and at most two for each connection the worker has free. They count against `memory_limit`. A client that finds the line full gets no answer, as before.
+- The proof of an address is good for 30 s (`LISTENER_RETRY_MAX_AGE`).
+- A client that connects only after a second or more lost a packet: the socket's receive buffer was full. **Hosts check** on Linux: the kernel gives a socket no more than `net.core.rmem_max`, by default room for about 180 such packets. `server_h3_stats` tells the size that the listener asked for and the size that it got.
 
 ### The HTTP/3 minimum rate credits a reader for every octet it took
 

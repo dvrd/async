@@ -89,7 +89,7 @@ LISTENER_ADDRESS_REFUSAL_BURST :: 4
 LISTENER_ADDRESS_REFUSAL_PER_SECOND :: 1
 LISTENER_REFUSAL_ADDRESSES :: 64
 LISTENER_EVICT_QUIET :: time.Second
-LISTENER_RETRY_MAX_AGE :: i64(10)
+LISTENER_RETRY_MAX_AGE :: i64(30)
 
 Handshake_Admission :: enum u8 {
 	Admitted,
@@ -225,6 +225,7 @@ Listener :: struct {
 	shard, shards:         int,
 	inbox:                 ^Listener_Inbox,
 	inbox_next:            bool,
+	line:                  Listener_Line,
 	received:              ^Receive_Batch,
 	keys:                  Key_Cache,
 	key_pool:              ^budget.Block_Pool,
@@ -1340,6 +1341,7 @@ listener_close :: proc(s: ^Listener) {
 		return
 	}
 
+	listener_line_end(s)
 	listener_table_destroy(s)
 
 	s.draining = false
@@ -1372,6 +1374,10 @@ listener_step :: proc(s: ^Listener) -> bool {
 }
 
 listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
+	if s != nil {
+		s.line.turn = !s.line.turn
+	}
+
 	for index in 0 ..< LISTENER_RECEIVE_STEPS {
 		step_alive, consumed, attempted := listener_step_once(
 			s,
@@ -1411,6 +1417,12 @@ listener_receive_datagram :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> ([]u8, net.Endpoint, net.Address, net.UDP_Metadata, net.UDP_Recv_Error) {
+	if s.line.turn {
+		if n, from, local, metadata, taken := listener_line_take(s, buf); taken {
+			return buf[:n], from, local, metadata, nil
+		}
+	}
+
 	inbox_first := s.inbox_next
 	s.inbox_next = !s.inbox_next
 
@@ -1424,6 +1436,12 @@ listener_receive_datagram :: proc(
 
 	if e != nil && !inbox_first {
 		if held, sender, held_local, held_metadata, taken := listener_inbox_take(s, buf); taken {
+			return buf[:held], sender, held_local, held_metadata, nil
+		}
+	}
+
+	if e != nil {
+		if held, sender, held_local, held_metadata, taken := listener_line_take(s, buf); taken {
 			return buf[:held], sender, held_local, held_metadata, nil
 		}
 	}
@@ -1750,11 +1768,15 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					verdict := Handshake_Admission.Admitted
 
 					if index >= 0 && s.hooks.may_admit != nil {
-						verdict = s.hooks.may_admit(s.hooks.user, &reserved)
+						verdict = listener_line_admits(s, admission.validated, &reserved)
 					}
 
 					if verdict != .Admitted {
 						assert(!reserved)
+
+						if verdict == .Deferred && admission.validated && !s.draining {
+							_ = listener_line_join(s, packet[:n], from, local, metadata)
+						}
 
 						if verdict == .Refused && s.hooks.refuse != nil {
 							s.hooks.refuse(
@@ -1893,6 +1915,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 			listener_reset_unknown(s, packet[:n], from, local)
 		}
 	}
+
+	listener_line_settle(s)
 
 	if s.hooks.service != nil {
 		s.hooks.service(s, finish || !consumed || attempted)

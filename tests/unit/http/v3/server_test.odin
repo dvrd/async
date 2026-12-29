@@ -1737,6 +1737,42 @@ h3_passed_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 }
 
 @(test)
+listener_wakes_up_for_clients_that_wait_for_a_handshake :: proc(t: ^testing.T) {
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	s.capacity = 1
+	s.allocator = context.allocator
+	datagram: [4]u8
+	assert(quic.listener_line_join(&s.ln, datagram[:], {}, nil, {}))
+	due, armed, _ := listener_next_due(s)
+	testing.expect(t, armed)
+	testing.expect_value(t, due, transport_now_us())
+
+	retry := i64(quic.LISTENER_LINE_RETRY / time.Microsecond)
+	s.line.deferred_at = quic.turn_clock_tick()
+	due, armed, _ = listener_next_due(s)
+	testing.expect(t, armed)
+	testing.expect_value(t, due, transport_now_us() + retry)
+
+	state := live_alone()
+	defer free(state)
+	defer live_slots_free(state)
+	state.server = s
+	state.handshake_held = true
+	live_handshake_release(state)
+	due, armed, _ = listener_next_due(s)
+	testing.expect(t, armed)
+	testing.expect_value(t, due, transport_now_us())
+
+	listener_drain(s)
+	testing.expect_value(t, s.line, quic.Listener_Line{})
+}
+
+@(test)
 listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	state := live_alone()
 	defer free(state)
