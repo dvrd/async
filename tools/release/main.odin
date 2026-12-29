@@ -301,7 +301,7 @@ version_decide :: proc(previous: Version, commits: []Commit) -> (next: Version, 
 	cut := false
 
 	for commit in commits {
-		if breaking_misplaced(commit.message) {
+		if commit_bump(commit.message) != .Major && breaking_misplaced(commit.message) {
 			return {}, bump, fmt.aprintf(
 				"commit %s has a BREAKING CHANGE: line outside its last paragraph, where it counts for nothing: move it into the footer block (no blank line after it) or reword it",
 				commit.sha[:min(len(commit.sha), 12)],

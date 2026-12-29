@@ -106,6 +106,9 @@ version_decide_cuts_v1_only_on_release_as :: proc(t: ^testing.T) {
 			{{0, 13, 2}, {"refactor: x\n\nBREAKING CHANGE: y\n\nSigned-off-by: a"}, {}, true},
 			{{0, 13, 2}, {"fix: x\n\nBREAKING CHANGE: quoted\n\nThe rest."}, {}, true},
 			{{0, 13, 2}, {"fix: x\nBREAKING CHANGE: y"}, {}, true},
+			{{0, 13, 2}, {"fix(server)!: x\n\nBREAKING CHANGE: y\n\nThe rest."}, {0, 14, 0}, false},
+			{{1, 4, 2}, {"fix!: x\nBREAKING CHANGE: y"}, {2, 0, 0}, false},
+			{{0, 13, 2}, {"fix!: x", "fix: z\n\nBREAKING CHANGE: y\n\nThe rest."}, {}, true},
 			{{0, 13, 2}, {"fix: x\n\nbody\n\nSigned-off-by: a\nBREAKING CHANGE: y"}, {0, 14, 0}, false},
 			{{0, 13, 2}, {"fix: x\n\nmentions BREAKING CHANGE: inline"}, {0, 13, 3}, false},
 		}) {
