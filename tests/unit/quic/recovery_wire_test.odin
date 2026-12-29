@@ -134,6 +134,22 @@ emit_refuses_what_cannot_be_sent :: proc(t: ^testing.T) {
 }
 
 @(test)
+only_a_client_is_done_with_initial_when_it_sends_a_handshake_packet :: proc(t: ^testing.T) {
+	for role in Recovery_Role {
+		h: Unit_Hold
+		unit_boot(t, &h, role)
+		m := &h.m
+		m.path_received = 10 * 1200
+		testing.expect_value(t, recovery_emit(m, 0, {ping = true, bytes = 1200}), Recovery_Error.None)
+		testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
+		testing.expect(t, !m.spaces[0].discarded)
+		testing.expect_value(t, recovery_emit(m, 1, {space = .Handshake, ping = true, bytes = 100}), Recovery_Error.None)
+		testing.expectf(t, m.spaces[0].discarded == (role == .Client), "%v", role)
+		testing.expect_value(t, m.bytes_in_flight, 100 if role == .Client else 1300)
+	}
+}
+
+@(test)
 emit_without_a_free_record_is_refused_before_it_takes_a_number :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)

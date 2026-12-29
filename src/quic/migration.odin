@@ -802,20 +802,6 @@ migration_receive :: proc(
 		return e
 	}
 
-	nonprobing :=
-		p.stream ||
-		p.ack ||
-		p.ping ||
-		p.crypto ||
-		p.close ||
-		p.handshake_done ||
-		p.reset ||
-		p.stop ||
-		p.max_data ||
-		p.max_stream_data ||
-		p.max_streams_bidi ||
-		p.max_streams_uni ||
-		p.retire_id_n > 0
 	if !path.used {
 		path.used = true
 		crypto.rand_bytes(path.challenge[:])
@@ -825,7 +811,7 @@ migration_receive :: proc(
 		path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	}
 
-	if nonprobing && (!m.have_nonprobing || pn > m.latest_nonprobing) {
+	if .Nonprobing in p.traits && (!m.have_nonprobing || pn > m.latest_nonprobing) {
 		m.latest_nonprobing = pn
 		m.have_nonprobing = true
 		path.latest_nonprobing = pn

@@ -117,6 +117,33 @@ cid_fixture :: proc(c: ^Connection) {
 }
 
 @(test)
+only_a_frame_that_does_not_probe_moves_the_connection :: proc(t: ^testing.T) {
+	Row :: struct {
+		frame: []u8,
+		moves: bool,
+	}
+
+	for row in ([]Row {
+		{{0x1a, 1, 2, 3, 4, 5, 6, 7, 8}, false},
+		{{0x01}, true},
+		{{0x14, 9}, true},
+		{{0x15, 4, 9}, true},
+		{{0x16, 9}, true},
+	}) {
+		c := new(Connection)
+		defer free(c)
+		cid_fixture(c)
+		c.role = .Server
+		p, ok := parse_frames(row.frame)
+		testing.expect(t, ok)
+		testing.expect_value(t, migration_receive(c, 0, 2, .One_RTT, 7, &p, c.local_cid[:8]), Connection_Error.None)
+		path := c.migration.paths[1]
+		testing.expect(t, path.used && path.challenge_pending)
+		testing.expectf(t, path.activate == row.moves, "%x: activate %v", row.frame, path.activate)
+	}
+}
+
+@(test)
 cid_retire_prior_rotates_and_rejects_conflicting_reuse :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)

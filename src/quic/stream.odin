@@ -3313,6 +3313,31 @@ Parsed_List :: enum u8 {
 	Data_Blocked,
 }
 
+Frame_Trait :: enum u8 {
+	Eliciting,
+	Nonprobing,
+	One_RTT_Only,
+}
+
+Frame_Traits :: bit_set[Frame_Trait; u8]
+
+frame_traits :: proc(kind: u8) -> Frame_Traits {
+	switch kind {
+	case 0x00:
+		return {}
+	case 0x01, 0x06:
+		return { .Eliciting, .Nonprobing }
+	case 0x02, 0x03, 0x1c:
+		return { .Nonprobing }
+	case 0x18, 0x1a, 0x1b:
+		return { .Eliciting, .One_RTT_Only }
+	case 0x1d:
+		return { .Nonprobing, .One_RTT_Only }
+	}
+
+	return { .Eliciting, .Nonprobing, .One_RTT_Only }
+}
+
 Parsed :: struct {
 	payload:                                       []u8,
 	rest:                                          [Parsed_List]int,
@@ -3336,14 +3361,11 @@ Parsed :: struct {
 	data_blocked:                                  [32]u64,
 	data_blocked_n:                                int,
 	data_blocked_frame:                            bool,
-	streams_blocked_frame:                         bool,
-	control_eliciting:                             bool,
-	path_challenge:                                bool,
-	path_token:                                    [8]u8,
+	traits:                                        Frame_Traits,
 	ack:                                           bool,
 	ack_ecn:                                       bool,
 	ecn_counts:                                    ECN_Counts,
-	ack_largest, ack_smallest:                     u64,
+	ack_largest:                                   u64,
 	ack_delay:                                     u64,
 	ack_ranges:                                    [ACK_RANGES][2]u64,
 	ack_n:                                         int,
@@ -3353,21 +3375,9 @@ Parsed :: struct {
 	ack_refuse:                                    [2]u64,
 	ack_refused:                                   bool,
 	ack_placed:                                    int,
-	max_stream_data:                               bool,
-	max_stream_id, max_stream_value:               u64,
 	max_streams_bidi, max_streams_uni:             bool,
 	max_streams_bidi_value, max_streams_uni_value: u64,
 	crypto:                                        bool,
-	crypto_off:                                    u64,
-	crypto_data:                                   []u8,
-	stream:                                        bool,
-	stream_id, stream_off:                         u64,
-	stream_data:                                   []u8,
-	fin:                                           bool,
-	reset:                                         bool,
-	reset_id, reset_final, reset_error:            u64,
-	stop:                                          bool,
-	stop_id, stop_error:                           u64,
 	max_data:                                      bool,
 	max_data_v:                                    u64,
 	close:                                         bool,
@@ -3375,7 +3385,6 @@ Parsed :: struct {
 	close_error:                                   u64,
 	handshake_done:                                bool,
 	datagram:                                      bool,
-	ping:                                          bool,
 }
 
 ACK_RANGES :: 65
@@ -3781,9 +3790,10 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			continue
 		}
 
+		parsed.traits += frame_traits(kind)
+
 		switch kind {
 		case 0x01:
-			parsed.ping = true
 			at += 1
 		case 0x02, 0x03:
 			at += 1
@@ -3851,7 +3861,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			if !parsed.ack || largest > parsed.ack_largest {
 				parsed.ack_delay = delay
 				parsed.ack_largest = largest
-				parsed.ack_smallest = largest - first
 			}
 
 			if kind == 0x03 {
@@ -3891,13 +3900,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Reset] == 0 {
 				parsed.rest[.Reset] = start
 			}
-
-			if !parsed.reset {
-				parsed.reset = true
-				parsed.reset_id = id
-				parsed.reset_error = app
-				parsed.reset_final = final
-			}
 		case 0x05:
 			at += 1
 			id, app: u64
@@ -3916,12 +3918,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.stop_n += 1
 			} else if parsed.rest[.Stop] == 0 {
 				parsed.rest[.Stop] = start
-			}
-
-			if !parsed.stop {
-				parsed.stop = true
-				parsed.stop_id = id
-				parsed.stop_error = app
 			}
 		case 0x06:
 			at += 1
@@ -3945,12 +3941,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.rest[.Crypto] = start
 			}
 
-			if !parsed.crypto {
-				parsed.crypto = true
-				parsed.crypto_off = off
-				parsed.crypto_data = data
-			}
-
+			parsed.crypto = true
 			at += int(n)
 		case 0x08 ..= 0x0f:
 			fin := kind & 0x01 != 0
@@ -3990,15 +3981,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Stream] == 0 {
 				parsed.rest[.Stream] = start
 			}
-
-			if !parsed.stream {
-				parsed.stream_id = id
-				parsed.stream_off = off
-				parsed.stream_data = data
-				parsed.fin = fin
-			}
-
-			parsed.stream = true
 		case 0x10:
 			at += 1
 			value: u64
@@ -4019,7 +4001,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			}
 
 			at += int(n)
-			parsed.control_eliciting = true
 		case 0x14, 0x16, 0x17:
 			at += 1
 			value: u64
@@ -4028,13 +4009,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				return false
 			}
 
-			if kind == 0x14 {
-				parsed.data_blocked_frame = true
-			} else {
-				parsed.streams_blocked_frame = true
-			}
-
-			parsed.control_eliciting = true
+			parsed.data_blocked_frame ||= kind == 0x14
 		case 0x15:
 			at += 1
 			id: u64
@@ -4054,8 +4029,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Data_Blocked] == 0 {
 				parsed.rest[.Data_Blocked] = start
 			}
-
-			parsed.control_eliciting = true
 		case 0x18:
 			at += 1
 			seq, prior: u64
@@ -4087,7 +4060,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			}
 
 			at += n + 16
-			parsed.control_eliciting = true
 		case 0x19:
 			at += 1
 			seq: u64
@@ -4102,8 +4074,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Retire_ID] == 0 {
 				parsed.rest[.Retire_ID] = start
 			}
-
-			parsed.control_eliciting = true
 		case 0x1a, 0x1b:
 			at += 1
 			if len(src) - at < 8 {
@@ -4122,13 +4092,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.rest[.Path] = start
 			}
 
-			if !f.response {
-				parsed.path_challenge = true
-				parsed.path_token = f.token
-			}
-
 			at += 8
-			parsed.control_eliciting = true
 		case 0x11:
 			at += 1
 			id, value: u64
@@ -4148,10 +4112,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Credit] == 0 {
 				parsed.rest[.Credit] = start
 			}
-
-			parsed.max_stream_data = true
-			parsed.max_stream_id = id
-			parsed.max_stream_value = value
 		case 0x12, 0x13:
 			at += 1
 			value: u64

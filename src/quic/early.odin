@@ -555,9 +555,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		}
 
 		ecn_received(c, 2)
-		payload := parsed
-		payload.path_challenge = false
-		if re := apply_parsed(c, .One_RTT, &payload); re != .None {
+		if re := apply_parsed(c, .One_RTT, &parsed); re != .None {
 			return re
 		}
 

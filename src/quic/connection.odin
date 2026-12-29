@@ -1287,28 +1287,7 @@ ack_sample_delay :: proc(c: ^Connection, space: Space, parsed: Parsed) -> i64 {
 }
 
 level_permits_frames :: proc(level: Encryption_Level, parsed: Parsed) -> bool {
-	if level == .One_RTT {
-		return true
-	}
-
-	if parsed.new_id_n > 0 { return false }
-	if parsed.retire_id_n > 0 { return false }
-	if parsed.path_n > 0 { return false }
-	if parsed.stream { return false }
-	if parsed.reset { return false }
-	if parsed.stop { return false }
-	if parsed.max_data { return false }
-	if parsed.max_stream_data { return false }
-	if parsed.max_streams_bidi { return false }
-	if parsed.max_streams_uni { return false }
-	if parsed.data_blocked_n > 0 { return false }
-	if parsed.data_blocked_frame { return false }
-	if parsed.streams_blocked_frame { return false }
-	if parsed.new_token { return false }
-	if parsed.handshake_done { return false }
-	if parsed.close && parsed.close_application { return false }
-
-	return true
+	return level == .One_RTT || .One_RTT_Only not_in parsed.traits
 }
 
 ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
@@ -2163,17 +2142,7 @@ packet_arrival :: proc(
 		number = number,
 		bytes = bytes,
 		path = c.model.path if c.migration.enabled else path,
-		eliciting = parsed.ping ||
-			parsed.crypto ||
-			parsed.handshake_done ||
-			parsed.control_eliciting ||
-			parsed.stream ||
-			parsed.reset ||
-			parsed.stop ||
-			parsed.max_data ||
-			parsed.max_stream_data ||
-			parsed.max_streams_bidi ||
-			parsed.max_streams_uni,
+		eliciting = .Eliciting in parsed.traits,
 		handshake_confirmed = parsed.handshake_done,
 		connection_close = parsed.close,
 	}

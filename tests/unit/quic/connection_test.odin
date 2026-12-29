@@ -34,8 +34,7 @@ max_stream_data_for_unopened_local_stream_is_an_error :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)
 	p := Parsed {
-		credit_n        = 1,
-		max_stream_data = true,
+		credit_n = 1,
 	}
 	p.credits[0] = {
 		id    = 0,
@@ -202,32 +201,6 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0xa))
-}
-
-@(test)
-one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
-	refused := [?]Parsed {
-		{handshake_done = true},
-		{new_token = true},
-		{close = true, close_application = true, close_error = 0x100},
-		{stream = true, stream_n = 1},
-		{max_data = true},
-		{new_id_n = 1},
-		{data_blocked_n = 1},
-		{data_blocked_frame = true},
-		{streams_blocked_frame = true},
-	}
-	for p in refused {
-		testing.expect(t, !level_permits_frames(.Initial, p))
-		testing.expect(t, !level_permits_frames(.Handshake, p))
-		testing.expect(t, level_permits_frames(.One_RTT, p))
-	}
-	permitted := [?]Parsed{{close = true, close_error = 0xa}, {crypto = true, crypto_n = 1}, {ack = true, ack_n = 1}, {ping = true}, {}}
-	for p in permitted {
-		testing.expect(t, level_permits_frames(.Initial, p))
-		testing.expect(t, level_permits_frames(.Handshake, p))
-		testing.expect(t, level_permits_frames(.One_RTT, p))
-	}
 }
 
 @(test)
@@ -875,7 +848,6 @@ smaller_limits_are_ignored :: proc(t: ^testing.T) {
 	p: Parsed
 	p.max_data = true
 	p.max_data_v = 500
-	p.max_stream_data = true
 	p.credit_n = 1
 	p.credits[0] = {id = 0, value = 500}
 	p.max_streams_bidi = true

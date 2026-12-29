@@ -17,7 +17,7 @@ ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	parsed, pok := parse_frames(frame[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_largest, u64(900))
-	testing.expect_value(t, parsed.ack_smallest, u64(880))
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{880, 900})
 	testing.expect_value(t, parsed.ack_delay, u64(1500))
 	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 12 * MICROS)
 
@@ -64,7 +64,6 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{118, 120})
 	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{100, 110})
 	testing.expect_value(t, parsed.ack_largest, u64(120))
-	testing.expect_value(t, parsed.ack_smallest, u64(118))
 	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 3 * MICROS)
 
 	n, ok = encode_ack(payload[:], 0, 110, 100, ack_delay_field(9 * MICROS))
@@ -428,12 +427,10 @@ parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
 parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
 	p, ok := parse_frames([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
 	testing.expect(t, ok)
-	testing.expect(t, p.control_eliciting)
 	testing.expect_value(t, p.data_blocked_n, 2)
 	testing.expect_value(t, p.data_blocked[0], u64(4))
 	testing.expect_value(t, p.data_blocked[1], u64(9))
 	testing.expect(t, p.data_blocked_frame)
-	testing.expect(t, p.streams_blocked_frame)
 	_, ok = parse_frames([]u8{0x15, 0x04})
 	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
 }
@@ -1021,12 +1018,68 @@ parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
 }
 
 @(test)
+frame_traits_are_those_of_rfc_9000_table_3 :: proc(t: ^testing.T) {
+	Row :: struct {
+		frame:    []u8,
+		handshake: bool,
+		quiet:    bool,
+		probing:  bool,
+	}
+
+	id := [?]u8{0x18, 0x02, 0x00, 0x01, 0xaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	rows := [?]Row {
+		{{0x00}, true, true, true},
+		{{0x01}, true, false, false},
+		{{0x02, 5, 0, 0, 0}, true, true, false},
+		{{0x03, 5, 0, 0, 0, 1, 2, 3}, true, true, false},
+		{{0x04, 4, 0, 0}, false, false, false},
+		{{0x05, 4, 0}, false, false, false},
+		{{0x06, 0, 1, 7}, true, false, false},
+		{{0x07, 1, 9}, false, false, false},
+		{{0x08, 4, 1}, false, false, false},
+		{{0x0f, 4, 1, 1, 7}, false, false, false},
+		{{0x10, 9}, false, false, false},
+		{{0x11, 4, 9}, false, false, false},
+		{{0x12, 9}, false, false, false},
+		{{0x13, 9}, false, false, false},
+		{{0x14, 9}, false, false, false},
+		{{0x15, 4, 9}, false, false, false},
+		{{0x16, 9}, false, false, false},
+		{{0x17, 9}, false, false, false},
+		{id[:], false, false, true},
+		{{0x19, 1}, false, false, false},
+		{{0x1a, 1, 2, 3, 4, 5, 6, 7, 8}, false, false, true},
+		{{0x1b, 1, 2, 3, 4, 5, 6, 7, 8}, false, false, true},
+		{{0x1c, 0x0a, 0, 0}, true, true, false},
+		{{0x1d, 0x0a, 0}, false, true, false},
+		{{0x1e}, false, false, false},
+	}
+
+	for row in rows {
+		p, ok := parse_frames(row.frame)
+		testing.expectf(t, ok, "%x is refused", row.frame)
+		testing.expectf(t, (.Eliciting in p.traits) == !row.quiet, "%x asks for an ACK: %v", row.frame, p.traits)
+		testing.expectf(t, (.Nonprobing in p.traits) == !row.probing, "%x moves a connection: %v", row.frame, p.traits)
+
+		for level in ([]Encryption_Level{.Initial, .Handshake}) {
+			testing.expectf(t, level_permits_frames(level, p) == row.handshake, "%x at %v", row.frame, level)
+		}
+
+		testing.expectf(t, level_permits_frames(.One_RTT, p), "%x", row.frame)
+	}
+
+	p, ok := parse_frames([]u8{0x02, 5, 0, 0, 0, 0x00, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x00})
+	testing.expect(t, ok)
+	testing.expect_value(t, p.traits, Frame_Traits{.Eliciting, .Nonprobing, .One_RTT_Only})
+}
+
+@(test)
 parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
 	for frame in ([?][]u8{{0x14, 0x05}, {0x15, 0x04, 0x05}, {0x16, 0x05}, {0x17, 0x05}}) {
 		p, ok := parse_frames(frame)
 		testing.expect(t, ok)
-		testing.expect(t, p.control_eliciting)
-		testing.expect(t, !p.max_data && !p.max_stream_data && !p.max_streams_bidi && !p.max_streams_uni)
+		testing.expect_value(t, p.data_blocked_frame, frame[0] == 0x14)
+		testing.expect(t, !p.max_data && p.credit_n == 0 && !p.max_streams_bidi && !p.max_streams_uni)
 	}
 }
 
@@ -1119,8 +1172,6 @@ parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 		for i in 0 ..< parsed.new_id_n do testing.expect(t, fuzz_inside(parsed.new_ids[i].id, input))
 		for i in 0 ..< parsed.stream_n do testing.expect(t, fuzz_inside(parsed.streams[i].data, input))
 		for i in 0 ..< parsed.crypto_n do testing.expect(t, fuzz_inside(parsed.cryptos[i].data, input))
-		testing.expect(t, fuzz_inside(parsed.crypto_data, input))
-		testing.expect(t, fuzz_inside(parsed.stream_data, input))
 		for rest in parsed.rest do testing.expect(t, rest >= 0 && rest <= len(input))
 	}
 	log.infof("parse_frames: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
