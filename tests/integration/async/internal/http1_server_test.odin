@@ -1133,6 +1133,43 @@ h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 }
 
 @(test)
+h1_server_cuts_a_client_that_never_takes_the_interim_answer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	Seen :: struct {
+		requests: int,
+		behind:   int,
+	}
+	@(static) fixture: ^Fixture
+	@(static) seen: Seen
+	seen = {}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	fixture = f
+	f.status, f.length, f.read_body = 200, -2, true
+	f.config = h1_server_test_far_timeouts({write_timeout = 300 * time.Millisecond})
+	f.on_request = proc(c: ^H1_Server) {
+		seen.requests += 1
+		if seen.requests == 2 {
+			seen.behind = stream_sent(c._stream) - c._write.confirmed
+			streamed_socket_fill(c._stream._socket)
+		}
+	}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+		for _ in 0 ..< 9000 {
+			if sync.atomic_load(&fixture.step) == .Finished do break
+			time.sleep(5 * time.Millisecond)
+		}
+		testing.expect(t, sync.atomic_load(&fixture.step) == .Finished, "the interim answer waits for ever")
+	})
+	testing.expect_value(t, seen.requests, 2)
+	testing.expect_value(t, seen.behind, 0)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+}
+
+@(test)
 h1_server_drains_a_small_unread_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())

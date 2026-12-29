@@ -305,8 +305,7 @@ a_handler_that_waits_is_not_asked_again_and_again :: proc(t: ^testing.T) {
 	}
 }
 
-streamed_socket_fill :: proc(request: ^Server_Request) {
-	socket := request._via.(Server_H1).connection._stream._socket
+streamed_socket_fill :: proc(socket: Socket) {
 	raw := rt.socket_reactor(socket).slots[u32(socket._token) - 1].socket
 	junk: [16 << 10]u8
 	for idle := 0; idle < 20; idle += 1 {
@@ -327,7 +326,7 @@ streamed_taking_back_handler :: proc(request: ^Server_Request, response: ^Server
 	}
 	if !site.answered {
 		site.answered = true
-		streamed_socket_fill(request)
+		streamed_socket_fill(request._via.(Server_H1).connection._stream._socket)
 		assert(response_exchange_init(response, x) == nil)
 		assert(exchange_respond(x, {status = .OK, content_length = 0}) == nil)
 		assert(response_send(response, x) == nil)

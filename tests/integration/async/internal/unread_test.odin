@@ -736,7 +736,7 @@ unread_client_is_cut :: proc(t: ^testing.T, protocol: Unread_Protocol) {
 	defer free(u)
 	config := Server_Config {
 		http1 = {write_timeout = UNREAD_LIMIT, idle_timeout = time.Hour},
-		http2 = {write_timeout = UNREAD_LIMIT, idle_timeout = time.Hour},
+		http2 = {write_timeout = UNREAD_LIMIT, response_timeout = time.Hour, idle_timeout = time.Hour},
 	}
 	if !unread_whole_start(t, u, protocol, config) do return
 	defer unread_whole_stop(t, u)
