@@ -3199,6 +3199,64 @@ h2_driver_ingress_is_taken_per_read_and_given_back_zeroed :: proc(t: ^testing.T)
 }
 
 @(test)
+h2_driver_ingress_is_kept_without_its_record_and_wiped_afterwards :: proc(t: ^testing.T) {
+	SECRET :: "GET /secret"
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	region := tls_records_test_pool(t, &pool, &gauge, TLS_UNIT_RECORDS, 1)
+	defer pool_region_free(region)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	stream_tls: Stream_TLS
+	stream_tls.records = tls_record_source_init(&records, &pool, context.allocator)
+	stream: Stream
+	stream._tls = &stream_tls
+	own: [64]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, own[:])
+	d := H2_Driver {
+		stream        = &stream,
+		allocator     = mem.arena_allocator(&arena),
+		ingress_lazy  = true,
+		ingress_bytes = H2_DEFAULT_INGRESS,
+	}
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+
+	assert(h2_driver_ingress_take(&d))
+	d.ingress_len = copy(d.ingress, SECRET)
+	d.ingress_seen = d.ingress_len
+	record := raw_data(d.ingress)
+	testing.expect(t, h2_driver_ingress_keep(&d))
+	testing.expect_value(t, records.held, 0)
+	testing.expect_value(t, string(d.ingress[:d.ingress_len]), SECRET)
+	testing.expect_value(t, len(d.ingress), len(SECRET))
+	sanitizer.address_unpoison(record[:len(SECRET)])
+
+	for i in size_of(budget.Block_Link) ..< len(SECRET) {
+		testing.expectf(t, record[i] == 0, "octet %d stays in the record", i)
+	}
+
+	kept := d.ingress
+	testing.expect(t, h2_driver_ingress_keep(&d))
+	testing.expect(t, raw_data(d.ingress) == raw_data(kept), "it is kept twice")
+	h2_driver_ingress_give(&d)
+	testing.expect(t, d.ingress == nil && d.ingress_len == 0 && !d.ingress_kept, "given back")
+	for octet, i in kept do testing.expectf(t, octet == 0, "octet %d stays in the connection's memory", i)
+
+	assert(h2_driver_ingress_take(&d))
+	testing.expect_value(t, len(d.ingress), H2_DEFAULT_INGRESS)
+	d.ingress_len = copy(d.ingress, SECRET)
+	d.allocator = mem.Allocator{coding_test_refusing_allocator, nil}
+	testing.expect(t, !h2_driver_ingress_keep(&d), "it is kept without memory")
+	testing.expect_value(t, string(d.ingress[:d.ingress_len]), SECRET)
+	testing.expect(t, records.held == TLS_RECORD_BYTES && !d.ingress_kept)
+	h2_driver_ingress_give(&d)
+	tls_record_source_end(&records)
+}
+
+@(test)
 h2_an_ordinary_head_takes_no_memory :: proc(t: ^testing.T) {
 	d := H2_Driver {
 		allocator = mem.Allocator{coding_test_refusing_allocator, nil},
@@ -4976,6 +5034,7 @@ h2_refusal_server :: proc(r: ^Runtime, request_bytes: int, streams := 4, records
 	s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
 	s._config.max_request_body_bytes = 1 << 20
 	s._requests = make([]^H2_Server_Stream, 2 * streams, heap)
+	s._driver.reap = make([]u32, 2 * streams, heap)
 	h2_test_reserve(s)
 	options := http2.Engine_Options {
 		max_stream_capacity = 2 * streams,
@@ -5639,7 +5698,7 @@ h2_waiting_make :: proc(requests: ..u32) -> ^H2_Waiting {
 	w.region = region
 	assert(budget.block_pool_init_fixed(&w.pool, region, REQUEST_BLOCK_BYTES, H2_WAITING_BLOCKS, nil) == .None)
 	w.s = h2_refusal_server(&w.r, 0, waits = true)
-	w.s._blocks = &w.pool
+	w.s._blocks, w.s._handler = &w.pool, h2_share_handler
 	w.sink = {w.s}
 	d := &w.s._driver
 	d.refill_at = deadline_after(&w.r, 0)
@@ -5708,6 +5767,14 @@ h2_waiting_expect :: proc(
 	testing.expect(t, waits || !d.wait_over && d.wait_until == {}, "a wait that is over left a trace", loc = loc)
 }
 
+h2_waiting_pass :: proc(w: ^H2_Waiting) -> bool {
+	fed := h2_driver_feed(&w.s._driver)
+	over := h2_server_wait_begin(w.s)
+	handled := h2_server_run_handlers(w.s)
+	h2_driver_buffer_settle(&w.s._driver)
+	return fed || over || handled
+}
+
 h2_waiting_advance :: proc(w: ^H2_Waiting, d: time.Duration) {
 	w.r.started._nsec -= i64(d)
 }
@@ -5732,26 +5799,25 @@ h2_driver_one_feed_takes_no_more_than_its_work :: proc(t: ^testing.T) {
 h2_server_a_request_waits_until_there_is_memory_for_it :: proc(t: ^testing.T) {
 	w := h2_waiting_make(1, 3)
 	defer h2_waiting_free(w)
-	d := &w.s._driver
 
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, true, 0, 0)
 	h2_waiting_advance(w, H2_REQUEST_WAIT - 200 * time.Millisecond)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, true, 0, 0)
 
 	h2_waiting_give(w, H2_REQUEST_BLOCKS - 1)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, true, 0, 0)
 	h2_waiting_give(w, 1)
-	testing.expect(t, h2_driver_feed(d), "a request that is served moves the connection on")
+	testing.expect(t, h2_waiting_pass(w), "a request that is served moves the connection on")
 	h2_waiting_expect(t, w, true, 1, 0)
 	h2_waiting_advance(w, H2_REQUEST_WAIT - 200 * time.Millisecond)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, true, 1, 0)
 
 	h2_waiting_give(w, 1)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, false, 2, 0)
 }
 
@@ -5764,16 +5830,16 @@ h2_server_requests_that_find_no_memory_in_time_are_refused_together :: proc(t: ^
 
 		for round in 0 ..< 2 {
 			d.limits.work_per_feed = 32_768
-			_ = h2_driver_feed(d)
+			_ = h2_waiting_pass(w)
 			h2_waiting_expect(t, w, true, 0, 3 * round)
 			h2_waiting_advance(w, H2_REQUEST_WAIT + time.Millisecond)
 			d.limits.work_per_feed = work
 			for step := 0; d.ingress_len > 0 && step < 100; step += 1 {
-				_ = h2_driver_feed(d)
+				_ = h2_waiting_pass(w)
 				testing.expect(t, !d.request_waits, "the wait began again within one burst")
 			}
 
-			_ = h2_driver_feed(d)
+			_ = h2_waiting_pass(w)
 			h2_waiting_expect(t, w, false, 0, 3 * round + 3)
 			h2_waiting_ask(w, 5, 7, 9, 11)
 		}
@@ -5784,12 +5850,11 @@ h2_server_requests_that_find_no_memory_in_time_are_refused_together :: proc(t: ^
 h2_server_a_request_takes_what_is_left_once_its_wait_is_over :: proc(t: ^testing.T) {
 	w := h2_waiting_make(1, 3)
 	defer h2_waiting_free(w)
-	d := &w.s._driver
 	h2_waiting_give(w, 1)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, true, 0, 0)
 	h2_waiting_advance(w, H2_REQUEST_WAIT + time.Millisecond)
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	h2_waiting_expect(t, w, false, 1, 1)
 }
 
@@ -5798,7 +5863,7 @@ h2_server_a_waiting_request_wakes_its_connection_soon :: proc(t: ^testing.T) {
 	w := h2_waiting_make(1)
 	defer h2_waiting_free(w)
 	testing.expect_value(t, h2_server_next_deadline(w.s), Deadline{})
-	_ = h2_driver_feed(&w.s._driver)
+	_ = h2_waiting_pass(w)
 	now := deadline_after(&w.r, 0).at
 	wake := h2_server_next_deadline(w.s).at
 	testing.expectf(t, wake > now && wake <= now + i64(EXCHANGE_STORE_RETRY) + i64(time.Second), "in %v", time.Duration(wake - now))
@@ -5809,7 +5874,7 @@ h2_server_a_waiting_request_wakes_a_connection_above_its_part_seldom :: proc(t: 
 	w := h2_waiting_make(1)
 	defer h2_waiting_free(w)
 	d := &w.s._driver
-	_ = h2_driver_feed(d)
+	_ = h2_waiting_pass(w)
 	testing.expect(t, d.request_waits)
 	budget.block_tally_add(&w.s._tally, false, budget.BLOCK_TALLY_KEPT.blocks + 1)
 	defer budget.block_tally_add(&w.s._tally, false, -budget.BLOCK_TALLY_KEPT.blocks - 1)
@@ -5836,12 +5901,12 @@ h2_server_a_request_waits_only_while_its_client_owes_nothing :: proc(t: ^testing
 		defer h2_waiting_free(w)
 		h2_waiting_give(w, H2_REQUEST_BLOCKS)
 		h2_waiting_ask(w, 5 if owing.whole else 4, 1)
-		_ = h2_driver_feed(&w.s._driver)
+		_ = h2_waiting_pass(w)
 		h2_waiting_expect(t, w, false, 1, 0)
 		w.s._requests[0].request.closed = owing.over
 		h2_waiting_take(w, H2_REQUEST_BLOCKS - 1)
 		h2_waiting_ask(w, 5, 3)
-		_ = h2_driver_feed(&w.s._driver)
+		_ = h2_waiting_pass(w)
 		h2_waiting_expect(t, w, owing.waits, 1, 0 if owing.waits else 1)
 	}
 }
@@ -5877,44 +5942,160 @@ h2_server_a_queued_answer_without_window_awaits_its_client :: proc(t: ^testing.T
 	window^ = kept
 }
 
-@(test)
-h2_server_a_request_waits_only_beside_records_for_others :: proc(t: ^testing.T) {
-	RECORDS :: 4 * TLS_UNIT_RECORDS
-	gauge: Load_Gauge
-	pool: TLS_Record_Pool
-	region := tls_records_test_pool(t, &pool, &gauge, RECORDS, 1)
-	defer pool_region_free(region)
-	defer tls_record_pool_destroy(&pool)
-	saved := rt._worker_number
-	rt._worker_number = 1
-	defer rt._worker_number = saved
-	source: TLS_Record_Source
-	tls: Stream_TLS
-	stream := Stream{_tls = &tls}
-	records := tls_record_source_init(&source, &pool, context.allocator)
-	defer tls_record_source_end(&source)
-	tls.records, source.settles = records, true
-	input := records.take(records.user, TLS_RECORD_BYTES)
-	defer tls_record_source_settle(&source, false)
-	defer records.give(records.user, input, TLS_RECORD_BYTES)
-	tls_record_source_settle(&source, false, waits = true)
-	testing.expect_value(t, source.unit_size, 1)
-	loan: [RECORDS - 1][^]u8
-	shard := tls_record_shard(&pool, 1, TLS_RECORD_BYTES)
+H2_Held :: struct {
+	using waiting:  ^H2_Waiting,
+	gauge:          Load_Gauge,
+	records:        TLS_Record_Pool,
+	shard:          ^budget.Block_Pool,
+	loan:           [4 * TLS_UNIT_RECORDS][^]u8,
+	lent:           int,
+	source:         TLS_Record_Source,
+	tls:            Stream_TLS,
+	stream:         Stream,
+	buffers:        budget.Block_Pool,
+	regions:        [2][]u8,
+	saved:          u32,
+}
 
-	for left in ([2]int{RECORDS / 4, RECORDS / 4 - 1}) {
-		w := h2_waiting_make(1)
-		defer h2_waiting_free(w)
-		d := &w.s._driver
-		d.stream = &stream
-		defer d.stream = nil
-		ample := left == RECORDS / 4
-		assert(budget.block_take_all(shard, loan[left:]) == nil)
-		testing.expect_value(t, h2_driver_records_ample(d), ample)
-		_ = h2_driver_feed(d)
-		h2_waiting_expect(t, w, ample, 0, 0 if ample else 1)
-		for block in loan[left:] do budget.block_give(shard, block)
+h2_held_make :: proc(t: ^testing.T, rest, records_left: int, arrived := max(int)) -> ^H2_Held {
+	h := new(H2_Held, runtime.heap_allocator())
+	h.waiting = h2_waiting_make()
+	h.regions[0] = tls_records_test_pool(t, &h.records, &h.gauge, len(h.loan), 1)
+	h.saved = rt._worker_number
+	rt._worker_number = 1
+	h.stream._tls = &h.tls
+	h.tls.records = tls_record_source_init(&h.source, &h.records, context.allocator)
+	h.source.settles = true
+	d := &h.s._driver
+	bytes := h2_buffer_bytes(d.limits)
+	region, allocated := mem.alloc_bytes(bytes, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	h.regions[1] = region
+	assert(budget.block_pool_init_fixed(&h.buffers, region, bytes, 1, nil) == .None)
+	d.stream, d.buffers = &h.stream, &h.buffers
+	d.buffer_waiter.wake = proc(user: rawptr) -> bool { return true }
+	d.ingress_lazy, d.ingress_bytes = true, H2_DEFAULT_INGRESS
+	d.ingress = nil
+	assert(h2_driver_buffer_ready(d) && h2_driver_ingress_take(d))
+	wire := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(wire)
+	get := H2_ONE_GET
+	for id in ([3]u32{1, 3, 5}) do h2_pool_frame(&wire, 1, 5, id, get[:])
+	assert(rest >= len(wire))
+	for len(wire) < rest do h2_pool_frame(&wire, 0xee, 0, 0, make([]u8, min(rest - len(wire) - 9, 8192), context.temp_allocator))
+	assert(len(wire) == rest)
+	d.ingress_len = copy(d.ingress, wire[:min(arrived, len(wire))])
+	d.ingress_seen = d.ingress_len
+	h2_held_settle(h)
+	h.shard = tls_record_shard(&h.records, 1, TLS_RECORD_BYTES)
+	h.lent = budget.block_pool_reach(h.shard) - records_left
+	assert(budget.block_take_all(h.shard, h.loan[:h.lent]) == nil)
+	return h
+}
+
+h2_held_settle :: proc(h: ^H2_Held) {
+	tls_record_source_settle(&h.source, false, waits = h.s._driver.request_waits)
+}
+
+h2_held_free :: proc(h: ^H2_Held) {
+	d := &h.s._driver
+	h2_driver_ingress_give(d)
+	h2_driver_buffer_end(d)
+	d.stream, d.buffers, d.ingress_lazy = nil, nil, false
+	h2_held_settle(h)
+	tls_record_source_end(&h.source)
+	for block in h.loan[:h.lent] do budget.block_give(h.shard, block)
+	budget.block_pool_destroy(&h.buffers)
+	tls_record_pool_destroy(&h.records)
+	for region in h.regions do pool_region_free(region)
+	rt._worker_number = h.saved
+	h2_waiting_free(h.waiting)
+	free(h, runtime.heap_allocator())
+}
+
+@(test)
+h2_server_a_waiting_request_holds_as_little_as_it_can :: proc(t: ^testing.T) {
+	Case :: struct {
+		rest:                         int,
+		memory, ample, waits, record: bool,
 	}
+	few, most := 45, REQUEST_BLOCK_BYTES - 80 + http2.FRAME_HEADER_SIZE
+	cases := [?]Case {
+		{few, true, true, true, false},
+		{few, true, false, true, false},
+		{few, false, true, true, true},
+		{few, false, false, false, false},
+		{most, true, true, true, false},
+		{most, true, false, true, false},
+		{most + 1, true, true, true, true},
+		{most + 1, true, false, false, false},
+	}
+
+	for c in cases {
+		quarter := 4 * TLS_UNIT_RECORDS / 4
+		h := h2_held_make(t, c.rest, quarter if c.ample else quarter - 1)
+		defer h2_held_free(h)
+		d := &h.s._driver
+		testing.expect_value(t, h2_driver_records_ample(d), c.ample)
+		kept := d.allocator
+		if !c.memory do d.allocator = { coding_test_refusing_allocator, nil }
+		_ = h2_driver_feed(d)
+		over := h2_server_wait_begin(h.s)
+		testing.expectf(t, over == !c.waits, "%v: the wait is over at once: %v", c, over)
+		for _ in 0 ..< 2 do _ = h2_waiting_pass(h.waiting)
+		d.allocator = kept
+		h2_held_settle(h)
+		testing.expectf(t, d.request_waits == c.waits, "%v: waits %v", c, d.request_waits)
+		testing.expectf(t, h2_driver_wants_input(d) == !c.waits, "%v: asks for more input", c)
+		testing.expectf(t, h.source.unit_size == int(c.record), "%v: holds %d records", c, h.source.unit_size)
+		testing.expectf(t, d.buffer == nil && h.buffers.spares == 1, "%v: holds the buffer for its frames", c)
+		h2_waiting_give(h.waiting, h.taken)
+		for step := 0; d.ingress_len > 0 && step < 10; step += 1 do _ = h2_waiting_pass(h.waiting)
+		h2_waiting_expect(t, h.waiting, false, 3 if c.waits else 0, 0 if c.waits else 3)
+		testing.expectf(t, d.ingress == nil && !d.ingress_kept, "%v: the input is not given back", c)
+	}
+}
+
+@(test)
+h2_server_a_request_waits_from_the_moment_it_is_there :: proc(t: ^testing.T) {
+	h := h2_held_make(t, 45, 6, arrived = http2.FRAME_HEADER_SIZE)
+	defer h2_held_free(h)
+	d := &h.s._driver
+	for _ in 0 ..< 2 do _ = h2_waiting_pass(h.waiting)
+	testing.expect(t, !d.request_waits && d.wait_until == {}, "a frame waits before all of it is there")
+	testing.expect(t, d.ingress == nil && !d.ingress_kept, "it keeps an input of nothing")
+
+	assert(h2_driver_buffer_ready(d) && h2_driver_ingress_take(d))
+	get := H2_ONE_GET
+	d.ingress_len = copy(d.ingress, get[:])
+	d.ingress_seen = d.ingress_len
+	_ = h2_waiting_pass(h.waiting)
+	h2_waiting_expect(t, h.waiting, true, 0, 0)
+	testing.expect(t, d.ingress_kept && d.ingress_len == len(get), "it does not keep the rest of its frame")
+	h2_waiting_give(h.waiting, h.taken)
+	for step := 0; d.ingress_len > 0 && step < 10; step += 1 do _ = h2_waiting_pass(h.waiting)
+	h2_waiting_expect(t, h.waiting, false, 1, 0)
+}
+
+@(test)
+h2_server_a_waiting_request_takes_a_buffer_again_before_it_goes_on :: proc(t: ^testing.T) {
+	h := h2_held_make(t, 45, 6)
+	defer h2_held_free(h)
+	d := &h.s._driver
+	_ = h2_waiting_pass(h.waiting)
+	h2_waiting_expect(t, h.waiting, true, 0, 0)
+	testing.expect(t, !h2_driver_read(d), "it reads more while a request waits")
+	h2_waiting_give(h.waiting, h.taken)
+	block, taken := budget.block_take(&h.buffers)
+	assert(taken == nil)
+	_ = h2_waiting_pass(h.waiting)
+	h2_waiting_expect(t, h.waiting, true, 0, 0)
+	testing.expect(t, d.buffer_waits, "it does not wait for a buffer")
+	testing.expect(t, !d.fed, "a feed without a buffer counts as one")
+	budget.block_give(&h.buffers, block)
+	for step := 0; d.ingress_len > 0 && step < 10; step += 1 do _ = h2_waiting_pass(h.waiting)
+	h2_waiting_expect(t, h.waiting, false, 3, 0)
+	testing.expect(t, d.buffer == nil && !d.buffer_waits, "the buffer is not given back")
 }
 
 @(test)

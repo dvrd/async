@@ -1404,6 +1404,7 @@ H2_Driver :: struct {
 	ingress_len:                                int,
 	ingress_lazy:                               bool,
 	ingress_waits:                              bool,
+	ingress_kept:                               bool,
 	buffers:                                    ^budget.Block_Pool,
 	buffer:                                     []u8,
 	buffer_waiter:                              budget.Block_Waiter,
@@ -1933,6 +1934,8 @@ h2_driver_ingress_take :: proc(d: ^H2_Driver) -> bool {
 		return true
 	}
 
+	assert(!d.ingress_kept)
+
 	buffer := tls_record_take_uncharged(d.stream._tls.records, TLS_RECORD_BYTES)
 
 	if buffer == nil {
@@ -2022,7 +2025,9 @@ h2_driver_buffer_ready :: proc(d: ^H2_Driver) -> bool {
 }
 
 h2_driver_buffer_settle :: proc(d: ^H2_Driver) {
-	if d.buffer == nil || d.scratch_out || d.section_out || d.ingress_len > 0 {
+	waits := d.request_waits && d.wait_until != {}
+
+	if d.buffer == nil || d.scratch_out || d.section_out || d.ingress_len > 0 && !waits {
 		return
 	}
 
@@ -2154,10 +2159,36 @@ h2_driver_ingress_give :: proc(d: ^H2_Driver) {
 		return
 	}
 
-	buffer := raw_data(d.ingress)
-	crypto.zero_explicit(buffer, max(d.ingress_seen, d.ingress_len))
-	d.ingress, d.ingress_len, d.ingress_seen = nil, 0, 0
-	tls_record_give_uncharged(d.stream._tls.records, buffer, TLS_RECORD_BYTES)
+	buffer, kept := d.ingress, d.ingress_kept
+	crypto.zero_explicit(raw_data(buffer), max(d.ingress_seen, d.ingress_len))
+	d.ingress, d.ingress_len, d.ingress_seen, d.ingress_kept = nil, 0, 0, false
+
+	if kept {
+		delete(buffer, d.allocator)
+		return
+	}
+
+	tls_record_give_uncharged(d.stream._tls.records, raw_data(buffer), TLS_RECORD_BYTES)
+}
+
+h2_driver_ingress_keep :: proc(d: ^H2_Driver) -> bool {
+	assert(d.ingress_len > 0, "there is no input to keep")
+
+	if !d.ingress_lazy || d.ingress_kept {
+		return true
+	}
+
+	kept, error := make([]u8, d.ingress_len, d.allocator)
+
+	if error != nil {
+		return false
+	}
+
+	copy(kept, d.ingress[:d.ingress_len])
+	h2_driver_ingress_give(d)
+	d.ingress, d.ingress_len, d.ingress_seen, d.ingress_kept = kept, len(kept), len(kept), true
+
+	return true
 }
 
 h2_driver_ingress_wait :: proc(d: ^H2_Driver) -> bool {
@@ -2201,7 +2232,7 @@ h2_ingress_wait_rounds :: proc(
 H2_INGRESS_WAIT_ROUNDS :: 16
 
 h2_driver_read :: proc(d: ^H2_Driver) -> bool {
-	if d.failed || d.peer_gone || d.closing {
+	if d.failed || d.peer_gone || d.closing || d.request_waits {
 		return false
 	}
 
@@ -2256,7 +2287,9 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 }
 
 h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
-	if !d.engine_ready {
+	d.fed = false
+
+	if !d.engine_ready || d.ingress_len > 0 && !h2_driver_buffer_ready(d) {
 		return false
 	}
 
@@ -2930,13 +2963,20 @@ h2_driver_check_refusal :: proc(d: ^H2_Driver) {
 	assert(!refused || h2_driver_output_pending(d), "frames are refused with nothing to write")
 }
 
+h2_driver_wants_input :: proc(d: ^H2_Driver) -> bool {
+	if d.peer_gone || d.failed || d.buffer_waits || d.request_waits {
+		return false
+	}
+
+	return d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil && !d.ingress_waits
+}
+
 h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
 	when ODIN_TEST {
 		h2_driver_check_refusal(d)
 	}
 
-	room := d.ingress_len < len(d.ingress) || d.ingress_lazy && d.ingress == nil && !d.ingress_waits
-	read := room && !d.peer_gone && !d.failed && !d.buffer_waits
+	read := h2_driver_wants_input(d)
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 
 	if read || write || d.stream._bridge != nil {
@@ -6327,6 +6367,10 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 			progress = true
 		}
 
+		if h2_server_wait_begin(s) {
+			progress = true
+		}
+
 		if h2_driver_deadlines(d) {
 			progress = true
 		}
@@ -6542,14 +6586,27 @@ h2_server_refuses :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
 	d := &s._driver
 
-	if d.wait_until == {} {
-		d.wait_over = !h2_driver_records_ample(d)
-		d.wait_until = h2_driver_after(d, H2_REQUEST_WAIT)
-	}
+	expired := d.wait_until != {} && h2_driver_expired(d, d.wait_until)
 
-	if h2_driver_expired(d, d.wait_until) || h2_server_awaits_client(s) {
+	if expired || h2_server_awaits_client(s) {
 		d.wait_over = true
 	}
+
+	return d.wait_over
+}
+
+h2_server_wait_begin :: proc(s: ^H2_Server) -> bool {
+	d := &s._driver
+	begun := d.wait_until != {}
+
+	if !d.request_waits || d.ingress_len == 0 || begun {
+		return false
+	}
+
+	small := d.ingress_len <= budget.slot_heap_most(s._blocks)
+	kept := small && h2_driver_ingress_keep(d)
+	d.wait_until = h2_driver_after(d, H2_REQUEST_WAIT)
+	d.wait_over = !kept && !h2_driver_records_ample(d)
 
 	return d.wait_over
 }

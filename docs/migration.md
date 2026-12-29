@@ -248,7 +248,9 @@ A browser asks for a page and its 30 files in one packet. When thousands of clie
 | 256 MB | 2,500 × 31 | 11,500 of 77,500, 2,127 closed | 25,000, 1,707 closed |
 
 - A connection takes what its client sent in one go and gives the records back. It answers after every 32 requests, so that its queue has room for the answers.
-- A request that finds no memory waits, for up to 2 s, and is then refused with REFUSED_STREAM as before. Requests over HTTP/1.1 wait already. A waiting request stays in the record it came in and holds nothing else. It is refused at once while less than a quarter of the TLS records are free, and while another request of its connection waits for the client: for the rest of an upload, or for window.
+- A request that finds no memory waits, for up to 2 s. Then it is taken with what is left, or refused with REFUSED_STREAM as before. Requests over HTTP/1.1 wait already.
+- A waiting request holds its own octets and what came behind them, at most 4 KB, and neither a TLS record nor a frame buffer. It does not wait while another request of its connection waits for the client: for the rest of an upload, or for window. Nor does it when these octets find no place while less than a quarter of the TLS records are free.
+- A connection reads nothing while its request waits. It learns that its client has left when the wait is over.
 
 **Hosts check:** nothing for `server_begin`. **A host that drives `shared:async/http/v2` itself (Saba):**
 

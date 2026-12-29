@@ -1800,6 +1800,7 @@ internal	H2_Driver.ingress	field	[]u8
 internal	H2_Driver.ingress_len	field	int
 internal	H2_Driver.ingress_lazy	field	bool
 internal	H2_Driver.ingress_waits	field	bool
+internal	H2_Driver.ingress_kept	field	bool
 internal	H2_Driver.buffers	field	^budget.Block_Pool
 internal	H2_Driver.buffer	field	[]u8
 internal	H2_Driver.buffer_waiter	field	budget.Block_Waiter
@@ -4198,6 +4199,7 @@ internal	h2_driver_free	proc	proc(d: ^H2_Driver)
 internal	h2_driver_grow	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_ingress_give	proc	proc(d: ^H2_Driver)
+internal	h2_driver_ingress_keep	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_ingress_take	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_ingress_take_user	proc	proc(user: rawptr) -> bool
 internal	h2_driver_ingress_wait	proc	proc(d: ^H2_Driver) -> bool
@@ -4235,6 +4237,7 @@ internal	h2_driver_unstored	proc	proc(d: ^H2_Driver, error: http2.Error)
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
+internal	h2_driver_wants_input	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_write	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_write_due	proc	proc(d: ^H2_Driver, progress, ends: bool) -> bool
 internal	h2_driver_write_lost	proc	proc(d: ^H2_Driver, error: Error)
@@ -4435,6 +4438,7 @@ internal	h2_server_unschedule	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_unstored	proc	proc(owner: rawptr, stream: http2.Stream_Handle, error: Error) -> http2.Error_Code
 internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_visit	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
+internal	h2_server_wait_begin	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_wake	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_window_size	proc	proc(user: rawptr, least, most: i64) -> i64
 internal	h2_terminal_error	proc	proc(error: http2.Error) -> Error

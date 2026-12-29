@@ -17,7 +17,8 @@ Crowd :: struct {
 	run:             ^Pool_Server,
 	clients:         []Pool_Client,
 	records, blocks: Pool_Drain,
-	pools:           [2]^budget.Sharded_Pool,
+	buffers:         Pool_Drain,
+	pools:           [3]^budget.Sharded_Pool,
 	stores:          [1]^Certificate,
 }
 
@@ -41,8 +42,8 @@ crowd_begin :: proc(t: ^testing.T, c: ^Crowd, clients, streams: int) -> bool {
 	if !pool_server_start(t, &c.r, c.run) {
 		return false
 	}
-	c.pools = {&c.run.s._records.records, &c.run.s._blocks.blocks}
-	c.records.pools, c.blocks.pools = c.pools[:1], c.pools[1:]
+	c.pools = {&c.run.s._records.records, &c.run.s._blocks.blocks, &c.run.s._blocks.h2_buffers}
+	c.records.pools, c.blocks.pools, c.buffers.pools = c.pools[:1], c.pools[1:2], c.pools[2:]
 	c.clients = make([]Pool_Client, clients)
 	for &client in c.clients {
 		if !pool_h2_open(t, &client, c.run, &c.credentials.roots) {
@@ -53,7 +54,7 @@ crowd_begin :: proc(t: ^testing.T, c: ^Crowd, clients, streams: int) -> bool {
 }
 
 crowd_end :: proc(t: ^testing.T, c: ^Crowd) {
-	for drain in ([2]^Pool_Drain{&c.records, &c.blocks}) {
+	for drain in ([3]^Pool_Drain{&c.records, &c.blocks, &c.buffers}) {
 		if len(drain.held[0]) > 0 do pool_drain_run(t, &c.r, drain, true)
 		pool_drain_destroy(drain)
 	}
@@ -200,6 +201,46 @@ crowd_visit :: proc(c: ^Crowd, visit: proc(s: ^Server, h: ^H2_Server) -> bool) -
 	assert(spawn(&c.r, &v.task) == nil)
 	sync.wait(&v.done)
 	return v.answer
+}
+
+@(test)
+server_a_crowd_over_http2_waits_side_by_side :: proc(t: ^testing.T) {
+	c: Crowd
+	defer crowd_end(t, &c)
+	if !crowd_begin(t, &c, CROWD_CLIENTS, 100) do return
+	crowd_leave(t, &c, &c.records, TLS_UNIT_RECORDS)
+	crowd_leave(t, &c, &c.blocks, 0)
+	crowd_leave(t, &c, &c.buffers, 1)
+	burst := crowd_burst(CROWD_REQUESTS)
+	defer delete(burst)
+	for &client in c.clients {
+		_, error := tls_api.write(&client.conn, burst[:])
+		assert(error == nil)
+	}
+
+	side_by_side := false
+	for _ in 0 ..< 2000 {
+		side_by_side = crowd_visit(&c, proc(s: ^Server, _: ^H2_Server) -> bool {
+			waiting := 0
+			for conn in s._connections {
+				if conn == nil || conn.h2 == nil do continue
+				d := &conn.h2._driver
+				if !d.request_waits do continue
+				d.wait_until = deadline_after(s._runtime, time.Hour)
+				if d.buffer == nil && conn._records.unit_size == 0 do waiting += 1
+			}
+			return waiting == CROWD_CLIENTS
+		})
+		if side_by_side do break
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, side_by_side, "they do not all wait at the same time, without a record and a buffer")
+
+	assert(pool_drain_run(t, &c.r, &c.blocks, true))
+	for &client, i in c.clients {
+		answered, refused := crowd_settled(&client, CROWD_REQUESTS)
+		testing.expectf(t, answered == CROWD_REQUESTS, "client %d: %d answered, %d refused", i, answered, refused)
+	}
 }
 
 @(test)
