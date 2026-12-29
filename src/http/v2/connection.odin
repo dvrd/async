@@ -2271,9 +2271,7 @@ stream_metadata_allocate :: proc(
 		return nil, error
 	}
 
-	for &byte in grant {
-		byte = 0
-	}
+	mem.zero_slice(grant)
 
 	return (cast([^]T)raw_data(grant))[:count], nil
 }

@@ -552,10 +552,6 @@ section_release :: proc(s: ^Field_Section) -> Error {
 	return {}
 }
 
-section_bytes_used :: proc(s: ^Field_Section) -> int {
-	return s._used if section_owns(s) else 0
-}
-
 section_borrowed_bytes :: proc(limits: Limits) -> int {
 	storage := (int(limits.decoded_field_bytes) + 15) &~ 15
 
@@ -578,7 +574,6 @@ section_init_borrowed :: proc(s: ^Field_Section, limits: Limits, buffer: []u8) -
 	at := (int(limits.decoded_field_bytes) + 15) &~ 15
 	count := int(limits.fields)
 	metadata := buffer[at:][:section_metadata_bytes(count)]
-	mem.zero_slice(metadata)
 	s^ = {
 		_self    = s,
 		_storage = buffer[:limits.decoded_field_bytes],

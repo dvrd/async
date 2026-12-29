@@ -2787,8 +2787,6 @@ detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> h
 		return hpack.section_reset(section)
 	}
 
-	used := hpack.section_bytes_used(section)
-
 	if error := hpack.section_release(section); error != nil {
 		return error
 	}
@@ -2796,7 +2794,7 @@ detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> h
 	if slot.borrowed != nil {
 		buffer := slot.borrowed
 		slot.borrowed = nil
-		source.give(source.user, buffer, used)
+		source.give(source.user, buffer, 0)
 	}
 
 	return nil

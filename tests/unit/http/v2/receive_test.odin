@@ -6113,7 +6113,9 @@ h2_frame_scratch_and_header_sections_are_borrowed_and_given_back :: proc(t: ^tes
 	testing.expect_value(t, scratch.written, n)
 	testing.expect_value(t, sections.taken, 1)
 	testing.expect_value(t, sections.given, 1)
-	testing.expect(t, sections.written > 0, "the decoded octets are counted for their wipe")
+	testing.expect_value(t, sections.written, 0)
+	decoded := int(c._state._config.limits.header_list_bytes)
+	testing.expect(t, mem.check_zero(sections.buffer[:decoded]), "the decoded octets are wiped before they go back")
 	testing.expect_value(t, connection_destroy(&c), nil)
 	testing.expect_value(t, scratch.taken, scratch.given)
 }

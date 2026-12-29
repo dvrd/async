@@ -1419,6 +1419,7 @@ H2_Driver :: struct {
 	buffer_waiter:                              budget.Block_Waiter,
 	buffer_waits:                               bool,
 	scratch_out, section_out:                   bool,
+	scratch_written:                            int,
 	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
 	ingress_seen:                               int,
@@ -1984,7 +1985,7 @@ h2_driver_scratch_take :: proc(user: rawptr) -> []u8 {
 h2_driver_scratch_give :: proc(user: rawptr, scratch: []u8, written: int) {
 	d := cast(^H2_Driver)user
 	assert(d.scratch_out && raw_data(scratch) == raw_data(d.buffer))
-	crypto.zero_explicit(raw_data(scratch), written)
+	d.scratch_written = max(d.scratch_written, written)
 	d.scratch_out = false
 }
 
@@ -2042,8 +2043,13 @@ h2_driver_buffer_settle :: proc(d: ^H2_Driver) {
 		return
 	}
 
+	h2_driver_buffer_give(d)
+}
+
+h2_driver_buffer_give :: proc(d: ^H2_Driver) {
 	block := raw_data(d.buffer)
-	d.buffer = nil
+	crypto.zero_explicit(block, d.scratch_written)
+	d.buffer, d.scratch_written = nil, 0
 	budget.block_give(d.buffers, block)
 }
 
@@ -2056,9 +2062,7 @@ h2_driver_buffer_end :: proc(d: ^H2_Driver) {
 	assert(!d.scratch_out && !d.section_out)
 
 	if d.buffer != nil {
-		block := raw_data(d.buffer)
-		d.buffer = nil
-		budget.block_give(d.buffers, block)
+		h2_driver_buffer_give(d)
 	}
 }
 

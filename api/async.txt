@@ -1812,6 +1812,7 @@ internal	H2_Driver.buffer_waiter	field	budget.Block_Waiter
 internal	H2_Driver.buffer_waits	field	bool
 internal	H2_Driver.scratch_out	field	bool
 internal	H2_Driver.section_out	field	bool
+internal	H2_Driver.scratch_written	field	int
 internal	H2_Driver.ingress_lease	field	budget.Lease
 internal	H2_Driver.ingress_bytes	field	int
 internal	H2_Driver.ingress_seen	field	int
@@ -4194,6 +4195,7 @@ internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
 internal	h2_driver_batch_taken	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_end	proc	proc(d: ^H2_Driver)
+internal	h2_driver_buffer_give	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_ready	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_buffer_settle	proc	proc(d: ^H2_Driver)
 internal	h2_driver_buffer_wake	proc	proc(user: rawptr) -> bool

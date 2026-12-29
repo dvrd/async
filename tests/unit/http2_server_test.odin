@@ -2770,6 +2770,37 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 }
 
 @(test)
+h2_driver_buffer_goes_back_without_the_octets_of_its_frames :: proc(t: ^testing.T) {
+	d := new(H2_Driver)
+	defer free(d)
+	d.limits = {frame_payload_bytes = 16384, header_list_bytes = 4096, header_fields = 16}
+	bytes := h2_buffer_bytes(d.limits)
+	region, allocated := mem.alloc_bytes(bytes, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, bytes, 1, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	d.buffers = &pool
+
+	for give in ([?]proc(d: ^H2_Driver){h2_driver_buffer_settle, h2_driver_buffer_end}) {
+		assert(h2_driver_buffer_ready(d))
+		testing.expect_value(t, d.scratch_written, 0)
+		for written in ([3]int{100, 16384, 200}) {
+			scratch := h2_driver_scratch_take(d)
+			mem.set(raw_data(scratch), 0xaa, written)
+			h2_driver_scratch_give(d, scratch, written)
+		}
+		give(d)
+		testing.expect(t, d.buffer == nil)
+		raw, taken := budget.block_take(&pool)
+		assert(taken == nil)
+		testing.expect(t, mem.check_zero(raw[size_of(budget.Block_Link):bytes]), "octets of a frame are left")
+		budget.block_give(&pool, raw)
+	}
+}
+
+@(test)
 h2_server_stream_records_come_from_blocks_wiped_on_return :: proc(t: ^testing.T) {
 	s := new(H2_Server)
 	defer h2_test_server_free(s, context.allocator)
