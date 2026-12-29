@@ -343,6 +343,104 @@ h1_server_stop_reaches_an_answer_that_is_still_leaving :: proc(t: ^testing.T) {
 }
 
 @(test)
+h1_a_connection_over_its_share_has_a_second_to_finish :: proc(t: ^testing.T) {
+	BLOCKS :: 160
+	HELD :: 24
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	region, allocated := mem.alloc_bytes(BLOCKS * REQUEST_BLOCK_BYTES, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	c := new(H1_Server)
+	defer free(c)
+	c._runtime, c._config.blocks = &r, &pool
+	h1_test_arena(c)
+	defer h1_server_free(c)
+	others: budget.Arena
+	assert(budget.arena_init(&others, &pool) == .None)
+	defer budget.arena_destroy(&others)
+
+	take :: proc(arena: ^budget.Arena, count: int) {
+		for _ in 0 ..< count {
+			_, failed := budget.arena_alloc(arena, 4000)
+			assert(failed == nil)
+		}
+	}
+
+	take(&c._arena, HELD)
+	testing.expect_value(t, c._tally.blocks, HELD)
+	testing.expect(t, !h1_server_over_share(c), "there is memory enough for all")
+	most := budget.block_tally_left(&pool) - HELD
+	take(&others, most)
+	testing.expect(t, !h1_server_over_share(c), "as much is left as it holds")
+	testing.expect_value(t, c._over_until, Deadline{})
+
+	take(&others, 1)
+	testing.expect(t, !h1_server_over_share(c), "it has a second to finish")
+	r.started._nsec -= i64(H1_FIT_PERIOD) - i64(time.Millisecond)
+	testing.expect(t, !h1_server_over_share(c), "its second is not over yet")
+	r.started._nsec -= i64(time.Millisecond)
+	testing.expect(t, h1_server_over_share(c), "it kept more than is left")
+
+	budget.arena_clear(&others)
+	testing.expect(t, !h1_server_over_share(c), "there is memory again")
+	take(&others, most + 1)
+	testing.expect(t, !h1_server_over_share(c), "its second began before it held too much")
+	r.started._nsec -= i64(H1_FIT_PERIOD)
+	testing.expect(t, h1_server_over_share(c))
+
+	budget.arena_clear(&c._arena)
+	take(&c._arena, budget.BLOCK_TALLY_KEPT.blocks)
+	take(&others, budget.block_pool_reach(&pool))
+	testing.expect(t, !h1_server_over_share(c))
+	r.started._nsec -= i64(H1_FIT_PERIOD)
+	testing.expect(t, !h1_server_over_share(c), "nobody takes its guaranteed part")
+}
+
+@(test)
+h1_a_connection_that_holds_much_looks_again_every_second :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	c := new(H1_Server)
+	defer free(c)
+	c._self, c._runtime = c, &r
+	kept := budget.BLOCK_TALLY_KEPT
+	soon, late := deadline_after(&r, 0), deadline_after(&r, time.Hour)
+
+	for tally in ([4]budget.Block_Tally{ kept, {}, { blocks = kept.blocks + 1 }, { large = kept.large + 1 } }) {
+		c._tally = tally
+		testing.expect_value(t, h1_server_wake(c, soon), soon)
+
+		if !budget.block_tally_above_kept(tally) {
+			testing.expect_value(t, h1_server_wake(c, {}), Deadline{})
+			testing.expect_value(t, h1_server_wake(c, late), late)
+			continue
+		}
+
+		for deadline in ([2]Deadline{ {}, late }) {
+			least := deadline_after(&r, H1_FIT_PERIOD)
+			wake := h1_server_wake(c, deadline)
+			most := deadline_after(&r, H1_FIT_PERIOD)
+			testing.expectf(t, least.at <= wake.at && wake.at <= most.at, "%v: not a second ahead", tally)
+			testing.expect_value(t, wake.epoch, least.epoch)
+		}
+	}
+
+	c._tally = {}
+	c._phase = .Request
+	h1_server_shutdown(c, soon)
+	testing.expect_value(t, h1_server_wake(c, {}), soon)
+	testing.expect_value(t, h1_server_wake(c, late), soon)
+	c._phase = .Head
+	testing.expect_value(t, h1_server_wake(c, late), late)
+}
+
+@(test)
 h1_server_limits_the_time_the_end_of_an_answer_takes :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)

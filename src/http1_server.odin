@@ -170,6 +170,7 @@ H1_Server :: struct {
 	_idle:          Deadline,
 	_head:          Deadline,
 	_aged_at:       Deadline,
+	_over_until:    Deadline,
 	_upgraded:      bool,
 	_taken:         bool,
 	_prefetched:    []u8,
@@ -324,7 +325,7 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 			return .Done
 		}
 
-		if budget.block_tally_excess(c._tally, c._blocks) != {} {
+		if h1_server_over_share(c) {
 			h1_server_record(c, .Capacity, .Out_Of_Memory)
 			h1_server_abort(c)
 			return .Done
@@ -2001,20 +2002,43 @@ h1_server_stop_passed :: proc(c: ^H1_Server) -> bool {
 	return stop != {} && deadline_expired(c._runtime, stop)
 }
 
+H1_FIT_PERIOD :: time.Second
+
+h1_server_over_share :: proc(c: ^H1_Server) -> bool {
+	if budget.block_tally_excess(budget.block_tally_read(&c._tally), c._blocks) == {} {
+		c._over_until = {}
+
+		return false
+	}
+
+	if c._over_until == {} {
+		c._over_until = deadline_after(c._runtime, H1_FIT_PERIOD)
+	}
+
+	return deadline_expired(c._runtime, c._over_until)
+}
+
+h1_server_wake :: proc(c: ^H1_Server, deadline: Deadline) -> Deadline {
+	wake := deadline
+
+	if c._phase == .Request {
+		wake = h2_earlier(wake, h1_server_stop(c))
+	}
+
+	if budget.block_tally_above_kept(budget.block_tally_read(&c._tally)) {
+		wake = h2_earlier(wake, deadline_after(c._runtime, H1_FIT_PERIOD))
+	}
+
+	return wake
+}
+
 h1_server_wait_step :: proc(
 	c: ^H1_Server,
 	read, write: bool,
 	deadline: Deadline,
 ) -> (Resume_Result, bool) {
-	deadline := deadline
-
-	if c._phase == .Request {
-		if stop := h1_server_stop(c); stop != {} && (deadline == {} || stop.at < deadline.at) {
-			deadline = stop
-		}
-	}
-
-	error, progressed := stream_wait_progress(c._stream, read, write, deadline)
+	wake := h1_server_wake(c, deadline)
+	error, progressed := stream_wait_progress(c._stream, read, write, wake)
 
 	switch {
 	case error == nil:

@@ -92,11 +92,11 @@ A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 r
 
 All requests share `request.block` and `request.large`, and nothing said how much of them one connection may hold. 100 HTTP/2 clients that each asked for 100 pages of 30 KB and read none of them stopped a server with a `memory_limit` of 1 GiB for everybody. v0.16.2 has the same hole.
 
-A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits. Over HTTP/2 and HTTP/3 it has a second to finish some of them first.
+A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits. It has a second to finish some of them first.
 
 An HTTP/3 request also holds a record of `h3.stream`, until its client has confirmed the answer. Both rules hold for records too, from the tenth request of a connection on. A connection that holds more records than are left loses only requests that no handler has seen, and the records of requests that are answered already.
 
-- **Hosts check:** nothing in code. While a server is short of memory, a client with many requests open can see the newest ones reset: with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` when no handler saw them, so the client may send them again, and with `CANCEL` or `H3_REQUEST_CANCELLED` otherwise. An HTTP/1.1 connection has one request at a time and is closed.
+- **Hosts check:** nothing in code. While a server is short of memory, a client with many requests open can see the newest ones reset: with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` when no handler saw them, so the client may send them again, and with `CANCEL` or `H3_REQUEST_CANCELLED` otherwise. An HTTP/1.1 connection has one request at a time and is closed after that second.
 - For a host that keeps blocks of its own: `arena_init` takes a `Block_Tally`, which counts what several arenas hold together. `block_tally_admits` and `block_tally_excess` are the two rules.
 
 ### A whole answer stays in the memory of its request
@@ -114,7 +114,7 @@ The body now lies in the 4 KB blocks of its request over HTTP/1.1, HTTP/2 and HT
 | 1 GiB | 8 | 12.5 MB |
 | 3 GiB | 4 | 67.9 MB |
 
-- **Hosts check:** a handler that gives `response_bytes` more than that, or more than the server has left, gets `.Capacity`. It can then send a shorter answer, such as a 503. A large body should be streamed (`response_exchange_init`), or the server needs a larger `memory_limit`.
+- **Hosts check:** a handler that gives `response_bytes` more than that, or more than the server has left, gets `.Capacity`. It can then send a shorter answer, such as a 503. A large body should be streamed (`response_exchange_init`), or the server needs a larger `memory_limit`. A server with 256 MB has room for about 190 whole answers of 200 KB at a time: when 500 HTTP/1.1 clients ask for one at the same moment, one in five gets `.Capacity`. Streamed, the same answers all reach 3,000 clients.
 - Over HTTP/2, trailers set with `response_trailers` before `response_bytes` are now sent. They were dropped. `h2_respond` after `h2_respond_bytes` on the same request gives `.Wrong_Phase`; it was taken as a second answer.
 - An HTTP/2 DATA frame can now carry a body that lies in several pieces, so frames stay as large as before.
 - Root: `h1_respond_bytes` and `h2_respond_bytes` return only an `Error`; they answer or fail. `server_answer_fill`, `server_answer_release`, `Server_Request._answer` and `Server_Request._owned` are gone. New in `shared:async/budget`: `Arena_Piece`, `Arena_Pieces`, `arena_store` and the `arena_pieces_*` procedures.

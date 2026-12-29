@@ -109,6 +109,9 @@ Fixture :: struct {
 	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
 	resumes:     int,
+	squeeze:     bool,
+	squeezed_at: time.Tick,
+	others:      budget.Arena,
 
 	finished:    sync.Sema,
 }
@@ -313,6 +316,9 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		if error != nil {
 			assert(h1_respond_bytes(c, .Service_Unavailable, nil, transmute([]u8)string("full")) == nil)
 		}
+		if f.squeeze {
+			fixture_squeeze(f, c)
+		}
 		if f.hold_after {
 			sync.atomic_store(&f.holding, true)
 			return .Waiting
@@ -336,6 +342,17 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	assert(h1_respond(c, &f.x) == nil)
 
 	return .Done
+}
+
+fixture_squeeze :: proc(f: ^Fixture, c: ^H1_Server) {
+	assert(budget.arena_init(&f.others, c._blocks) == .None)
+
+	for budget.block_tally_left(c._blocks) >= c._tally.blocks / 2 {
+		_, failed := budget.arena_alloc(&f.others, 4000)
+		assert(failed == nil)
+	}
+
+	f.squeezed_at = time.tick_now()
 }
 
 fixture_resume :: proc(data: rawptr) -> Resume_Result {
@@ -785,6 +802,104 @@ h1_server_refuses_an_answer_its_blocks_cannot_hold :: proc(t: ^testing.T) {
 	for body_bytes in ([2]int{25 * REQUEST_BLOCK_BYTES, 128 * REQUEST_BLOCK_BYTES}) {
 		h1_kept_answers(t, 64, body_bytes, false)
 	}
+}
+
+Squeeze :: struct {
+	f:      ^Fixture,
+	reads:  bool,
+	leaves: bool,
+	got:    int,
+	told:   int,
+}
+
+h1_squeezed_answer :: proc(t: ^testing.T, run: ^Squeeze) -> (cut: bool, after: time.Duration) {
+	BLOCKS :: 256
+	region, reserved := mem.alloc_bytes(
+		BLOCKS * REQUEST_BLOCK_BYTES,
+		budget.BLOCK_ALIGNMENT,
+		runtime.heap_allocator(),
+	)
+	assert(reserved == nil)
+	defer {
+		sanitizer.address_unpoison(region)
+		mem.free_bytes(region, runtime.heap_allocator())
+	}
+	blocks: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&blocks, region, REQUEST_BLOCK_BYTES, BLOCKS, nil) == .None)
+	defer budget.block_pool_destroy(&blocks)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	body := make([]u8, 64 * REQUEST_BLOCK_BYTES, runtime.heap_allocator())
+	defer delete(body, runtime.heap_allocator())
+	f.status, f.length, f.body, f.bytes = 200, -2, string(body), true
+	f.small_send_buffer, f.squeeze, f.hold_after = true, true, !run.leaves
+	f.config = h1_server_test_far_timeouts({blocks = &blocks})
+	run.f = f
+	context.user_ptr = run
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		run := cast(^Squeeze)context.user_ptr
+		_ = net.set_option(client, .Receive_Buffer_Size, 4096)
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+
+		if run.reads {
+			answer := make([]u8, len(run.f.body) + 1000, runtime.heap_allocator())
+			defer delete(answer, runtime.heap_allocator())
+
+			for run.got < len(run.f.body) {
+				n, error := net.recv_tcp(client, answer[run.got:])
+				if error != nil || n <= 0 do break
+				run.got += n
+			}
+		}
+
+		if !run.leaves {
+			took := wait_for_server_end(run.f, time.tick_now(), 10 * time.Second)
+			testing.expect(t, took < 10 * time.Second, "the connection kept its memory")
+		}
+	})
+	budget.arena_destroy(&f.others)
+	testing.expect_value(t, f.refused[0], nil)
+	testing.expect_value(t, budget.block_pool_out(&blocks), 0)
+	run.f, run.told = nil, f.closed_calls if f.reset_seen else 0
+	cut = f.failure == .Out_Of_Memory
+
+	if cut {
+		testing.expect_value(t, f.ended, Error(.Capacity))
+	}
+
+	return cut, time.tick_diff(f.squeezed_at, f.ended_at)
+}
+
+@(test)
+h1_an_answer_that_is_read_ends_although_memory_ran_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{ reads = true, leaves = true }
+	cut, after := h1_squeezed_answer(t, &run)
+
+	if cut {
+		testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+	} else {
+		testing.expectf(t, run.got >= 64 * REQUEST_BLOCK_BYTES, "%d octets came", run.got)
+	}
+}
+
+@(test)
+h1_an_answer_nobody_reads_is_cut_when_memory_runs_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{}
+	cut, after := h1_squeezed_answer(t, &run)
+	testing.expect(t, cut, "a client that reads nothing kept its memory")
+	testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+}
+
+@(test)
+h1_a_handler_that_waits_gives_its_memory_back_when_it_runs_short :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := Squeeze{ reads = true }
+	cut, after := h1_squeezed_answer(t, &run)
+	testing.expect(t, cut, "a handler that waits kept its memory")
+	testing.expectf(t, after >= H1_FIT_PERIOD, "cut after %v", after)
+	testing.expect_value(t, run.told, 1)
 }
 
 @(test)
