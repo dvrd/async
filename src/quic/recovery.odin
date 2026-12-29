@@ -1234,6 +1234,7 @@ note_peaks :: proc(m: ^Recovery) {
 }
 
 add_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
+	assert(s.send_retained + n < RECOVERY_RETAINED_END, "a stream keeps more than it may send")
 	s.send_retained += n
 	m.retained += n
 	note_peaks(m)
@@ -1246,6 +1247,7 @@ sub_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 }
 
 add_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
+	assert(s.recv_retained + n < RECOVERY_RETAINED_END, "a stream keeps more than it may receive")
 	s.recv_retained += n
 	m.retained += n
 	note_peaks(m)

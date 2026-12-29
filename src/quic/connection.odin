@@ -3540,9 +3540,7 @@ seal_and_emit :: proc(
 		full,
 		ciphers = ciphers,
 	)
-	unsealed := serr != .None || sealed != plain_len + 16
-
-	if plain != nil || inside && unsealed {
+	if plain != nil {
 		crypto.zero_explicit(raw_data(plaintext), len(plaintext))
 	}
 
@@ -3550,7 +3548,7 @@ seal_and_emit :: proc(
 		crypto.zero_explicit(raw_data(content), len(content))
 	}
 
-	if unsealed {
+	if serr != .None || sealed != plain_len + 16 {
 		fail(c, "seal")
 		return 0, .Handshake
 	}

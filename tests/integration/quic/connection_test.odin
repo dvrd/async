@@ -1360,7 +1360,7 @@ packets_are_only_as_long_as_their_frames_or_a_reset :: proc(t: ^testing.T) {
 }
 
 @(test)
-conn_leaves_no_octets_of_a_packet_it_could_not_seal :: proc(t: ^testing.T) {
+conn_leaves_no_octets_of_a_packet_it_did_not_send :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -1370,6 +1370,13 @@ conn_leaves_no_octets_of_a_packet_it_could_not_seal :: proc(t: ^testing.T) {
 	testing.expect(t, n == len(body) && e == .None)
 	packet := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
 	defer delete(packet)
+
+	window := p.client.model.congestion_window
+	p.client.model.congestion_window = p.client.model.bytes_in_flight
+	n, _ = quic.pump(p.client, us(p.link.now), packet)
+	testing.expect_value(t, n, 0)
+	testing.expect(t, !bytes.contains(packet, body[:8]), "the octets of a packet that may not be sent are left in the open")
+	p.client.model.congestion_window = window
 
 	keys := p.client.hs.one_rtt_write
 	p.client.hs.one_rtt_write.initialized = false

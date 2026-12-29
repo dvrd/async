@@ -1547,8 +1547,16 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return 0, .Capacity, true
 		}
 
-		defer if !inside {
-			scratch_give(frame)
+		sealed := false
+
+		defer {
+			if !sealed {
+				crypto.zero_explicit(raw_data(frame), min(len(frame), c.max_datagram))
+			}
+
+			if !inside {
+				scratch_give(frame)
+			}
 		}
 
 		at, ok := encode_ack_if(c, frame[:], 0, req)
@@ -1649,6 +1657,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 		pn := c.model.spaces[2].next_send
 		amount, e := seal_and_emit(c, now, dst, req, frame[:at])
+		sealed = e == .None
 
 		if e != .None {
 			return amount, e, true

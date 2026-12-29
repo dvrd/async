@@ -106,6 +106,10 @@ Recovery_Stream :: struct {
 	recv_fin:            bool,
 }
 
+RECOVERY_RETAINED_END :: 1 << 31
+
+#assert(STREAM_WINDOW_MAX < RECOVERY_RETAINED_END)
+
 Recovery_Retained :: bit_field u64 {
 	send_retained: int | 32,
 	recv_retained: int | 32,
