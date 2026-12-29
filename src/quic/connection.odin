@@ -3329,6 +3329,22 @@ ack_delay_micros :: proc(field, exponent: u64) -> i64 {
 	return i64(min(field, u64(1) << 40) << exponent)
 }
 
+packet_room :: proc(c: ^Connection, dst: []u8) -> (room: []u8, inside: bool) {
+	if early(c) || !c.hs.have_one_rtt {
+		return nil, false
+	}
+
+	sp := &c.model.spaces[int(Space.Application)]
+	pn_len, _, numbered := pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
+	header := send_header_len(c, .Application, pn_len, 0)
+
+	if numbered != .None || len(dst) <= header + 16 {
+		return nil, false
+	}
+
+	return dst[header:len(dst) - 16], true
+}
+
 seal_and_emit :: proc(
 	c: ^Connection,
 	now: i64,
@@ -3449,14 +3465,20 @@ seal_and_emit :: proc(
 		return 0, map_recovery(err)
 	}
 
+	packet := dst[:total]
 	plaintext := content
+	inside := len(content) > 0 && raw_data(content) == raw_data(packet[header:])
+	assert(inside || !bytes.alias(packet, content), "frames lie at another place of their packet")
 
 	plain: []u8
 	defer if plain != nil {
 		scratch_give(plain)
 	}
 
-	if plain_len != len(content) {
+	if inside {
+		plaintext = packet[header:][:plain_len]
+		mem.zero_slice(plaintext[len(content):])
+	} else if plain_len != len(content) {
 		plain = scratch_take()
 
 		if plain == nil {
@@ -3468,8 +3490,6 @@ seal_and_emit :: proc(
 		mem.zero_slice(plain[len(content):plain_len])
 		plaintext = plain[:plain_len]
 	}
-
-	packet := dst[:total]
 
 	if req.space == .Application {
 		hn, _, herr := short_header_encode_v1(
@@ -3520,10 +3540,17 @@ seal_and_emit :: proc(
 		full,
 		ciphers = ciphers,
 	)
-	crypto.zero_explicit(raw_data(plaintext), len(plaintext))
-	crypto.zero_explicit(raw_data(content), len(content))
+	unsealed := serr != .None || sealed != plain_len + 16
 
-	if serr != .None || sealed != plain_len + 16 {
+	if plain != nil || inside && unsealed {
+		crypto.zero_explicit(raw_data(plaintext), len(plaintext))
+	}
+
+	if !inside {
+		crypto.zero_explicit(raw_data(content), len(content))
+	}
+
+	if unsealed {
 		fail(c, "seal")
 		return 0, .Handshake
 	}

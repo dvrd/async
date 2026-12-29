@@ -1360,6 +1360,27 @@ packets_are_only_as_long_as_their_frames_or_a_reset :: proc(t: ^testing.T) {
 }
 
 @(test)
+conn_leaves_no_octets_of_a_packet_it_could_not_seal :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	body: [200]u8
+	mem.set(&body, 0xab, len(body))
+	n, e := quic.write(p.client, 0, body[:], false)
+	testing.expect(t, n == len(body) && e == .None)
+	packet := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(packet)
+
+	keys := p.client.hs.one_rtt_write
+	p.client.hs.one_rtt_write.initialized = false
+	n, e = quic.pump(p.client, us(p.link.now), packet)
+	testing.expect(t, n == 0 && e == .Handshake)
+	testing.expect_value(t, p.client.reason, "seal")
+	testing.expect(t, !bytes.contains(packet, body[:8]), "the octets of the stream are left in the open")
+	p.client.hs.one_rtt_write = keys
+}
+
+@(test)
 conn_accepts_the_shortest_ack_another_implementation_sends :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
@@ -2756,15 +2777,18 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			testing.expect_value(t, quic.adopt_early(server, &server_early, scfg), .None)
 		}
 		testing.expect(t, !quic.established(client) && quic.early(client))
-		payload := []u8{1, 2, 3, 4}
+		payload := transmute([]u8)string("early octets")
 		written, we := quic.write(client, 0, payload, true)
 		testing.expect_value(t, we, .None)
-		testing.expect_value(t, written, 4)
+		testing.expect_value(t, written, len(payload))
 		clock := i64(100)
 		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		n, pe := quic.pump(client, clock, packet[:])
 		testing.expect_value(t, pe, .None)
 		testing.expect(t, n > 0)
+		for buffer in quic.thread_scratch.buffers {
+			testing.expect(t, !bytes.contains(buffer, payload), "early data left in a scratch buffer")
+		}
 		view, _, ve := quic.packet_decode_v1(packet[:n], 8)
 		testing.expect_value(t, ve, .None)
 		testing.expect_value(t, view.kind, .Zero_RTT)
@@ -2777,7 +2801,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			output: [16]u8
 			rn, fin, re := quic.read(server, 0, output[:])
 			testing.expect_value(t, re, .None)
-			testing.expect_value(t, rn, 4)
+			testing.expect_value(t, rn, len(payload))
 			testing.expect(t, fin && string(output[:rn]) == string(payload))
 			sn, se := quic.pump(server, clock + 1, packet[n:])
 			testing.expect_value(t, se, .None)
@@ -2812,7 +2836,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			output: [16]u8
 			rn, fin, re := quic.read(server, 0, output[:])
 			testing.expect_value(t, re, .None)
-			testing.expect_value(t, rn, 4)
+			testing.expect_value(t, rn, len(payload))
 			testing.expect(t, fin && string(output[:rn]) == string(payload))
 		}
 		quic.connection_destroy(client)
@@ -4493,6 +4517,13 @@ conn_scratch_keeps_no_plaintext :: proc(t: ^testing.T) {
 			testing.expect(t, !strings.contains(string(buffer), MARKER), "plaintext left in a scratch buffer")
 		}
 	}
+
+	pings := [?]u8{1, 1, 1, 1, 1, 1, 1, 1}
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	req := quic.Recovery_Emit{space = .Application, ping = true}
+	sealed, e := quic.seal_and_emit(p.client, us(p.link.now), packet[:], req, pings[:])
+	testing.expect(t, sealed > 0 && e == .None)
+	testing.expect(t, mem.check_zero(pings[:]), "the frames of a sealed packet are left where they were written")
 }
 
 @(test)
