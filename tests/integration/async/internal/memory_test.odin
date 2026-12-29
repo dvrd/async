@@ -2577,6 +2577,16 @@ unread_wait :: proc(run: ^Pool_Server, least, most: int) -> int {
 	return server_memory(&run.s).pools[SERVER_POOL_REQUEST_BLOCK].used
 }
 
+unread_most_held :: proc(run: ^Pool_Server) -> int {
+	sync.lock(&run.s._mutex)
+	defer sync.unlock(&run.s._mutex)
+	most := 0
+	for conn in run.s._connections {
+		most = max(most, int(budget.block_tally_read(&conn.h1._tally).blocks))
+	}
+	return most
+}
+
 @(test)
 clients_that_read_no_answer_leave_memory_for_the_others :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -2600,16 +2610,19 @@ clients_that_read_no_answer_leave_memory_for_the_others :: proc(t: ^testing.T) {
 	assert(net.set_option(first, .Receive_Timeout, 30 * time.Second) == .None)
 	held := unread_wait(run, first_blocks, total)
 	testing.expectf(t, held >= first_blocks, "%d of %d blocks held by one client", held, total)
+	much := total / 8
+	testing.expect(t, unread_most_held(run) > much, "one client holds much")
 
 	others: [24]net.TCP_Socket
 	for &other in others do other = unread_ask(t, run.port, total / 16 * 4000)
 	defer for other in others do net.close(other)
-	for _ in 0 ..< 1000 {
-		short := sync.atomic_load(&run.refused) > 0
-		if short && server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == len(others) do break
+	for _ in 0 ..< 6000 {
+		cut := unread_most_held(run) < much
+		if cut && server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used == len(others) do break
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, sync.atomic_load(&run.refused) > 0, "nobody was refused, so nothing ran short")
+	testing.expect(t, unread_most_held(run) < much, "the client that held more than was left still holds it")
 	testing.expect_value(t, server_memory(&run.s).pools[SERVER_POOL_CONNECTION].used, len(others))
 
 	buffer := make([]u8, 1 << 20)
