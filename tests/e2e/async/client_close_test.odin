@@ -14,7 +14,6 @@ import async "shared:async"
 CC_MAX_CONNS :: 32
 CC_EARLY_BODY :: 300 * 1024
 CC_COMPLETE_BODY :: 64 * 1024
-CC_UPLOAD :: 4 * 1024 * 1024
 CC_NO_DEADLINE_HERE :: 60 * time.Second
 CC_SEND_LIMIT :: 30 * time.Second
 
@@ -87,6 +86,7 @@ CC_Peer :: struct {
 	accept:  async.Accept_TLS_Config,
 	secure:   bool,
 	stop:     bool,
+	heard:    bool,
 	accepted: int,
 	acceptor: ^thread.Thread,
 	block:    [16 * 1024]u8,
@@ -177,6 +177,26 @@ cc_conn_wait :: proc(c: ^CC_Conn, read, write: bool) -> async.Resume_Result {
 	}
 
 	return .Yield
+}
+
+cc_conn_pause :: proc(c: ^CC_Conn, d: time.Duration) -> (result: async.Resume_Result, over: bool) {
+	r := c.peer.r
+	if c.next == {} {
+		c.next = async.deadline_after(r, d)
+	}
+	for !async.deadline_expired(r, c.next) {
+		switch error := async.stream_wait(&c.stream, false, false, c.next); error {
+		case nil:
+			continue
+		case .Pending:
+			return .Waiting, false
+		case:
+			return cc_conn_end(c, error), false
+		}
+	}
+	c.next = {}
+
+	return .Yield, true
 }
 
 cc_conn_end :: proc(c: ^CC_Conn, error: async.Error) -> async.Resume_Result {
@@ -365,25 +385,20 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
 					return cc_conn_end(c, .Deadline_Exceeded)
 				}
-				if c.next == {} {
-					c.next = async.deadline_after(p.r, 20 * time.Millisecond)
+				if result, over := cc_conn_pause(c, 20 * time.Millisecond); !over {
+					return result
 				}
-				for !async.deadline_expired(p.r, c.next) {
-					switch error := async.stream_wait(&c.stream, false, false, c.next); error {
-					case nil:
-						continue
-					case .Pending:
-						return .Waiting
-					case:
-						return cc_conn_end(c, error)
-					}
-				}
-				c.next = {}
 				c.out, c.out_at, c.trickling = p.block[:1024], 0, true
 			case .Reset:
 				return cc_conn_end(c, async.General_Error.Invalid_Config)
 			case .Early, .Complete, .Refuse, .Hang_Up, .Surplus:
 				if c.body_left == 0 {
+					if p.mode == .Early && !sync.atomic_load(&p.heard) {
+						if result, over := cc_conn_pause(c, 5 * time.Millisecond); !over {
+							return result
+						}
+						continue
+					}
 					c.step = .Drain if p.mode == .Complete else .Close
 					continue
 				}
@@ -492,6 +507,7 @@ CC_Job :: struct {
 
 CC_Runner :: struct {
 	r:           ^async.Runtime,
+	peer:        ^CC_Peer,
 	task:        async.Task,
 	client:      async.Client,
 	config:      async.Client_Config,
@@ -554,6 +570,9 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 		cc_step(run, &j)
+		if j.early || j.done {
+			sync.atomic_store(&run.peer.heard, true)
+		}
 		if !j.done {
 			all = false
 			break
@@ -739,7 +758,7 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 	defer free(r, runtime.heap_allocator())
 	us_runtime(r)
 	roots: ^async.Cert_Pool
-	run.port, run.jobs = peer.port, jobs
+	run.peer, run.port, run.jobs = peer, peer.port, jobs
 	run.config = {
 		dial      = {host = "127.0.0.1", port = peer.port},
 		protocols = {.HTTP1},
@@ -835,10 +854,10 @@ client_reads_an_early_final_response_whole :: proc(t: ^testing.T) {
 		name := "TLS" if secure else "TCP"
 		peer := new(CC_Peer, runtime.heap_allocator())
 		run := new(CC_Runner, runtime.heap_allocator())
-		jobs := [?]CC_Job{{path = "/early", upload = CC_UPLOAD}}
+		jobs := [?]CC_Job{{path = "/early", upload = CC_REFUSE_UPLOAD}}
 		cc_scenario(t, peer, run, .Early, secure, jobs[:])
 		j := &jobs[0]
-		log.infof("%s: early answer after %d of %d bytes uploaded: %d, %d body bytes, %v", name, j.sent, CC_UPLOAD, j.status, j.received, j.error)
+		log.infof("%s: early answer after %d of %d bytes uploaded: %d, %d body bytes, %v", name, j.sent, CC_REFUSE_UPLOAD, j.status, j.received, j.error)
 		testing.expectf(t, j.early, "%s: the upload stopped early (%d bytes sent)", name, j.sent)
 		testing.expectf(t, j.error == nil && j.status == 413, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received == CC_EARLY_BODY, "%s: %d of %d body bytes", name, j.received, CC_EARLY_BODY)
