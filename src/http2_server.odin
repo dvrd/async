@@ -2704,6 +2704,12 @@ h2_driver_write_lost :: proc(d: ^H2_Driver, error: Error) {
 		return
 	}
 
+	#partial switch _ in error {
+	case mem.Allocator_Error, budget.Scope_Error:
+		h2_driver_lost(d, error)
+		return
+	}
+
 	d.write_failed, d.transport_failed = true, true
 	h2_driver_record(d, error)
 	if d.close_deadline == {} {

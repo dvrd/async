@@ -3,6 +3,7 @@ package async
 import "base:sanitizer"
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -5908,6 +5909,31 @@ h2_server_a_request_waits_only_beside_records_for_others :: proc(t: ^testing.T) 
 		_ = h2_driver_feed(d)
 		h2_waiting_expect(t, w, ample, 0, 0 if ample else 1)
 		for block in loan[left:] do budget.block_give(shard, block)
+	}
+}
+
+@(test)
+h2_driver_a_write_that_found_no_memory_ends_its_connection :: proc(t: ^testing.T) {
+	Lost :: struct {
+		error: Error,
+		ends:  bool,
+	}
+	losses := [?]Lost {
+		{mem.Allocator_Error.Out_Of_Memory, true},
+		{budget.Scope_Error.Closed, true},
+		{net.TCP_Send_Error.Connection_Closed, false},
+	}
+
+	for loss in losses {
+		w := h2_waiting_make()
+		defer h2_waiting_free(w)
+		d := &w.s._driver
+		d.close_timeout = 5 * time.Second
+		h2_driver_write_lost(d, loss.error)
+		testing.expectf(t, d.error == loss.error, "%v: %v is told", loss, d.error)
+		testing.expectf(t, h2_driver_finished(d) == loss.ends, "%v: finished is not %v", loss, loss.ends)
+		testing.expectf(t, (d.close_deadline == {}) == loss.ends, "%v: closes at %v", loss, d.close_deadline)
+		testing.expectf(t, h2_driver_abortive(d), "%v: a polite end", loss)
 	}
 }
 

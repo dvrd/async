@@ -1,5 +1,6 @@
 package async
 
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -173,4 +174,63 @@ server_crowd_case :: proc(t: ^testing.T, crowd: Crowd_Case) {
 	after := server_memory(&c.run.s)
 	testing.expectf(t, after.record_waits == before, "%d connections waited for records", after.record_waits - before)
 	testing.expect_value(t, after.record_wait_sheds, 0)
+}
+
+Crowd_Visit :: struct {
+	task:   Task,
+	s:      ^Server,
+	visit:  proc(s: ^Server, h: ^H2_Server) -> bool,
+	answer: bool,
+	done:   sync.Sema,
+}
+
+crowd_visit :: proc(c: ^Crowd, visit: proc(s: ^Server, h: ^H2_Server) -> bool) -> bool {
+	v := new(Crowd_Visit)
+	defer free(v)
+	v.s, v.visit = &c.run.s, visit
+	v.task = {
+		data    = v,
+		resume  = proc(data: rawptr) -> Resume_Result {
+			v := cast(^Crowd_Visit)data
+			v.answer = v.visit(v.s, v.s._connections[0].h2)
+			return .Done
+		},
+		on_done = proc(data: rawptr) { sync.post(&(cast(^Crowd_Visit)data).done) },
+	}
+	assert(spawn(&c.r, &v.task) == nil)
+	sync.wait(&v.done)
+	return v.answer
+}
+
+@(test)
+server_a_connection_refused_a_record_for_its_answer_ends_at_once :: proc(t: ^testing.T) {
+	c: Crowd
+	defer crowd_end(t, &c)
+	if !crowd_begin(t, &c, 1, 4) do return
+	client := &c.clients[0]
+	burst := crowd_burst(1)
+	defer delete(burst)
+	crowd_leave(t, &c, &c.blocks, 0)
+	_, error := tls_api.write(&client.conn, burst[:])
+	assert(error == nil)
+	waits := false
+	for _ in 0 ..< 2000 {
+		waits = crowd_visit(&c, proc(s: ^Server, h: ^H2_Server) -> bool { return h._driver.request_waits })
+		if waits do break
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, waits, "the request does not wait for memory")
+
+	crowd_leave(t, &c, &c.records, 0)
+	_ = crowd_visit(&c, proc(s: ^Server, h: ^H2_Server) -> bool {
+		s._config.record_wait_shed = 0
+		h._driver.close_timeout = time.Minute
+		return true
+	})
+	assert(pool_drain_run(t, &c.r, &c.blocks, true))
+	buffer: [64]u8
+	n, ended := tls_api.read(&client.conn, buffer[:])
+	testing.expect_value(t, n, 0)
+	testing.expectf(t, ended != net.TCP_Recv_Error.Timeout, "the client hears nothing")
+	testing.expect_value(t, server_memory(&c.run.s).record_wait_sheds, 1)
 }

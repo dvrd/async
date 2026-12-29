@@ -255,6 +255,10 @@ A browser asks for a page and its 30 files in one packet. When thousands of clie
 - `connection_feed` ended with `.Yield` after a request that its host refused, with input left. It now goes on until the input or the work budget is used up.
 - New, and off unless a host sets it: `Engine_Options.stream_gate`. The engine asks `admits` before it opens a stream for a request. After a `false`, `connection_feed` answers `.Backpressure` with the reason `.Streams` and keeps the request. The host feeds again when it has room, and the engine asks again. No timer runs for such a request, so the host has to end the wait.
 
+### An HTTP/2 connection that finds no TLS record for its answer ends at once
+
+When all TLS records are held and too many connections wait for one, the server refuses a record to the next. An HTTP/2 connection that needed it for an answer then said nothing and stayed open for 5 s. The connection now ends at once, and the client can come back. Every release since v0.14.0 has this. **Hosts check:** nothing in code.
+
 ### A client that reads no answer holds one TLS record, not six
 
 A TLS connection takes its records from the pool as a unit of six, 100 KB. It kept all six while it waited for its client to read. 638 clients that asked for a streamed answer and did not read it held every record of a 1 GiB server with four workers, and no other client was served over HTTP/1.1. The rule that closes the slowest holders spared them: it divided everything a connection had moved by the time it had waited, and what the system's own buffers took at the start counted as progress for minutes.
