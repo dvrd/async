@@ -144,7 +144,6 @@ H1_Server :: struct {
 	_continue:      bool,
 	_continue_sent: int,
 	_continue_blocked: bool,
-	_continue_wait: H1_Transfer,
 	_awaiting:      bool,
 	_drained:       i64,
 	_read:          H1_Transfer,
@@ -1362,8 +1361,12 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._continue = c._awaiting && !c._config.no_continue
 	c._continue_sent = 0
 	h1_transfer_begin(&c._read, c._config.body_timeout)
-	h1_transfer_begin(&c._continue_wait, c._config.write_timeout)
 	c._continue_blocked = false
+
+	if c._continue {
+		h1_write_begin(c)
+	}
+
 	c._phase = .Request
 }
 
@@ -1451,13 +1454,10 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return .Yield, true
 	}
 
-	write := error_is(error, .Pending)
+	write := error_is(error, .Pending) || c._continue_blocked
 	deadline: Deadline
 	if write {
 		deadline = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
-	} else if c._continue_blocked {
-		write = true
-		deadline = h1_transfer_wait(c, &c._continue_wait, 0)
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
@@ -1848,7 +1848,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._continue_sent = 0
 	c._read = {}
 	c._read_rate, c._write_rate = 0, 0
-	c._continue_wait, c._continue_blocked = {}, false
+	c._continue_blocked = false
 	c._awaiting, c._drained = false, 0
 	c._handler_done = false
 	c._want_read = false
@@ -1919,24 +1919,22 @@ h1_continue_settle :: proc(c: ^H1_Server, rest: string) -> int {
 h1_continue_write :: proc(c: ^H1_Server) -> Error {
 	interim := v1.RESPONSE_CONTINUE
 
-	h1_transfer_resume(c, &c._continue_wait)
+	h1_transfer_resume(c, &c._write)
 	c._continue_blocked = false
 	for c._continue_sent < len(interim) {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
 
 		if n > 0 {
 			c._continue_sent += n
-			intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
-			h1_transfer_progress(&c._continue_wait, n, 0)
+			h1_written(c, n)
 		}
 
 		switch {
 		case error == nil:
 			continue
 		case error_is(error, .Pending):
-			h1_write_patience(c, &c._continue_wait)
-			if h1_transfer_expired(&c._continue_wait, 0) {
-				return h1_body_fail(c, .Deadline_Exceeded, .Request_Timeout, .Deadline_Failed)
+			if refused := h1_write_refused(c, error); !error_is(refused, .Pending) {
+				return h1_body_fail(c, refused, .Request_Timeout, .Deadline_Failed)
 			}
 
 			c._continue_blocked = true
@@ -2132,10 +2130,6 @@ h1_write_progress :: proc(c: ^H1_Server) {
 	confirmed := stream_confirmed(c._stream)
 	h1_transfer_progress(t, confirmed - t.confirmed, rate)
 	t.confirmed, t.looked = confirmed, t.account.charged
-	h1_write_patience(c, t)
-}
-
-h1_write_patience :: proc(c: ^H1_Server, t: ^H1_Transfer) {
 	pressed := c._config.pressed != nil && c._config.pressed(c._user)
 	http.rate_patience(&t.account, c._config.write_timeout, pressed)
 }
