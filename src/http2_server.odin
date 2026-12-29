@@ -95,6 +95,7 @@ H2_Server :: struct {
 	_blocks:      ^budget.Block_Pool,
 	_own_blocks:  ^budget.Block_Pool,
 	_tally:       budget.Block_Tally,
+	_over_until:  Deadline,
 	_pledged:     int,
 	_starved:     bool,
 	_dirty_head:  ^H2_Server_Stream,
@@ -6595,16 +6596,29 @@ h2_server_starved_wake :: proc(s: ^H2_Server) {
 	}
 }
 
-h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
+h2_server_excess :: proc(s: ^H2_Server) -> budget.Block_Tally {
 	held := budget.block_tally_read(&s._tally)
 
 	if !budget.block_tally_above_kept(held) {
+		return {}
+	}
+
+	return budget.block_tally_excess(held, s._blocks)
+}
+
+h2_server_requests_fit :: proc(s: ^H2_Server) -> bool {
+	excess := h2_server_excess(s)
+
+	if excess == {} {
+		s._over_until = {}
 		return false
 	}
 
-	excess := budget.block_tally_excess(held, s._blocks)
+	if s._over_until == {} {
+		s._over_until = h2_driver_after(&s._driver, H2_FIT_PERIOD)
+	}
 
-	if excess == {} {
+	if !h2_driver_expired(&s._driver, s._over_until) {
 		return false
 	}
 

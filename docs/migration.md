@@ -92,7 +92,7 @@ A request now takes 4 KB from `request.block`, the pool of HTTP/1.1 and HTTP/2 r
 
 All requests share `request.block` and `request.large`, and nothing said how much of them one connection may hold. 100 HTTP/2 clients that each asked for 100 pages of 30 KB and read none of them stopped a server with a `memory_limit` of 1 GiB for everybody. v0.16.2 has the same hole.
 
-A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits.
+A connection that holds 20 blocks or more now gets another one only while it holds less than half of what is left. The more clients hold on to memory, the less each of them can hold, and a part stays free. A connection that holds more than all that is left loses its newest requests until it fits. Over HTTP/2 it has a second to finish some of them first.
 
 - **Hosts check:** nothing in code. While a server is short of memory, a client with many requests open can see the newest ones reset: with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` when no handler saw them, so the client may send them again, and with `CANCEL` or `H3_REQUEST_CANCELLED` otherwise. An HTTP/1.1 connection has one request at a time and is closed.
 - For a host that keeps blocks of its own: `arena_init` takes a `Block_Tally`, which counts what several arenas hold together. `block_tally_admits` and `block_tally_excess` are the two rules.

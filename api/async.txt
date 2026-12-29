@@ -4340,6 +4340,7 @@ internal	h2_server_due_set	proc	proc(s: ^H2_Server, i: int, st: ^H2_Server_Strea
 internal	h2_server_due_take	proc	proc(s: ^H2_Server)
 internal	h2_server_due_up	proc	proc(s: ^H2_Server, at: int)
 internal	h2_server_event	proc	proc(owner: rawptr, event: ^http2.Event_Payload) -> H2_Event_Outcome
+internal	h2_server_excess	proc	proc(s: ^H2_Server) -> budget.Block_Tally
 internal	h2_server_exchange_moved	proc	proc(user: rawptr)
 internal	h2_server_exchange_ready	proc	proc(st: ^H2_Server_Stream) -> bool
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error

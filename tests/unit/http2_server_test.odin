@@ -5407,6 +5407,10 @@ h2_server_that_holds_more_than_is_left_resets_its_newest_requests :: proc(t: ^te
 		assert(failed == nil)
 	}
 
+	testing.expect(t, !h2_server_requests_fit(s), "it has a second to finish")
+	r.started._nsec -= i64(H2_FIT_PERIOD) - i64(time.Millisecond)
+	testing.expect(t, !h2_server_requests_fit(s), "its second is not over yet")
+	r.started._nsec -= i64(time.Millisecond)
 	testing.expect(t, h2_server_requests_fit(s), "it kept more than is left")
 	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = OPEN })
 	testing.expect(t, !h2_server_requests_fit(s), "it did not count what is on its way back")
@@ -5430,6 +5434,8 @@ h2_server_that_holds_more_than_is_left_resets_its_newest_requests :: proc(t: ^te
 		assert(failed == nil)
 	}
 
+	testing.expect(t, !h2_server_requests_fit(s), "its second began when it had enough")
+	r.started._nsec -= i64(H2_FIT_PERIOD)
 	testing.expect(t, h2_server_requests_fit(s))
 	testing.expect(t, h2_server_run_handlers(s))
 	testing.expect_value(t, s._tally, budget.Block_Tally{ blocks = budget.BLOCK_TALLY_KEPT.blocks })
@@ -6022,6 +6028,8 @@ h2_server_gives_up_no_more_streamed_answers_than_it_must :: proc(t: ^testing.T) 
 		_, failed := budget.arena_alloc(&others, 4000)
 		assert(failed == nil)
 	}
+	testing.expect(t, !h2_server_requests_fit(s), "it has a second to finish")
+	r.started._nsec -= i64(H2_FIT_PERIOD)
 	testing.expect(t, h2_server_requests_fit(s), "it kept more than is left")
 	for st, i in h2_server_slots(s) {
 		testing.expectf(t, st.request.closed == (i == OPEN - 1), "request %d: closed %v", i, st.request.closed)
