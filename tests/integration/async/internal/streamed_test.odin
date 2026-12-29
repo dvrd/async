@@ -305,12 +305,15 @@ a_handler_that_waits_is_not_asked_again_and_again :: proc(t: ^testing.T) {
 	}
 }
 
+STREAMED_SOCKET_STAYS_FULL :: 500 * time.Millisecond
+
 streamed_socket_fill :: proc(socket: Socket) {
 	raw := rt.socket_reactor(socket).slots[u32(socket._token) - 1].socket
 	junk: [16 << 10]u8
-	for idle := 0; idle < 20; idle += 1 {
+	full := time.tick_now()
+	for time.tick_since(full) < STREAMED_SOCKET_STAYS_FULL {
 		sent, error := net.send_tcp(raw, junk[:])
-		if sent > 0 do idle = 0
+		if sent > 0 do full = time.tick_now()
 		if error != nil do time.sleep(time.Millisecond)
 	}
 }
