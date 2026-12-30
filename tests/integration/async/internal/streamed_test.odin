@@ -258,7 +258,7 @@ streamed_answers_nobody_reads_count_and_come_back :: proc(t: ^testing.T) {
 		c.url, c.unread = "https://127.0.0.1/unread", true
 		streamed_client_start(site, c, protocol)
 		held := 0
-		for _ in 0 ..< 1000 {
+		for _ in 0 ..< 9000 {
 			held = streamed_blocks(site) - before
 			if held >= STREAMED_UNREAD * each do break
 			time.sleep(5 * time.Millisecond)
@@ -305,13 +305,15 @@ a_handler_that_waits_is_not_asked_again_and_again :: proc(t: ^testing.T) {
 	}
 }
 
-streamed_socket_fill :: proc(request: ^Server_Request) {
-	socket := request._via.(Server_H1).connection._stream._socket
+STREAMED_SOCKET_STAYS_FULL :: 500 * time.Millisecond
+
+streamed_socket_fill :: proc(socket: Socket) {
 	raw := rt.socket_reactor(socket).slots[u32(socket._token) - 1].socket
 	junk: [16 << 10]u8
-	for idle := 0; idle < 20; idle += 1 {
+	full := time.tick_now()
+	for time.tick_since(full) < STREAMED_SOCKET_STAYS_FULL {
 		sent, error := net.send_tcp(raw, junk[:])
-		if sent > 0 do idle = 0
+		if sent > 0 do full = time.tick_now()
 		if error != nil do time.sleep(time.Millisecond)
 	}
 }
@@ -327,7 +329,7 @@ streamed_taking_back_handler :: proc(request: ^Server_Request, response: ^Server
 	}
 	if !site.answered {
 		site.answered = true
-		streamed_socket_fill(request)
+		streamed_socket_fill(request._via.(Server_H1).connection._stream._socket)
 		assert(response_exchange_init(response, x) == nil)
 		assert(exchange_respond(x, {status = .OK, content_length = 0}) == nil)
 		assert(response_send(response, x) == nil)

@@ -526,7 +526,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		sync.unlock(&r.mu)
 	}
 
-	events: [128]Ready_Event
+	events: [128]Ready_Event = ---
 	n, err := reactor_kernel_wait(r, events[:], timeout)
 	_scheduler_driver_awake(r.worker)
 
@@ -545,7 +545,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
 	r.poll_until = 0
-	ready_tasks: [128]^Task
+	ready_tasks: [128]^Task = ---
 	count := 0
 
 	for event in events[:n] {

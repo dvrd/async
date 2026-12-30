@@ -211,7 +211,7 @@ reactor_kernel_wait :: proc(
 	output: []Ready_Event,
 	timeout: time.Duration,
 ) -> (int, Error) {
-	events: [128]linux.EPoll_Event
+	events: [128]linux.EPoll_Event = ---
 	result: i32
 	err: linux.Errno
 

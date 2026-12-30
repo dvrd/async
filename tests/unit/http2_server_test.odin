@@ -42,6 +42,10 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
 	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
 	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.write_timeout, H2_DEFAULT_WRITE_TIMEOUT)
+	testing.expect_value(t, config.write_timeout, 60 * time.Second)
+	testing.expect_value(t, config.response_rate_grace, H2_DEFAULT_RESPONSE_RATE_GRACE)
+	testing.expect_value(t, config.response_rate_grace, 60 * time.Second)
 	testing.expect_value(t, config.response_idle_timeout, 5 * time.Minute)
 	testing.expect_value(t, config.response_idle_timeout, H2_DEFAULT_RESPONSE_IDLE_TIMEOUT)
 	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
@@ -62,6 +66,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{body_timeout = -time.Second},
 			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
+			{write_timeout = -time.Second},
 			{response_idle_timeout = -time.Second},
 			{max_connection_duration = -time.Second},
 			{max_request_body_bytes = -1},
@@ -2219,7 +2224,7 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	defer free(d)
 	d.runtime = &r
 	d.engine_ready = true
-	d.close_timeout = 3 * time.Second
+	d.write_timeout = 3 * time.Second
 	tls := Stream_TLS{write_started = true}
 	stream := Stream{kind = .TLS_Server, _tls = &tls}
 	d.stream = &stream
@@ -2238,7 +2243,7 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expect(t, !d.peer_gone, "a stall within close_timeout cut the connection")
+	testing.expect(t, !d.peer_gone, "a stall within write_timeout cut the connection")
 
 	tls.write_done = true
 	h2_driver_write_stall(d)
@@ -2253,9 +2258,81 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 		h2_driver_write_stall(d)
 		ticks += 1
 	}
-	testing.expect(t, d.peer_gone, "a stall past close_timeout after 30 h of stalls was not cut")
-	testing.expectf(t, ticks == 3 || ticks == 4, "cut after %d s, not within a second of close_timeout", ticks)
+	testing.expect(t, d.peer_gone, "a stall past write_timeout after 30 h of stalls was not cut")
+	testing.expectf(t, ticks == 3 || ticks == 4, "cut after %d s, not within a second of write_timeout", ticks)
 	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
+}
+
+@(test)
+h2_driver_cuts_a_silent_client_sooner_while_the_server_is_pressed :: proc(t: ^testing.T) {
+	Case :: struct {
+		pressed_from, took: int,
+		rate:               int,
+		cut:                [2]int,
+	}
+
+	for the_case in ([]Case {
+			{1000, 0, -1, {60, 61}},
+			{1000, 0, 500, {60, 61}},
+			{0, 0, -1, {5, 6}},
+			{3, 0, 500, {5, 6}},
+			{20, 0, -1, {20, 21}},
+			{0, 100, 500, {6, 8}},
+			{1000, 100, 500, {75, 78}},
+			{0, 2000, 500, {0, 0}},
+		}) {
+		o: H2_One
+		block := H2_ONE_GET
+		h2_one_init(&o, block[:], true)
+		defer h2_one_destroy(&o)
+		d := &o.s._driver
+		tls := Stream_TLS{write_started = true}
+		stream := Stream{kind = .TLS_Server, _tls = &tls}
+		pressed := false
+		config, _, valid := h2_server_config_resolve({response_min_rate = the_case.rate})
+		testing.expect(t, valid)
+		d.stream, d.write_timeout, d.output_grace = &stream, config.write_timeout, config.response_rate_grace
+		d.output_rate, d.output_blocked = i64(max(the_case.rate, 0)), true
+		d.hooks = {
+			owner   = &pressed,
+			busy    = proc(owner: rawptr) -> bool { return true },
+			rated   = proc(owner: rawptr) -> bool { return true },
+			pressed = proc(owner: rawptr) -> bool { return (cast(^bool)owner)^ },
+		}
+		http.rate_begin(&d.output, d.output_rate, d.output_grace)
+		cut := 0
+
+		for second in 1 ..= 100 {
+			pressed = second >= the_case.pressed_from
+			h2_driver_write_stall(d)
+			h2_driver_output_rate(d)
+			h2_one_advance(&o, time.Second)
+			stream._sent += the_case.took
+			h2_driver_write_stall(d)
+			h2_driver_output_rate(d)
+			if d.peer_gone {
+				cut = second
+				break
+			}
+		}
+
+		testing.expectf(t, cut >= the_case.cut[0] && cut <= the_case.cut[1], "%v: cut in second %d", the_case, cut)
+	}
+}
+
+@(test)
+h2_server_asks_its_host_whether_it_is_pressed :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	pressed := false
+	o.s._user, o.s._config.pressed = &pressed, proc(user: rawptr) -> bool { return (cast(^bool)user)^ }
+	testing.expect(t, !h2_server_pressed(o.s))
+	pressed = true
+	testing.expect(t, h2_server_pressed(o.s))
+	o.s._config.pressed = nil
+	testing.expect(t, !h2_server_pressed(o.s), "a server of its own is never pressed")
 }
 
 @(test)
@@ -2267,7 +2344,7 @@ h2_driver_write_stall_spares_a_server_without_records :: proc(t: ^testing.T) {
 	d := &o.s._driver
 	tls: Stream_TLS
 	stream := Stream{kind = .TLS_Server, _tls = &tls}
-	d.stream, d.close_timeout = &stream, 3 * time.Second
+	d.stream, d.write_timeout = &stream, 3 * time.Second
 	ping: [dynamic]u8
 	defer delete(ping)
 	h2_pool_frame(&ping, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
@@ -2690,6 +2767,37 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_expired(&d, later), "forgotten: the clock is read again")
 	d.passing, d.clock = false, before
 	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
+}
+
+@(test)
+h2_driver_buffer_goes_back_without_the_octets_of_its_frames :: proc(t: ^testing.T) {
+	d := new(H2_Driver)
+	defer free(d)
+	d.limits = {frame_payload_bytes = 16384, header_list_bytes = 4096, header_fields = 16}
+	bytes := h2_buffer_bytes(d.limits)
+	region, allocated := mem.alloc_bytes(bytes, budget.BLOCK_ALIGNMENT)
+	assert(allocated == nil)
+	defer pool_region_free(region)
+	pool: budget.Block_Pool
+	assert(budget.block_pool_init_fixed(&pool, region, bytes, 1, nil) == .None)
+	defer budget.block_pool_destroy(&pool)
+	d.buffers = &pool
+
+	for give in ([?]proc(d: ^H2_Driver){h2_driver_buffer_settle, h2_driver_buffer_end}) {
+		assert(h2_driver_buffer_ready(d))
+		testing.expect_value(t, d.scratch_written, 0)
+		for written in ([3]int{100, 16384, 200}) {
+			scratch := h2_driver_scratch_take(d)
+			mem.set(raw_data(scratch), 0xaa, written)
+			h2_driver_scratch_give(d, scratch, written)
+		}
+		give(d)
+		testing.expect(t, d.buffer == nil)
+		raw, taken := budget.block_take(&pool)
+		assert(taken == nil)
+		testing.expect(t, mem.check_zero(raw[size_of(budget.Block_Link):bytes]), "octets of a frame are left")
+		budget.block_give(&pool, raw)
+	}
 }
 
 @(test)

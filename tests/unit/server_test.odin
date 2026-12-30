@@ -1426,6 +1426,34 @@ server_connection_holds_http2_only_when_chosen :: proc(t: ^testing.T) {
 }
 
 @(test)
+server_connections_are_pressed_when_the_server_is_short_of_room :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	conn := new(Server_Connection)
+	defer free(conn)
+	conn.server = s
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+
+	for most in ([]int{1, 20, 32, 1000}) {
+		s._max = most
+		clear(&s._connections)
+
+		for held in 0 ..= most {
+			testing.expectf(t, server_connection_pressed(conn) == (100 * held >= 95 * most), "%d of %d connections", held, most)
+			append(&s._connections, conn)
+		}
+	}
+
+	clear(&s._connections)
+	s._config.memory_limit = 10_000
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_499))
+	testing.expect(t, !server_connection_pressed(conn), "below 95% of the memory")
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9_500))
+	testing.expect(t, server_connection_pressed(conn), "at 95% of the memory")
+}
+
+@(test)
 server_shed_idle_sheds_a_batch_per_call :: proc(t: ^testing.T) {
 	s := new(Server)
 	defer free(s)

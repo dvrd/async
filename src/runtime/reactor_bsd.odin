@@ -220,7 +220,7 @@ reactor_kernel_wait :: proc(
 	output: []Ready_Event,
 	timeout: time.Duration,
 ) -> (int, Error) {
-	events: [128]kq.KEvent
+	events: [128]kq.KEvent = ---
 	ts: posix.timespec
 	ptr: ^posix.timespec
 

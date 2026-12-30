@@ -7,6 +7,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import budget "budget"
+import http "http"
 import rt "runtime"
 import tls_api "tls"
 
@@ -41,7 +42,7 @@ unread_server_start :: proc(
 		max_connections     = 32,
 		record_wait_timeout = wait,
 		http1               = {idle_timeout = time.Hour, write_timeout = time.Hour},
-		http2               = {idle_timeout = time.Hour, response_timeout = time.Hour},
+		http2               = {idle_timeout = time.Hour, response_timeout = time.Hour, write_timeout = time.Hour},
 	}
 	if !pool_server_start(t, &u.r, &u.run) {
 		return false
@@ -580,7 +581,7 @@ unread_whole_start :: proc(t: ^testing.T, u: ^Unread_Whole, protocol: Unread_Pro
 	u.run.body = make([]u8, 1500 << 10)
 	u.run.config = config
 	u.run.config.protocols = {.HTTP2} if protocol == .H2 else {.HTTP1}
-	u.run.config.max_connections = 16
+	if config.max_connections == 0 do u.run.config.max_connections = 16
 	if protocol != .Plain {
 		u.run.config.tls = Accept_TLS_Config{certificates = u.store[:]}
 	}
@@ -673,12 +674,69 @@ unread_whole_ask :: proc(u: ^Unread_Whole, c: ^Pool_Client, stream: u32, path: s
 	}
 }
 
+unread_client_is_cut_sooner :: proc(t: ^testing.T, protocol: Unread_Protocol) {
+	u := new(Unread_Whole)
+	defer free(u)
+	config := Server_Config {
+		max_connections = 1,
+		http1 = {write_timeout = time.Hour, min_transfer_rate = -1, idle_timeout = time.Hour},
+		http2 = {write_timeout = time.Hour, response_min_rate = -1, idle_timeout = time.Hour},
+	}
+	if !unread_whole_start(t, u, protocol, config) do return
+	defer unread_whole_stop(t, u)
+	c: Pool_Client
+	unread_whole_open(t, u, &c)
+	defer unread_whole_close(u, &c)
+	unread_whole_ask(u, &c, 1, fmt.tprintf("/size/%d", len(u.run.body)))
+	asked := time.tick_now()
+
+	for _ in 0 ..< 12_000 {
+		if unread_whole_connections(u) == 0 do break
+		time.sleep(5 * time.Millisecond)
+	}
+
+	lasted := time.tick_since(asked)
+	testing.expect(t, unread_whole_connections(u) == 0, "a silent client keeps the only connection")
+	testing.expectf(t, lasted > http.RATE_PRESSED_GRACE - time.Second, "cut after %v", lasted)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_connection_is_pressed_while_less_than_a_quarter_of_the_request_memory_is_free :: proc(t: ^testing.T) {
+	u := new(Unread_Whole)
+	defer free(u)
+	if !unread_whole_start(t, u, .TLS, {}) do return
+	defer unread_whole_stop(t, u)
+	c: Pool_Client
+	unread_whole_open(t, u, &c)
+	defer unread_whole_close(u, &c)
+	pools := [1]^budget.Sharded_Pool{&u.run.s._blocks.blocks}
+	drain := Pool_Drain{pools = pools[:]}
+	defer pool_drain_destroy(&drain)
+	pressed :: proc(_: ^Server, conn: ^Server_Connection) -> int { return int(server_connection_pressed(conn)) }
+	testing.expect(t, unread_visit(&u.r, &u.run.s, pressed) == 0, "pressed with all its memory free")
+	assert(pool_drain_run(t, &u.r, &drain, false))
+	testing.expect(t, unread_visit(&u.r, &u.run.s, pressed) == 1, "not pressed without memory for requests")
+	assert(pool_drain_run(t, &u.r, &drain, true))
+	testing.expect(t, unread_visit(&u.r, &u.run.s, pressed) == 0, "pressed after its memory came back")
+}
+
+@(test)
+a_silent_client_leaves_a_full_server_sooner_over_http1 :: proc(t: ^testing.T) {
+	unread_client_is_cut_sooner(t, .TLS)
+}
+
+@(test)
+a_silent_client_leaves_a_full_server_sooner_over_http2 :: proc(t: ^testing.T) {
+	unread_client_is_cut_sooner(t, .H2)
+}
+
 unread_client_is_cut :: proc(t: ^testing.T, protocol: Unread_Protocol) {
 	u := new(Unread_Whole)
 	defer free(u)
 	config := Server_Config {
 		http1 = {write_timeout = UNREAD_LIMIT, idle_timeout = time.Hour},
-		http2 = {response_timeout = UNREAD_LIMIT, idle_timeout = time.Hour},
+		http2 = {write_timeout = UNREAD_LIMIT, response_timeout = time.Hour, idle_timeout = time.Hour},
 	}
 	if !unread_whole_start(t, u, protocol, config) do return
 	defer unread_whole_stop(t, u)
@@ -783,7 +841,7 @@ unread_tail_keeps_the_connection :: proc(t: ^testing.T, protocol: Unread_Protoco
 	defer free(u)
 	config := Server_Config {
 		http1 = {write_timeout = time.Hour, idle_timeout = UNREAD_LIMIT},
-		http2 = {response_timeout = time.Hour, idle_timeout = UNREAD_LIMIT},
+		http2 = {response_timeout = time.Hour, write_timeout = time.Hour, idle_timeout = UNREAD_LIMIT},
 	}
 	if !unread_whole_start(t, u, protocol, config) do return
 	defer unread_whole_stop(t, u)

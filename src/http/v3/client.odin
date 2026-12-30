@@ -3343,12 +3343,7 @@ extended_client_pump :: proc(c: ^Client) -> bool {
 }
 
 conn_write_connect :: proc(s: ^Connect_Stream, src: []u8) -> (int, Connect_IO_Status) {
-	n, e := bounded_stream_write(
-		s.transport,
-		s.id,
-		src[:min(len(src), quic.CONNECTION_STREAM_BYTES)],
-		false,
-	)
+	n, e := bounded_stream_write(s.transport, s.id, src, false)
 
 	if stream_write_wait(e) {
 		return n, .Pending
@@ -4052,7 +4047,7 @@ connect_flush :: proc(s: ^Connect_Stream) -> bool {
 			n, e := bounded_stream_write(
 				s.transport,
 				s.id,
-				s.output[s.output_at:min(s.output_n, s.output_at + quic.CONNECTION_STREAM_BYTES)],
+				s.output[s.output_at:s.output_n],
 				false,
 			)
 

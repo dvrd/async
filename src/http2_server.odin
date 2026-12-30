@@ -49,6 +49,8 @@ H2_DEFAULT_IDLE_TIMEOUT :: 5 * time.Second
 H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
 H2_DEFAULT_BODY_MIN_RATE :: 500
 H2_DEFAULT_BODY_RATE_GRACE :: 20 * time.Second
+H2_DEFAULT_WRITE_TIMEOUT :: 60 * time.Second
+H2_DEFAULT_RESPONSE_RATE_GRACE :: 60 * time.Second
 H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
 H2_DEFAULT_RESPONSE_IDLE_TIMEOUT :: 5 * time.Minute
 
@@ -66,6 +68,7 @@ H2_Server_Config :: struct {
 	body_timeout:            time.Duration,
 	body_min_rate:           int,
 	body_rate_grace:         time.Duration,
+	write_timeout:           time.Duration,
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
 	response_timeout:        time.Duration,
@@ -77,14 +80,32 @@ H2_Server_Config :: struct {
 	buffers:                 ^budget.Block_Pool,
 	reserve_tables:          bool,
 	heap:                    ^budget.Slot_Heap,
+	pressed:                 proc(user: rawptr) -> bool,
 	allocator:               mem.Allocator,
 	request_allocator:       mem.Allocator,
+}
+
+H2_Server_Settings :: struct {
+	request_limits:         Budget_Limits,
+	max_request_body_bytes: i64,
+	no_continue:            bool,
+	body_timeout:           time.Duration,
+	body_min_rate:          int,
+	body_rate_grace:        time.Duration,
+	response_min_rate:      int,
+	response_timeout:       time.Duration,
+	response_idle_timeout:  time.Duration,
+	request_bytes:          int,
+	heap:                   ^budget.Slot_Heap,
+	pressed:                proc(user: rawptr) -> bool,
+	allocator:              mem.Allocator,
+	request_allocator:      mem.Allocator,
 }
 
 H2_Server :: struct {
 	_driver:      H2_Driver,
 	_self:        ^H2_Server,
-	_config:      H2_Server_Config,
+	_config:      H2_Server_Settings,
 	_handler:     H2_Handler,
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
@@ -219,7 +240,7 @@ h2_server_begin :: proc(
 	options := http2.Engine_Options {
 		max_stream_capacity     = slots,
 		control_frame_bytes     = 256,
-		header_sections         = 4,
+		header_sections         = 1,
 		enable_push             = false,
 		promise_policy          = .Decline,
 		enable_connect_protocol = settings.enable_connect_protocol,
@@ -245,6 +266,7 @@ h2_server_begin :: proc(
 		idle_timeout     = settings.idle_timeout,
 		settings_timeout = settings.settings_timeout,
 		close_timeout    = settings.response_timeout,
+		write_timeout    = settings.write_timeout,
 		output_rate      = settings.response_min_rate,
 		output_grace     = settings.response_rate_grace,
 		tunnels          = slots,
@@ -264,6 +286,7 @@ h2_server_begin :: proc(
 		pool_took = h2_server_pool_took,
 		unstored = h2_server_unstored,
 		refuses = h2_server_refuses,
+		pressed = h2_server_pressed,
 	}
 
 	if error := h2_driver_init(&s._driver, task, stream, driver, hooks); error != nil {
@@ -280,7 +303,23 @@ h2_server_begin :: proc(
 	}
 
 	s._self = s
-	s._config = settings
+	s._config = {
+		request_limits         = settings.request_limits,
+		max_request_body_bytes = settings.max_request_body_bytes,
+		no_continue            = settings.no_continue,
+		body_timeout           = settings.body_timeout,
+		body_min_rate          = settings.body_min_rate,
+		body_rate_grace        = settings.body_rate_grace,
+		response_min_rate      = settings.response_min_rate,
+		response_timeout       = settings.response_timeout,
+		response_idle_timeout  = settings.response_idle_timeout,
+		request_bytes          = settings.request_bytes,
+		heap                   = settings.heap,
+		pressed                = settings.pressed,
+		allocator              = settings.allocator,
+		request_allocator      = settings.request_allocator,
+	}
+
 	s._blocks = settings.blocks
 	s._handler = handler
 	s._user = user
@@ -1371,6 +1410,7 @@ H2_Driver_Hooks :: struct {
 		error: Error,
 	) -> http2.Error_Code,
 	refuses:      proc(owner: rawptr) -> bool,
+	pressed:      proc(owner: rawptr) -> bool,
 }
 
 H2_Driver_Config :: struct {
@@ -1382,6 +1422,7 @@ H2_Driver_Config :: struct {
 	ingress_bytes:                            int,
 	idle_timeout, settings_timeout:           time.Duration,
 	close_timeout:                            time.Duration,
+	write_timeout:                            time.Duration,
 	output_rate:                              int,
 	output_grace:                             time.Duration,
 	tunnels:                                  int,
@@ -1411,6 +1452,7 @@ H2_Driver :: struct {
 	buffer_waiter:                              budget.Block_Waiter,
 	buffer_waits:                               bool,
 	scratch_out, section_out:                   bool,
+	scratch_written:                            int,
 	ingress_lease:                              budget.Lease,
 	ingress_bytes:                              int,
 	ingress_seen:                               int,
@@ -1424,6 +1466,7 @@ H2_Driver :: struct {
 	reap_max:                                   int,
 	idle_timeout, settings_timeout:             time.Duration,
 	close_timeout:                              time.Duration,
+	write_timeout:                              time.Duration,
 	refill_at:                                  Deadline,
 	idle_deadline, settings_deadline:           Deadline,
 	frame_deadline:                             Deadline,
@@ -1515,6 +1558,7 @@ h2_driver_init :: proc(
 		idle_timeout     = config.idle_timeout,
 		settings_timeout = config.settings_timeout,
 		close_timeout    = config.close_timeout,
+		write_timeout    = config.write_timeout,
 		output_rate      = i64(max(config.output_rate, 0)),
 		output_grace     = config.output_grace,
 	}
@@ -1974,7 +2018,7 @@ h2_driver_scratch_take :: proc(user: rawptr) -> []u8 {
 h2_driver_scratch_give :: proc(user: rawptr, scratch: []u8, written: int) {
 	d := cast(^H2_Driver)user
 	assert(d.scratch_out && raw_data(scratch) == raw_data(d.buffer))
-	crypto.zero_explicit(raw_data(scratch), written)
+	d.scratch_written = max(d.scratch_written, written)
 	d.scratch_out = false
 }
 
@@ -2032,8 +2076,13 @@ h2_driver_buffer_settle :: proc(d: ^H2_Driver) {
 		return
 	}
 
+	h2_driver_buffer_give(d)
+}
+
+h2_driver_buffer_give :: proc(d: ^H2_Driver) {
 	block := raw_data(d.buffer)
-	d.buffer = nil
+	crypto.zero_explicit(block, d.scratch_written)
+	d.buffer, d.scratch_written = nil, 0
 	budget.block_give(d.buffers, block)
 }
 
@@ -2046,9 +2095,7 @@ h2_driver_buffer_end :: proc(d: ^H2_Driver) {
 	assert(!d.scratch_out && !d.section_out)
 
 	if d.buffer != nil {
-		block := raw_data(d.buffer)
-		d.buffer = nil
-		budget.block_give(d.buffers, block)
+		h2_driver_buffer_give(d)
 	}
 }
 
@@ -2131,7 +2178,7 @@ h2_engine_heap_bytes :: proc(limits: H2_Limits, slots: int) -> int {
 		sections            = source,
 		max_stream_capacity = slots,
 		control_frame_bytes = 256,
-		header_sections     = 4,
+		header_sections     = 1,
 		enable_push         = false,
 		promise_policy      = .Decline,
 		reserve_tables      = true,
@@ -2650,9 +2697,9 @@ h2_driver_stall_watch :: proc(d: ^H2_Driver) {
 }
 
 h2_driver_stall_begin :: proc(d: ^H2_Driver) {
-	http.rate_begin(&d.stall, 0, 0)
+	http.rate_begin(&d.stall, 0, d.write_timeout)
 	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
-	d.write_deadline = h2_driver_after(d, min(d.close_timeout, http.RATE_TICK))
+	d.write_deadline = h2_driver_after(d, min(d.write_timeout, http.RATE_TICK))
 }
 
 h2_driver_confirmed :: proc(d: ^H2_Driver) {
@@ -2666,6 +2713,9 @@ h2_driver_confirmed :: proc(d: ^H2_Driver) {
 	}
 
 	d.confirmed = confirmed
+	pressed := d.hooks.pressed != nil && d.hooks.pressed(d.hooks.owner)
+	http.rate_patience(&d.stall, d.write_timeout, pressed)
+	http.rate_patience(&d.output, d.output_grace, pressed)
 }
 
 h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
@@ -2677,15 +2727,15 @@ h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
 
 	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
 	h2_driver_confirmed(d)
-	stalled := d.stall.charged
+	left := d.stall.grace - d.stall.charged
 
-	if stalled >= d.close_timeout {
+	if left <= 0 {
 		d.peer_gone = true
 		h2_driver_record(d, .Deadline_Exceeded)
 		return true
 	}
 
-	d.write_deadline = h2_driver_after(d, min(d.close_timeout - stalled, http.RATE_TICK))
+	d.write_deadline = h2_driver_after(d, min(left, http.RATE_TICK))
 
 	return false
 }
@@ -3497,12 +3547,16 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		result.body_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
 	}
 
+	if result.write_timeout == 0 {
+		result.write_timeout = H2_DEFAULT_WRITE_TIMEOUT
+	}
+
 	if result.response_min_rate == 0 {
 		result.response_min_rate = H2_DEFAULT_BODY_MIN_RATE
 	}
 
 	if result.response_rate_grace == 0 {
-		result.response_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
+		result.response_rate_grace = H2_DEFAULT_RESPONSE_RATE_GRACE
 	}
 
 	if result.response_timeout == 0 {
@@ -3531,6 +3585,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.settings_timeout < 0 { return result, limits, false }
 	if result.body_timeout < 0 { return result, limits, false }
 	if result.body_rate_grace < 0 { return result, limits, false }
+	if result.write_timeout < 0 { return result, limits, false }
 	if result.response_rate_grace < 0 { return result, limits, false }
 	if result.response_timeout < 0 { return result, limits, false }
 	if result.response_idle_timeout < 0 { return result, limits, false }
@@ -3893,28 +3948,9 @@ h2_server_request_allocator :: proc(s: ^H2_Server) -> mem.Allocator {
 
 h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	st.request.allocator = h2_server_request_allocator(s)
-	scope := s._driver.scope
 
-	if !budget.managed(scope) {
+	if !budget.managed(st.request.scope) {
 		return true
-	}
-
-	if limits := s._config.request_limits; limits != {} {
-		child, error := budget.create_child(scope, limits)
-
-		if error != .None {
-			return false
-		}
-
-		st.request.scope = child
-	} else {
-		retained, error := budget.retain_scope(scope)
-
-		if error != .None {
-			return false
-		}
-
-		st.request.scope = retained
 	}
 
 	binding, error := budget.create(st.request.scope, { backing = h2_server_request_allocator(s) })
@@ -4437,11 +4473,17 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 	}
 
 	assert(pool.block_bytes >= budget.ARENA_BLOCK_HEADER + size_of(H2_Server_Stream))
-	arena: budget.Arena
+	scope, unscoped := h2_server_request_scope(s)
 
+	if unscoped != .None {
+		return nil
+	}
+
+	arena: budget.Arena
 	limit := h2_server_request_bytes(s) + 2 * pool.block_bytes
 
-	if budget.arena_init(&arena, pool, {}, limit, &s._tally) != .None {
+	if budget.arena_init(&arena, pool, scope, limit, &s._tally) != .None {
+		budget.release_scope(&scope)
 		return nil
 	}
 
@@ -4450,14 +4492,30 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 
 	if failed != nil {
 		budget.arena_destroy(&arena)
+		budget.release_scope(&scope)
 		return nil
 	}
 
 	assert(rawptr(raw_data(record)) == rawptr(uintptr(arena.first) + budget.ARENA_BLOCK_HEADER))
 	st := cast(^H2_Server_Stream)raw_data(record)
 	st.arena = arena
+	st.request.scope = scope
 	st.pins = 1
 	return st
+}
+
+h2_server_request_scope :: proc(s: ^H2_Server) -> (budget.Scope, budget.Scope_Error) {
+	connection := s._driver.scope
+
+	if !budget.managed(connection) {
+		return {}, .None
+	}
+
+	if limits := s._config.request_limits; limits != {} {
+		return budget.create_child(connection, limits)
+	}
+
+	return budget.retain_scope(connection)
 }
 
 h2_server_stream_pin :: proc(st: ^H2_Server_Stream) {
@@ -6587,6 +6645,12 @@ h2_server_admits :: proc(user: rawptr) -> bool {
 	}
 
 	return d.wait_over
+}
+
+h2_server_pressed :: proc(owner: rawptr) -> bool {
+	s := cast(^H2_Server)owner
+
+	return s._config.pressed != nil && s._config.pressed(s._user)
 }
 
 h2_server_refuses :: proc(owner: rawptr) -> bool {

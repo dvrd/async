@@ -1192,7 +1192,7 @@ server_lockout_expect_served :: proc(t: ^testing.T, site: ^Server_Lockout_Site, 
 		config.h3_pool = &site.pool
 	}
 	began := time.tick_now()
-	protocol, answered := server_lockout_get(&site.r, site.run.port, config, 10 * time.Second)
+	protocol, answered := server_lockout_get(&site.r, site.run.port, config, SERVER_LOCKOUT_GUARD / 2)
 	log.infof("%v beside the unfinished handshakes: answered %v after %v", wanted, answered, time.tick_since(began))
 	if testing.expectf(t, answered, "%v was served beside the unfinished handshakes", wanted, loc = loc) {
 		testing.expect_value(t, protocol, wanted, loc = loc)

@@ -378,9 +378,7 @@ tls_records_ample :: proc(source: ^TLS_Record_Source) -> bool {
 		return true
 	}
 
-	shard := tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES)
-
-	return 4 * budget.block_pool_reach(shard) >= budget.block_pool_capacity(shard)
+	return budget.block_pool_ample(tls_record_shard(source.pool, source.worker, TLS_RECORD_BYTES))
 }
 
 tls_record_charge :: proc(source: ^TLS_Record_Source, charged: int) -> bool {

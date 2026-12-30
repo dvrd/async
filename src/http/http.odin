@@ -764,15 +764,15 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 		return .Invalid_URL
 	}
 
-	for i in 0 ..< len(url.authority) {
-		if is_authority_forbidden(rune(url.authority[i])) {
-			return .Invalid_URL
-		}
-	}
-
 	port_text := ""
 
 	if url.authority[0] == '[' {
+		for i in 0 ..< len(url.authority) {
+			if is_authority_forbidden(rune(url.authority[i])) {
+				return .Invalid_URL
+			}
+		}
+
 		closing := strings.index_byte(url.authority, ']')
 
 		if closing < 0 {

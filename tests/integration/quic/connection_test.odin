@@ -1338,7 +1338,57 @@ adopted_client_key_update_waits_for_handshake_done :: proc(t: ^testing.T) {
 }
 
 @(test)
-conn_tiny_independent_ack_needs_no_shadow_padding :: proc(t: ^testing.T) {
+packets_are_only_as_long_as_their_frames_or_a_reset :: proc(t: ^testing.T) {
+	for zero_client_cid in ([]bool{false, true}) {
+		p := open_pair(t, wide_limits(), false, zero_client_cid = zero_client_cid)
+		defer close_pair(p)
+		settle(t, p)
+
+		for c in ([]^quic.Connection{p.client, p.server}) {
+			sp := c.model.spaces[int(quic.Space.Application)]
+			pn_len, _, numbered := quic.pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
+			testing.expect_value(t, numbered, quic.Recovery_Error.None)
+			reset := quic.RESET_MARGIN + c.local_cid_len
+			ping := 1 + c.peer_cid_len + pn_len + quic.PACKET_PLAIN_LEAST + 16
+			testing.expect_value(t, quic.queue_ping(c), quic.Connection_Error.None)
+			n, e := post(p, c, {})
+			testing.expect_value(t, e, quic.Connection_Error.None)
+			testing.expectf(t, n == max(reset, ping), "%d octets, not %d", n, max(reset, ping))
+			settle(t, p)
+		}
+	}
+}
+
+@(test)
+conn_leaves_no_octets_of_a_packet_it_did_not_send :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	body: [200]u8
+	mem.set(&body, 0xab, len(body))
+	n, e := quic.write(p.client, 0, body[:], false)
+	testing.expect(t, n == len(body) && e == .None)
+	packet := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(packet)
+
+	window := p.client.model.congestion_window
+	p.client.model.congestion_window = p.client.model.bytes_in_flight
+	n, _ = quic.pump(p.client, us(p.link.now), packet)
+	testing.expect_value(t, n, 0)
+	testing.expect(t, !bytes.contains(packet, body[:8]), "the octets of a packet that may not be sent are left in the open")
+	p.client.model.congestion_window = window
+
+	keys := p.client.hs.one_rtt_write
+	p.client.hs.one_rtt_write.initialized = false
+	n, e = quic.pump(p.client, us(p.link.now), packet)
+	testing.expect(t, n == 0 && e == .Handshake)
+	testing.expect_value(t, p.client.reason, "seal")
+	testing.expect(t, !bytes.contains(packet, body[:8]), "the octets of the stream are left in the open")
+	p.client.hs.one_rtt_write = keys
+}
+
+@(test)
+conn_accepts_the_shortest_ack_another_implementation_sends :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -1368,7 +1418,7 @@ conn_reset_ack_reclaims_retained_send_window :: proc(t: ^testing.T) {
 			found = true
 			testing.expect(t, b.reset_acked)
 			testing.expect_value(t, b.n, 0)
-			testing.expect_value(t, b.send_base, b.reset_final)
+			testing.expect_value(t, b.send_base, 3)
 		}
 	}
 	testing.expect(t, found)
@@ -2301,7 +2351,6 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	p.client.flight.app_pkts[0] = {
 		active      = true,
 		number      = 0,
-		stream_slot = -1,
 	}
 	testing.expect(t, quic.record_tx(p.client, {pn = 0, id = 0, n = 4, fin = true}))
 
@@ -2312,7 +2361,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	held := false
 
 	for tx in quic.journal(p.client) {
-		held = held || tx.active && tx.pn == 0 && tx.n == 4
+		held = held || tx.pn == 0 && tx.n == 4
 	}
 
 	testing.expect(t, held, "a Handshake ACK acknowledged an application packet")
@@ -2735,15 +2784,18 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			testing.expect_value(t, quic.adopt_early(server, &server_early, scfg), .None)
 		}
 		testing.expect(t, !quic.established(client) && quic.early(client))
-		payload := []u8{1, 2, 3, 4}
+		payload := transmute([]u8)string("early octets")
 		written, we := quic.write(client, 0, payload, true)
 		testing.expect_value(t, we, .None)
-		testing.expect_value(t, written, 4)
+		testing.expect_value(t, written, len(payload))
 		clock := i64(100)
 		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		n, pe := quic.pump(client, clock, packet[:])
 		testing.expect_value(t, pe, .None)
 		testing.expect(t, n > 0)
+		for buffer in quic.thread_scratch.buffers {
+			testing.expect(t, !bytes.contains(buffer, payload), "early data left in a scratch buffer")
+		}
 		view, _, ve := quic.packet_decode_v1(packet[:n], 8)
 		testing.expect_value(t, ve, .None)
 		testing.expect_value(t, view.kind, .Zero_RTT)
@@ -2756,7 +2808,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			output: [16]u8
 			rn, fin, re := quic.read(server, 0, output[:])
 			testing.expect_value(t, re, .None)
-			testing.expect_value(t, rn, 4)
+			testing.expect_value(t, rn, len(payload))
 			testing.expect(t, fin && string(output[:rn]) == string(payload))
 			sn, se := quic.pump(server, clock + 1, packet[n:])
 			testing.expect_value(t, se, .None)
@@ -2791,7 +2843,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 			output: [16]u8
 			rn, fin, re := quic.read(server, 0, output[:])
 			testing.expect_value(t, re, .None)
-			testing.expect_value(t, rn, 4)
+			testing.expect_value(t, rn, len(payload))
 			testing.expect(t, fin && string(output[:rn]) == string(payload))
 		}
 		quic.connection_destroy(client)
@@ -4095,7 +4147,7 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 
 	shared_pn :: proc(c: ^quic.Connection) -> (pn: u64, frames: int) {
 		for tx in quic.journal(c) {
-			if tx.active && tx.pn >= pn {
+			if tx.pn >= pn {
 				if tx.pn > pn {
 					frames = 0
 				}
@@ -4163,10 +4215,7 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 		testing.expectf(t, b == nil || b.fin_acked && b.n == 0, "stream %d: not acknowledged", id)
 	}
 
-	for tx in quic.journal(p.client) {
-		testing.expect(t, !tx.active, "the journal still holds a frame")
-	}
-
+	testing.expect_value(t, len(quic.journal(p.client)), 0)
 	testing.expect(t, p.client.flight == nil, "the acknowledged flight was given back")
 }
 
@@ -4194,8 +4243,8 @@ conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
 	assert(se == .None)
 	frames := 0
 
-	for tx in p.client.tx {
-		frames += int(tx.active && tx.fin && tx.n == 0)
+	for tx in quic.journal(p.client) {
+		frames += int(tx.fin && tx.n == 0)
 	}
 
 	testing.expect_value(t, frames, len(ids))
@@ -4288,10 +4337,10 @@ conn_packet_carries_eight_streams :: proc(t: ^testing.T) {
 		testing.expect(t, n == len(body) && e == .None)
 	}
 
-	used := p.client.tx_used
+	used := len(quic.journal(p.client))
 	sent, e := post(p, p.client, {drop = true})
 	testing.expect(t, sent > 0 && e == .None)
-	testing.expect_value(t, p.client.tx_used - used, 8)
+	testing.expect_value(t, len(quic.journal(p.client)) - used, 8)
 	waiting := 0
 
 	for s in 0 ..< STREAMS {
@@ -4330,13 +4379,13 @@ conn_full_journal_holds_stream_data_back :: proc(t: ^testing.T) {
 		}
 
 		for _ in 0 ..< 64 {
-			free := quic.TX_FRAMES - p.client.tx_used
-			used := p.client.tx_used
+			free := quic.TX_FRAMES - len(quic.journal(p.client))
+			used := len(quic.journal(p.client))
 			sent, e := post(p, p.client, {drop = true})
 			testing.expect(t, e == .None || e == .Congestion)
-			recorded := p.client.tx_used - used
+			recorded := len(quic.journal(p.client)) - used
 			testing.expectf(t, recorded <= free, "%d entries recorded, %d free", recorded, free)
-			full = full || p.client.tx_used == quic.TX_FRAMES
+			full = full || len(quic.journal(p.client)) == quic.TX_FRAMES
 			capped = capped || recorded > 0 && recorded == free && free % 8 != 0
 
 			if sent == 0 {
@@ -4475,6 +4524,13 @@ conn_scratch_keeps_no_plaintext :: proc(t: ^testing.T) {
 			testing.expect(t, !strings.contains(string(buffer), MARKER), "plaintext left in a scratch buffer")
 		}
 	}
+
+	pings := [?]u8{1, 1, 1, 1, 1, 1, 1, 1}
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	req := quic.Recovery_Emit{space = .Application, ping = true}
+	sealed, e := quic.seal_and_emit(p.client, us(p.link.now), packet[:], req, pings[:])
+	testing.expect(t, sealed > 0 && e == .None)
+	testing.expect(t, mem.check_zero(pings[:]), "the frames of a sealed packet are left where they were written")
 }
 
 @(test)
@@ -4505,12 +4561,12 @@ conn_limits_ride_in_the_stream_packet :: proc(t: ^testing.T) {
 
 	p.server.max_streams_dirty[0] = true
 	p.server.max_data_dirty = true
-	tx := p.server.tx_used
+	tx := len(quic.journal(p.server))
 	sent, e := post(p, p.server, {})
 	testing.expect(t, sent > 0 && e == .None)
 	testing.expect(t, p.server.max_streams_dirty == {}, "the limit waits for a packet of its own")
 	testing.expect(t, !p.server.max_data_dirty, "MAX_DATA waits for a packet of its own")
-	testing.expect_value(t, p.server.tx_used - tx, STREAMS + 1)
+	testing.expect_value(t, len(quic.journal(p.server)) - tx, STREAMS + 1)
 
 	for s in 0 ..< STREAMS {
 		b := quic.find_buf(p.server, u64(4 * s))

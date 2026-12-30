@@ -554,7 +554,6 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				urgent = true,
 			},
 			frame[:at],
-			0,
 		)
 		if e == .None && n > 0 {
 			entry.in_flight = true
@@ -590,7 +589,6 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				urgent = true,
 			},
 			frame[:at],
-			0,
 		)
 		if e == .None && n > 0 {
 			entry.in_flight = true
@@ -804,20 +802,6 @@ migration_receive :: proc(
 		return e
 	}
 
-	nonprobing :=
-		p.stream ||
-		p.ack ||
-		p.ping ||
-		p.crypto ||
-		p.close ||
-		p.handshake_done ||
-		p.reset ||
-		p.stop ||
-		p.max_data ||
-		p.max_stream_data ||
-		p.max_streams_bidi ||
-		p.max_streams_uni ||
-		p.retire_id_n > 0
 	if !path.used {
 		path.used = true
 		crypto.rand_bytes(path.challenge[:])
@@ -827,7 +811,7 @@ migration_receive :: proc(
 		path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	}
 
-	if nonprobing && (!m.have_nonprobing || pn > m.latest_nonprobing) {
+	if .Nonprobing in p.traits && (!m.have_nonprobing || pn > m.latest_nonprobing) {
 		m.latest_nonprobing = pn
 		m.have_nonprobing = true
 		path.latest_nonprobing = pn
@@ -898,7 +882,7 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 	c.model.bytes_in_flight = 0
 	for packet in c.model.packets[2] {
 		if packet.active && packet.in_flight && packet.path == c.model.path {
-			c.model.bytes_in_flight += packet.sent_bytes
+			c.model.bytes_in_flight += int(packet.sent_bytes)
 		}
 	}
 
@@ -1053,7 +1037,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			   packet.in_flight &&
 			   packet.path == u32(i + 1) &&
 			   packet.path_epoch == c.model.path_epoch {
-				c.model.bytes_in_flight += packet.sent_bytes
+				c.model.bytes_in_flight += int(packet.sent_bytes)
 			}
 		}
 
@@ -1088,7 +1072,6 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 				urgent = true,
 			},
 			frame[:9],
-			0,
 		)
 		if e == .None && n > 0 {
 			c.force_probe = false

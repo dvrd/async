@@ -606,6 +606,7 @@ HTTP_VERSION :: "HTTP/1.1"
 
 Request_Head :: struct {
 	method, path, query, version: string,
+	target:                       string,
 	authority:                    string,
 	headers:                      []http.Header,
 	content_length:               int,
@@ -647,12 +648,12 @@ bare_lf_index :: proc(s: string) -> int {
 }
 
 request_head_length :: proc(raw: string) -> int {
-	length, _ := request_head_scan(raw)
+	length, _, _ := request_head_scan(raw)
 
 	return length
 }
 
-request_head_scan :: proc(raw: string) -> (length: int, bare: bool) {
+request_head_scan :: proc(raw: string) -> (length, lines: int, bare: bool) {
 	line := 0
 	leading := true
 
@@ -660,26 +661,27 @@ request_head_scan :: proc(raw: string) -> (length: int, bare: bool) {
 		found := strings.index_byte(raw[line:], '\n')
 
 		if found < 0 {
-			return -1, false
+			return -1, lines, false
 		}
 
+		lines += 1
 		end := line + found
 
 		if end == 0 || raw[end - 1] != '\r' {
-			return end + 1, true
+			return end + 1, lines, true
 		}
 
 		empty := end - 1 == line
 		line = end + 1
 
 		if empty && !leading {
-			return line, false
+			return line, lines, false
 		}
 
 		leading = leading && empty
 	}
 
-	return -1, false
+	return -1, lines, false
 }
 
 version_minor_above_0 :: proc(version: string) -> bool {
@@ -698,8 +700,8 @@ request_version_known :: proc(version: string) -> bool {
 
 request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: http.HTTP_Status) {
 	status = .Bad_Request
-	first_space := strings.index(line, " ")
-	last_space := strings.last_index(line, " ")
+	first_space := strings.index_byte(line, ' ')
+	last_space := strings.last_index_byte(line, ' ')
 
 	if first_space <= 0 || last_space <= first_space + 1 {
 		return
@@ -761,10 +763,11 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 	}
 
 	request.method = line[:first_space]
+	request.target = target
 	request.path = target
 	request.version = version
 
-	if separator := strings.index(target, "?"); separator >= 0 {
+	if separator := strings.index_byte(target, '?'); separator >= 0 {
 		request.path = target[:separator]
 		request.query = target[separator + 1:]
 	}
@@ -791,28 +794,43 @@ request_head_decode_framed :: proc(
 	request: Request_Head,
 	status: http.HTTP_Status,
 ) {
+	length, _, bare := request_head_scan(raw)
+
+	if length >= 0 {
+		return request_head_decode_scanned(raw[:length], bare, header_storage, allow_chunked)
+	}
+
 	status = .Bad_Request
-	skipped := request_leading_empty(raw)
-	length, bare := request_head_scan(raw)
+
+	if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
+		status = request_head_oversized_status(raw[request_leading_empty(raw):])
+	}
+
+	return
+}
+
+request_head_decode_scanned :: proc(
+	raw: string,
+	bare: bool,
+	header_storage: []http.Header,
+	allow_chunked := true,
+) -> (
+	request: Request_Head,
+	status: http.HTTP_Status,
+) {
+	status = .Bad_Request
 
 	if bare {
 		return
 	}
 
-	if length < 0 {
-		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
-			status = request_head_oversized_status(raw[skipped:])
-		}
+	head := raw[request_leading_empty(raw):]
 
+	if len(raw) > http.MAX_RECEIVED_HEADER_SIZE {
+		status = request_head_oversized_status(head)
 		return
 	}
 
-	if length > http.MAX_RECEIVED_HEADER_SIZE {
-		status = request_head_oversized_status(raw[skipped:])
-		return
-	}
-
-	head := raw[skipped:length]
 	line_end := strings.index_byte(head, '\n') - len("\r")
 	line := head[:line_end]
 

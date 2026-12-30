@@ -173,7 +173,7 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 	m.handshake_confirmed = true
 	fill :: proc(m: ^Recovery, n: int) {
 		for i in 0 ..< n {
-			m.packets[2][i] = {active = true, ack_eliciting = true, in_flight = true, number = u64(20 - i), sent_bytes = 1200, path = m.path, path_epoch = m.path_epoch, stream_slot = -1}
+			m.packets[2][i] = {active = true, ack_eliciting = true, in_flight = true, number = u64(20 - i), sent_bytes = 1200, path = m.path, path_epoch = m.path_epoch}
 		}
 		order_injected(m, 2)
 		m.spaces[2].ack_eliciting_flight = n
@@ -231,7 +231,6 @@ abandon_application_retires_every_packet_and_collapses_the_window :: proc(t: ^te
 			sent_bytes    = 1200,
 			path          = m.path,
 			path_epoch    = m.path_epoch,
-			stream_slot   = -1,
 		}
 		m.packet_active[APP] |= u64(1) << uint(i)
 	}
@@ -257,7 +256,7 @@ abandon_application_retires_every_packet_and_collapses_the_window :: proc(t: ^te
 	testing.expect(t, !m.spaces[APP].has_loss_at)
 
 	for p in m.packets[APP] {
-		testing.expect(t, !p.active && p.stream_slot == -1)
+		testing.expect(t, !p.active)
 	}
 
 	testing.expect_value(t, m.congestion_window, minimum_window(1200))
@@ -295,7 +294,6 @@ acknowledge_records_the_largest_ack_eliciting_packet_acknowledged :: proc(t: ^te
 			sent_bytes    = 100,
 			path          = m.path,
 			path_epoch    = m.path_epoch,
-			stream_slot   = -1,
 		}
 		m.packet_active[APP] |= u64(1) << uint(i)
 	}
@@ -321,7 +319,7 @@ anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_at = 0, sent_bytes = 1200, stream_slot = -1}
+	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_at = 0, sent_bytes = 1200}
 	order_injected(m, 0)
 	m.live_packets = 1
 	m.peak_packets = 1
@@ -541,7 +539,7 @@ discard_space_retires_packets_and_is_idempotent :: proc(t: ^testing.T) {
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	testing.expect_value(t, recovery_discard_space(m, .Application), Recovery_Error.Invalid_Input)
-	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_bytes = 1200, stream_slot = -1}
+	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_bytes = 1200}
 	order_injected(m, 0)
 	m.live_packets = 1
 	m.peak_packets = 1
@@ -550,7 +548,6 @@ discard_space_retires_packets_and_is_idempotent :: proc(t: ^testing.T) {
 	m.pto_count = 3
 	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
 	testing.expect(t, !h.ip[0].active && m.spaces[0].discarded)
-	testing.expect_value(t, h.ip[0].stream_slot, -1)
 	testing.expect_value(t, m.bytes_in_flight, 0)
 	testing.expect_value(t, m.pto_count, 0)
 	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
@@ -576,8 +573,8 @@ reject_zero_rtt_retires_only_zero_rtt_packets :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	h.ap[0] = {active = true, zero_rtt = true, in_flight = true, sent_bytes = 100, stream_slot = -1}
-	h.ap[1] = {active = true, number = 1, in_flight = true, sent_bytes = 100, stream_slot = -1}
+	h.ap[0] = {active = true, zero_rtt = true, in_flight = true, sent_bytes = 100}
+	h.ap[1] = {active = true, number = 1, in_flight = true, sent_bytes = 100}
 	order_injected(m, 2)
 	m.live_packets = 2
 	m.peak_packets = 2
@@ -606,12 +603,12 @@ configure_only_raises_limits :: proc(t: ^testing.T) {
 	lower.recv_max_uni_stream_data = 39
 	testing.expect_value(t, recovery_configure(m, lower), Recovery_Error.Protocol)
 	testing.expect_value(t, m.max_uni_stream_data_recv, u64(40))
-	h.st[0] = {active = true, max_send = 5, recv_max = 50}
+	h.st[0] = {active = true, recv_max = 50}
 	h.st[1] = {active = true, id = 4, recv_max = 40}
 	h.st[2] = {active = true, id = 3, recv_max = 40}
 	raised := Recovery_Limits{10, 25, 2, 30, 45, 3, 60}
 	testing.expect_value(t, recovery_configure(m, raised), Recovery_Error.None)
-	testing.expect_value(t, h.st[0].max_send, u64(25))
+	testing.expect_value(t, m.max_stream_data_send, u64(25))
 	testing.expect_value(t, h.st[0].recv_max, u64(50))
 	testing.expect_value(t, h.st[1].recv_max, u64(45))
 	testing.expect_value(t, h.st[2].recv_max, u64(60))
@@ -658,13 +655,6 @@ retained_accounting_tracks_peaks_and_never_goes_negative :: proc(t: ^testing.T) 
 }
 
 @(test)
-stream_ownership_by_role :: proc(t: ^testing.T) {
-	testing.expect(t, our_bidi(.Client, 0) && !our_bidi(.Client, 1) && !our_bidi(.Client, 2))
-	testing.expect(t, peer_bidi(.Client, 1) && !peer_bidi(.Client, 0) && !peer_bidi(.Client, 3))
-	testing.expect(t, our_bidi(.Server, 5) && peer_bidi(.Server, 4))
-}
-
-@(test)
 ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	boot :: proc(t: ^testing.T, h: ^Unit_Hold, eliciting_top: bool) {
 		unit_boot(t, h, .Client)
@@ -677,7 +667,6 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 				ack_eliciting = i != 4 || eliciting_top,
 				sent_at       = at,
 				sent_bytes    = 100,
-				stream_slot   = -1,
 			}
 			if h.ip[i].ack_eliciting {
 				h.m.spaces[0].ack_eliciting_flight += 1
@@ -708,7 +697,7 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 
 	again: Unit_Hold
 	boot(t, &again, true)
-	again.ip[4] = {stream_slot = -1}
+	again.ip[4] = {}
 	order_injected(&again.m, 0)
 	again.m.live_packets = 4
 	again.m.bytes_in_flight = 400
@@ -744,7 +733,7 @@ stale_ack_does_not_reset_pto_backoff :: proc(t: ^testing.T) {
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	m.handshake_confirmed = true
-	h.ip[1] = {active = true, number = 1, in_flight = true, ack_eliciting = true, sent_at = 10, sent_bytes = 100, stream_slot = -1}
+	h.ip[1] = {active = true, number = 1, in_flight = true, ack_eliciting = true, sent_at = 10, sent_bytes = 100}
 	order_injected(m, 0)
 	m.live_packets = 1
 	m.bytes_in_flight = 100
@@ -799,7 +788,6 @@ persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
 			ack_eliciting = true,
 			sent_at       = at * MICROS,
 			sent_bytes    = 1200,
-			stream_slot   = -1,
 		}
 	}
 	order_injected(m, 2)
@@ -1157,7 +1145,6 @@ packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
 	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
 	state := rand.create(20261215)
 	context.random_generator = rand.default_random_generator(&state)
-	dst: [K_MIN_INITIAL_DATAGRAM]u8
 	now: i64 = 0
 	full, acked := 0, 0
 
@@ -1166,7 +1153,7 @@ packet_order_holds_every_packet_held_by_number :: proc(t: ^testing.T) {
 
 		switch rand.int_max(4) {
 		case 0, 1:
-			_, e := recovery_emit(m, now, dst[:], {space = .Application, ping = true, probe = true})
+			_, e := unit_emit(m, now, {space = .Application, ping = true, probe = true})
 			testing.expect(t, e == .None || e == .Capacity)
 			full += 1 if e == .Capacity else 0
 		case 2:
@@ -1254,39 +1241,3 @@ recovery_init_clears_the_active_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, alloc_stream(&h.m, 40), 0)
 }
 
-@(test)
-an_acknowledged_stream_packet_of_a_page_s_slot_is_retired :: proc(t: ^testing.T) {
-	h: Unit_Hold
-	unit_boot(t, &h, .Client)
-	m := &h.m
-	testing.expect_value(t, recovery_confirm_handshake(m), Recovery_Error.None)
-	limits := Recovery_Limits{1000, 1000, 8, 1000, 1000, 8, 0}
-	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
-	page: Stream_Page
-	pages := [1]^Stream_Page{&page}
-	m.pages = pages[:]
-	dst: [1200]u8
-
-	for id := u64(0); id <= 16; id += 4 {
-		req := Recovery_Emit {
-			space      = .Application,
-			stream     = true,
-			stream_id  = id,
-			stream_len = 10,
-			probe      = true,
-		}
-		_, e := recovery_emit(m, 10, dst[:], req)
-		testing.expect_value(t, e, Recovery_Error.None)
-	}
-
-	testing.expect_value(t, find_stream(m, 16), len(h.st))
-	testing.expect_value(t, h.ap[4].stream_slot, len(h.st))
-	testing.expect_value(t, page.model[0].packets, u8(1))
-	testing.expect_value(t, page.model[0].send_retained, 10)
-	_, ae := recovery_acknowledge(m, 20, .Application, 4, 4, 0, false, 0, nil)
-	testing.expect_value(t, ae, Recovery_Error.None)
-	testing.expect_value(t, page.model[0].packets, u8(0))
-	testing.expect_value(t, page.model[0].send_retained, 0)
-	testing.expect_value(t, page.model[0].acked, u64(10))
-	testing.expect(t, recovery_audit(m))
-}

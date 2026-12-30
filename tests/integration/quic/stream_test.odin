@@ -2241,7 +2241,7 @@ conn_a_flight_holder_whose_peer_goes_silent_gives_the_flight_back_at_the_third_p
 	for k in 0 ..< s.model.order_n[APP] {
 		held := s.model.packets[APP][s.model.order_slot[APP][k]]
 		testing.expect(t, held.number >= sent_before, "a packet sent before the demotion is still held")
-		in_flight += held.sent_bytes
+		in_flight += int(held.sent_bytes)
 	}
 
 	testing.expect(t, s.model.order_n[APP] >= 1, "nothing was sent again from the floor")
@@ -2302,13 +2302,13 @@ conn_control_frames_wait_for_the_floor_journal_and_go_out_when_it_has_room :: pr
 			testing.expect(t, n == 1 && e == .None)
 		}
 
-		used := c.tx_used
+		used := len(quic.journal(c))
 		n, e := post(p, c, {delay = LATER})
 		testing.expect(t, n > 0 && e == .None)
-		testing.expect_value(t, c.tx_used - used, ENTRIES)
+		testing.expect_value(t, len(quic.journal(c)) - used, ENTRIES)
 	}
 
-	testing.expect_value(t, c.tx_used, quic.FLOOR_FRAMES)
+	testing.expect_value(t, len(quic.journal(c)), quic.FLOOR_FRAMES)
 	testing.expect_value(t, quic.journal_free(c), 0)
 	testing.expect_value(t, c.model.order_n[APP], PACKETS)
 	testing.expect(t, c.flight == nil)
@@ -2329,7 +2329,7 @@ conn_control_frames_wait_for_the_floor_journal_and_go_out_when_it_has_room :: pr
 	testing.expect_value(t, c.phase, quic.Connection_Phase.Established)
 	testing.expect_value(t, c.model.spaces[APP].next_send, next)
 	testing.expect(t, c.stop_pending && credited.credit_dirty && c.max_data_dirty)
-	testing.expect_value(t, c.tx_used, quic.FLOOR_FRAMES)
+	testing.expect_value(t, len(quic.journal(c)), quic.FLOOR_FRAMES)
 	testing.expect(t, c.flight == nil)
 	_, stopped := quic.receive_stop_error(s, 0)
 	testing.expect(t, !stopped)
@@ -2339,7 +2339,7 @@ conn_control_frames_wait_for_the_floor_journal_and_go_out_when_it_has_room :: pr
 	testing.expect_value(t, c.phase, quic.Connection_Phase.Established)
 	testing.expect_value(t, s.phase, quic.Connection_Phase.Established)
 	testing.expect(t, !c.stop_pending && !credited.credit_dirty && !c.max_data_dirty)
-	testing.expect_value(t, c.tx_used, 0)
+	testing.expect_value(t, len(quic.journal(c)), 0)
 	code, found := quic.receive_stop_error(s, 0)
 	testing.expect(t, found && code == STOP, "the STOP_SENDING never reached the peer")
 	got: [PACKETS + 2]u8
@@ -2458,7 +2458,7 @@ conn_a_send_past_the_floor_with_no_flight_to_be_had_waits_for_one :: proc(t: ^te
 		testing.expect_value(t, quic.recovery_find_packet(&c.model, APP, number), slot)
 	}
 	for held_packet in c.floor.app_pkts {
-		testing.expect(t, !held_packet.active && held_packet.stream_slot == -1)
+		testing.expect(t, !held_packet.active)
 	}
 	settle(t, p)
 	got: [2000]u8

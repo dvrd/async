@@ -25,6 +25,7 @@ H1_OUT_FIXED_BYTES :: 256
 H1_CHUNK_LINE_BYTES :: 16 + len("\r\n")
 H1_LAST_CHUNK :: "0\r\n\r\n"
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
+H1_DEFAULT_WRITE_TIMEOUT :: 60 * time.Second
 H1_DEFAULT_REQUEST_BYTES :: 64 * mem.Kilobyte
 H1_MAX_REQUEST_BYTES :: 1 << 30
 H1_HEAD_BLOCKS :: 2
@@ -55,6 +56,7 @@ H1_Server_Config :: struct {
 	blocks:                             ^Budget_Block_Pool,
 	request_bytes:                      int,
 	buffers:                            ^Budget_Block_Pool,
+	pressed:                            proc(user: rawptr) -> bool,
 }
 
 h1_buffer_bytes :: proc(max_head_bytes: int) -> int {
@@ -142,7 +144,6 @@ H1_Server :: struct {
 	_continue:      bool,
 	_continue_sent: int,
 	_continue_blocked: bool,
-	_continue_wait: H1_Transfer,
 	_awaiting:      bool,
 	_drained:       i64,
 	_read:          H1_Transfer,
@@ -204,10 +205,8 @@ H1_Body_Framing :: enum u8 {
 }
 
 H1_Transfer :: struct {
-	stall:    time.Duration,
-	account:  http.Rate_Account,
-	moved:    time.Duration,
-	deadline: Deadline,
+	account:   http.Rate_Account,
+	moved:     time.Duration,
 	looked:    time.Duration,
 	confirmed: int,
 }
@@ -964,7 +963,7 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	}
 
 	if result.write_timeout == 0 {
-		result.write_timeout = H1_DEFAULT_TIMEOUT
+		result.write_timeout = H1_DEFAULT_WRITE_TIMEOUT
 	}
 
 	if result.min_transfer_rate == 0 {
@@ -1018,8 +1017,8 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	raw := string(c._input[:c._used])
 
-	if length := v1.request_head_length(raw); length >= 0 {
-		h1_request_begin(c, length)
+	if length, lines, bare := v1.request_head_scan(raw); length >= 0 {
+		h1_request_begin(c, length, lines, bare)
 		return .Yield, true
 	}
 
@@ -1209,7 +1208,7 @@ h1_head_not_started :: proc(raw: string) -> bool {
 	return rest == "" || rest == "\r"
 }
 
-h1_request_begin :: proc(c: ^H1_Server, length: int) {
+h1_request_begin :: proc(c: ^H1_Server, length, lines: int, bare: bool) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
 	allocation: budget.Error
@@ -1234,7 +1233,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 
 	h1_request_seed(c)
 	internal := budget.arena_allocator(&c._arena)
-	count := min(strings.count(raw, "\n"), c._config.max_headers)
+	count := min(lines, c._config.max_headers)
 	rejected := budget_rejections(internal)
 	storage, error := mem.alloc_bytes_non_zeroed(
 		count * size_of(http.Header),
@@ -1256,7 +1255,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._headers = headers
-	head, status := v1.request_head_decode_framed(raw, headers, true)
+	head, status := v1.request_head_decode_scanned(raw, bare, headers)
 
 	if status == .None && c._config.max_header_value_bytes > 0 {
 		for field in head.headers {
@@ -1284,7 +1283,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
-	path, _, path_error := h1_request_target(raw, internal)
+	path, path_error := h1_request_target(head.target, internal)
 
 	if path_error != nil {
 		failure, refusal := allocation_failure_budget(internal, path_error, rejected)
@@ -1361,8 +1360,12 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._continue = c._awaiting && !c._config.no_continue
 	c._continue_sent = 0
 	h1_transfer_begin(&c._read, c._config.body_timeout)
-	h1_transfer_begin(&c._continue_wait, c._config.write_timeout)
 	c._continue_blocked = false
+
+	if c._continue {
+		h1_write_begin(c)
+	}
+
 	c._phase = .Request
 }
 
@@ -1450,13 +1453,10 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return .Yield, true
 	}
 
-	write := error_is(error, .Pending)
+	write := error_is(error, .Pending) || c._continue_blocked
 	deadline: Deadline
 	if write {
 		deadline = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
-	} else if c._continue_blocked {
-		write = true
-		deadline = h1_transfer_wait(c, &c._continue_wait, 0)
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
@@ -1491,6 +1491,10 @@ h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 }
 
 h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
+	if stream_read_dry(c._stream) {
+		return false, nil
+	}
+
 	n, error := stream_read(c._stream, c._input[c._used:], {})
 
 	if n > 0 {
@@ -1665,11 +1669,18 @@ h1_output_parts :: proc(c: ^H1_Server, parts: [][]u8) -> (count: int) {
 		count = 1
 	}
 
-	if c._store != nil {
-		return count + budget.arena_pieces_parts(c._store.unsent, parts[count:], c._sending)
+	most := max(int)
+
+	if c._stream.kind != .TCP {
+		most = STREAM_TLS_WRITE_BYTES - (c._out_used - c._out_at)
 	}
 
-	return count + budget.arena_pieces_parts(c._pieces, parts[count:])
+	if c._store != nil {
+		most = min(most, c._sending)
+		return count + budget.arena_pieces_parts(c._store.unsent, parts[count:], most)
+	}
+
+	return count + budget.arena_pieces_parts(c._pieces, parts[count:], most)
 }
 
 h1_output_advance :: proc(c: ^H1_Server, octets: int) {
@@ -1847,7 +1858,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._continue_sent = 0
 	c._read = {}
 	c._read_rate, c._write_rate = 0, 0
-	c._continue_wait, c._continue_blocked = {}, false
+	c._continue_blocked = false
 	c._awaiting, c._drained = false, 0
 	c._handler_done = false
 	c._want_read = false
@@ -1918,23 +1929,22 @@ h1_continue_settle :: proc(c: ^H1_Server, rest: string) -> int {
 h1_continue_write :: proc(c: ^H1_Server) -> Error {
 	interim := v1.RESPONSE_CONTINUE
 
-	h1_transfer_resume(c, &c._continue_wait)
+	h1_transfer_resume(c, &c._write)
 	c._continue_blocked = false
 	for c._continue_sent < len(interim) {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
 
 		if n > 0 {
 			c._continue_sent += n
-			intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
-			h1_transfer_progress(&c._continue_wait, n, 0)
+			h1_written(c, n)
 		}
 
 		switch {
 		case error == nil:
 			continue
 		case error_is(error, .Pending):
-			if h1_transfer_expired(&c._continue_wait, 0) {
-				return h1_body_fail(c, .Deadline_Exceeded, .Request_Timeout, .Deadline_Failed)
+			if refused := h1_write_refused(c, error); !error_is(refused, .Pending) {
+				return h1_body_fail(c, refused, .Request_Timeout, .Deadline_Failed)
 			}
 
 			c._continue_blocked = true
@@ -2130,6 +2140,8 @@ h1_write_progress :: proc(c: ^H1_Server) {
 	confirmed := stream_confirmed(c._stream)
 	h1_transfer_progress(t, confirmed - t.confirmed, rate)
 	t.confirmed, t.looked = confirmed, t.account.charged
+	pressed := c._config.pressed != nil && c._config.pressed(c._user)
+	http.rate_patience(&t.account, c._config.write_timeout, pressed)
 }
 
 h1_server_reusable :: proc(c: ^H1_Server) -> bool {
@@ -2749,7 +2761,7 @@ h1_out_bound :: proc(fields: []http.Header) -> int {
 }
 
 h1_transfer_begin :: proc(t: ^H1_Transfer, stall: time.Duration) {
-	t^ = { stall = stall }
+	t^ = {}
 	http.rate_begin(&t.account, 0, stall)
 }
 
@@ -2776,10 +2788,10 @@ h1_transfer_resume :: proc(c: ^H1_Server, t: ^H1_Transfer) {
 }
 
 h1_transfer_left :: proc(t: ^H1_Transfer, rate: i64) -> time.Duration {
-	left := t.stall - (t.account.charged - t.moved)
+	left := t.account.grace - (t.account.charged - t.moved)
 
 	if rate > 0 {
-		left = min(left, t.stall - t.account.debt)
+		left = min(left, t.account.grace - t.account.debt)
 	}
 
 	return left
@@ -2814,52 +2826,26 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 	peer := !stream_waits_for_records(c._stream)
 	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, peer)
 	wait := min(h1_transfer_left(t, rate), http.RATE_TICK)
-	t.deadline = deadline_after(c._runtime, max(wait, time.Millisecond))
-	return t.deadline
+
+	return deadline_after(c._runtime, max(wait, time.Millisecond))
 }
 
 h1_request_target :: proc(
-	raw: string,
+	target: string,
 	allocator := context.allocator,
-) -> (path: string, allocated: bool, err: mem.Allocator_Error) {
-	line := raw[v1.request_leading_empty(raw):]
-
-	if end := strings.index_byte(line, '\r'); end >= 0 {
-		line = line[:end]
+) -> (
+	path: string,
+	err: mem.Allocator_Error,
+) {
+	if target == "" {
+		return "/", nil
 	}
 
-	first := strings.index_byte(line, ' ')
-	last := strings.last_index_byte(line, ' ')
-
-	if first < 0 || last <= first {
-		return "", false, nil
+	if target[0] == '?' {
+		return strings.concatenate({ "/", target }, allocator)
 	}
 
-	target := line[first + 1:last]
-
-	if target == "*" || strings.has_prefix(target, "/") {
-		return target, false, nil
-	}
-
-	scheme := strings.index(target, "://")
-
-	if scheme < 0 {
-		return target, false, nil
-	}
-
-	rest := target[scheme + 3:]
-	end := strings.index_any(rest, "/?")
-
-	switch {
-	case end < 0:
-		return "/", false, nil
-	case rest[end] == '/':
-		return rest[end:], false, nil
-	}
-
-	path, err = strings.concatenate({ "/", rest[end:] }, allocator)
-
-	return path, err == nil, err
+	return target, nil
 }
 
 h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {

@@ -2,6 +2,32 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## v0.18.0
+
+Each connection takes less memory and each request fewer instructions. The stable tier does not change, and Saba and surf find every name that they found in v0.17.0.
+
+### A silent client is cut after a minute, not after 5 seconds
+
+A client that takes nothing of its answer is cut after 60 seconds, as with nginx's `send_timeout`; it was 5 seconds, so a phone that lost its signal for longer lost its download. An interruption of up to about 25 seconds is now survived. A longer one depends on when the system next repeats what was lost, because it does so at doubling intervals. This is `http1.write_timeout`, and over HTTP/2 the new `http2.write_timeout` and `http2.response_rate_grace`, which was 20 seconds. Set them to keep the old limits. `http2.response_timeout` stays at 5 seconds and no longer bounds a stalled client, only the wait for a handler's answer and the end of a connection: a host that set it to cut stalled clients sets `http2.write_timeout` instead.
+
+While the server is short of room (less than a quarter of the memory for requests is free, or 95% of `memory_limit` or of `max_connections` is used) such a client is still cut after 5 seconds, whatever the limits say.
+
+### The limits of a request count its memory over HTTP/2 again
+
+`connection_limits` and `http2.request_limits` had counted almost nothing of an HTTP/2 request since v0.14.0, when its record, its headers and its stored answer moved into shared blocks. They count it again, block by block (4 KiB), as over HTTP/1.1. A request that does not fit is refused with REFUSED_STREAM, so the client may send it again, and the connection goes on; an answer that does not fit gives the handler `.Capacity`.
+
+A host that sets these limits should check that they leave room for the requests one connection may have open: each takes at least one block. A server without a `scope` is not affected.
+
+### A connection takes less memory
+
+A connection over HTTP/3 takes 16,192 octets (`h3.connection`; 18,944 before), HTTP/2 adds 17,728 to a TCP connection (`h2.connection`; 20,032 before), and every TCP connection takes 9,344 (9,536 before).
+
+- A zero `max_connections` derives more connections from the same `memory_limit`. At four workers and 1 GiB: 47,841 with HTTP/1.1 alone (46,383 before), 26,705 with HTTP/2 too (24,843) and 23,044 with 1,000 over HTTP/3 as well (21,360).
+- **Hosts check:** nothing in code. `server_memory_required` answers slightly less with HTTP/2 or HTTP/3, and the same without them.
+- Root, all internal names: `H1_Transfer` has no `stall` and no `deadline`. The two handshakes of a `Stream_TLS` share one place, `Stream_TLS_Handshake`, because a stream only ever has one of them. `H2_Server` keeps an `H2_Server_Settings` in place of its whole `H2_Server_Config`. `h1_request_begin` takes what the scan of the head found, and `h1_request_target` takes the target alone.
+- `shared:async/http/v1`: `request_head_scan` also returns the number of lines. `request_head_length` is unchanged.
+- `shared:async/quic`: names that nothing used are gone, among them the trace of the recovery model (`recovery_emit_wire`, `RECOVERY_WIRE_MAGIC`) and the helpers `get_u16` to `put_u64`.
+
 ## v0.17.0
 
 The fixes of the 2026-12-21 security audit. The stable tier gains one field, `Server_Config.min_handshake_timeout`, and nothing in it changes; the points below are what a host can observe. A host that drives `shared:async/http/v3` itself must change its code for the first one.

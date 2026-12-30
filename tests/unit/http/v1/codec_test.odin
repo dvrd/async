@@ -138,8 +138,9 @@ request_head_scan_matches_the_searches :: proc(t: ^testing.T) {
 				want = bare + 1
 			}
 
-			length, ended_bare := request_head_scan(raw)
+			length, lines, ended_bare := request_head_scan(raw)
 			testing.expectf(t, length == want, "%q: %d, want %d", raw, length, want)
+			testing.expectf(t, lines == strings.count(raw if want < 0 else raw[:want], "\n"), "%q: %d lines", raw, lines)
 			testing.expectf(t, ended_bare == (bare >= 0), "%q: bare %v", raw, ended_bare)
 		}
 	}
@@ -159,10 +160,13 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 	head, status = request_head_decode(wire, storage[:])
 	testing.expect(t, status == .None && head.method == "GET" && head.path == "/b" && head.query == "c")
 	testing.expect_value(t, request_leading_empty(wire), 4)
-	testing.expect_value(t, request_head_length(wire), len(wire) - len("rest"))
-	testing.expect_value(t, request_head_length("\r\n\r\nGET / HTTP/1.1\r\n"), -1)
-	testing.expect_value(t, request_head_length("\r\n\r\n"), -1)
-	testing.expect_value(t, request_head_length(""), -1)
+	for sample in ([]struct {
+			wire:   string,
+			length: int,
+		}{{wire, len(wire) - len("rest")}, {"\r\n\r\nGET / HTTP/1.1\r\n", -1}, {"\r\n\r\n", -1}, {"", -1}}) {
+		length := request_head_length(sample.wire)
+		testing.expectf(t, length == sample.length, "%q: %d, want %d", sample.wire, length, sample.length)
+	}
 
 	tail := "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"
 	lead := http.MAX_RECEIVED_HEADER_SIZE - len(tail) + 2
@@ -173,7 +177,8 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 		padded[i], padded[i + 1] = 13, 10
 	}
 	copy(padded[lead:], tail)
-	testing.expect_value(t, request_head_length(string(padded)), len(padded))
+	padded_length, _, _ := request_head_scan(string(padded))
+	testing.expect_value(t, padded_length, len(padded))
 	_, status = request_head_decode(string(padded), storage[:])
 	testing.expect_value(t, status, http.HTTP_Status.Request_Header_Fields_Too_Large)
 	testing.expect_value(t, RESPONSE_CONTINUE, "HTTP/1.1 100 Continue\r\n\r\n")

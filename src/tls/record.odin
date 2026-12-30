@@ -328,10 +328,24 @@ engine_record_seal_parts :: proc(
 		return 0, .Destination_Undersized
 	}
 
-	for part in parts {
-		if bytes.alias(dst[:wire_size], part) {
+	body, skip := parts, offset
+
+	for len(body) > 0 && skip >= len(body[0]) {
+		skip -= len(body[0])
+		body = body[1:]
+	}
+
+	count, reached := 0, -skip
+
+	for reached < size {
+		assert(count < len(body), "the parts hold the body")
+
+		if bytes.alias(dst[:wire_size], body[count]) {
 			return 0, .Overlapping_Buffers
 		}
+
+		reached += len(body[count])
+		count += 1
 	}
 
 	header := record_header_encode(
@@ -343,23 +357,14 @@ engine_record_seal_parts :: proc(
 	)
 	copy(dst[:RECORD_HEADER_SIZE], header[:])
 	inner := dst[RECORD_HEADER_SIZE:][:inner_size]
-	skip, filled := offset, 0
+	filled := 0
 
-	for part in parts {
-		if filled == size {
-			break
-		}
-
-		if skip >= len(part) {
-			skip -= len(part)
-			continue
-		}
-
+	for part in body[:count] {
 		filled += copy(inner[filled:size], part[skip:])
 		skip = 0
 	}
 
-	assert(filled == size, "the parts hold the body")
+	assert(filled == size, "the record is full")
 	inner[size] = cast(u8)content_type
 	nonce := protection_nonce(state)
 	aead.seal_ctx(

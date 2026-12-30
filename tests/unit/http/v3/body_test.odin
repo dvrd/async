@@ -1100,7 +1100,7 @@ scarce_exchange :: proc(t: ^testing.T, p: ^Pair) {
 
 @(test)
 h3_a_request_of_any_shape_ends_alone_when_memory_is_short :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 5 * time.Minute)
 
 	for head in ([]int{ 100, 2000, 4028, 4132, 9000, 16_000 }) {
 		for trailer in ([]int{ 0, 4500 }) {

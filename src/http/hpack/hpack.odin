@@ -552,10 +552,6 @@ section_release :: proc(s: ^Field_Section) -> Error {
 	return {}
 }
 
-section_bytes_used :: proc(s: ^Field_Section) -> int {
-	return s._used if section_owns(s) else 0
-}
-
 section_borrowed_bytes :: proc(limits: Limits) -> int {
 	storage := (int(limits.decoded_field_bytes) + 15) &~ 15
 
@@ -578,7 +574,6 @@ section_init_borrowed :: proc(s: ^Field_Section, limits: Limits, buffer: []u8) -
 	at := (int(limits.decoded_field_bytes) + 15) &~ 15
 	count := int(limits.fields)
 	metadata := buffer[at:][:section_metadata_bytes(count)]
-	mem.zero_slice(metadata)
 	s^ = {
 		_self    = s,
 		_storage = buffer[:limits.decoded_field_bytes],
@@ -658,20 +653,9 @@ decoder_init :: proc(
 		return .Invalid_Config
 	}
 
-	wire, allocation := block_allocate(
-		allocator,
-		min(STAGE_INITIAL, int(limits.encoded_block_bytes)),
-		align_of(u8),
-	)
-
-	if allocation != nil {
-		return allocation
-	}
-
 	table: Table
 
 	if error := table_init(&table, limits.table_bytes, allocator); error != nil {
-		block_free(allocator, wire)
 		return error
 	}
 
@@ -682,7 +666,6 @@ decoder_init :: proc(
 		_self      = d,
 		_allocator = allocator,
 		_limits    = limits,
-		_wire      = wire,
 		_table     = table,
 	}
 
@@ -894,18 +877,10 @@ decoder_block :: proc(d: ^Decoder) -> []u8 {
 }
 
 decoder_wire_settle :: proc(d: ^Decoder) {
-	if len(d._wire) <= STAGE_INITIAL {
-		return
+	if len(d._wire) > STAGE_INITIAL {
+		block_free(d._allocator, d._wire)
+		d._wire = nil
 	}
-
-	wire, allocation := block_allocate(d._allocator, STAGE_INITIAL, align_of(u8))
-
-	if allocation != nil {
-		return
-	}
-
-	block_free(d._allocator, d._wire)
-	d._wire = wire
 }
 
 decoder_abort :: proc(d: ^Decoder) {

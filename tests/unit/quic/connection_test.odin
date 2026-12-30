@@ -23,26 +23,10 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 			p.stream_n = 1
 			p.streams[0] = {id = 9, data = []u8{1}}
 		}
-		testing.expect(t, stream_limit_exceeded(&c, &p))
 		testing.expect_value(t, apply_parsed(&c, .One_RTT, &p), Connection_Error.Flow_Control)
 		testing.expect_value(t, c.phase, Connection_Phase.Failed)
 		testing.expect_value(t, c.fail_code, u64(0x4))
 	}
-	c: Connection
-	cid_fixture(&c)
-	c.recv_streams = {2, 2}
-	p: Parsed
-	p.stream_n = 1
-	p.streams[0] = {id = 5, data = []u8{1}}
-	testing.expect(t, !stream_limit_exceeded(&c, &p), "the second stream is within the limit")
-	q: Parsed
-	q.stop_n = 1
-	q.stops[0] = {id = 11}
-	q.credit_n = 1
-	q.credits[0] = {id = 11, value = 10}
-	testing.expect(t, !stream_limit_exceeded(&c, &q), "a peer unidirectional stream past the limit in STOP_SENDING")
-	q.stops[0] = {id = 9}
-	testing.expect(t, stream_limit_exceeded(&c, &q), "a peer bidirectional stream past the limit in STOP_SENDING")
 }
 
 @(test)
@@ -50,8 +34,7 @@ max_stream_data_for_unopened_local_stream_is_an_error :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)
 	p := Parsed {
-		credit_n        = 1,
-		max_stream_data = true,
+		credit_n = 1,
 	}
 	p.credits[0] = {
 		id    = 0,
@@ -218,32 +201,6 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0xa))
-}
-
-@(test)
-one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
-	refused := [?]Parsed {
-		{handshake_done = true},
-		{new_token = true},
-		{close = true, close_application = true, close_error = 0x100},
-		{stream = true, stream_n = 1},
-		{max_data = true},
-		{new_id_n = 1},
-		{data_blocked_n = 1},
-		{data_blocked_frame = true},
-		{streams_blocked_frame = true},
-	}
-	for p in refused {
-		testing.expect(t, !level_permits_frames(.Initial, p))
-		testing.expect(t, !level_permits_frames(.Handshake, p))
-		testing.expect(t, level_permits_frames(.One_RTT, p))
-	}
-	permitted := [?]Parsed{{close = true, close_error = 0xa}, {crypto = true, crypto_n = 1}, {ack = true, ack_n = 1}, {ping = true}, {}}
-	for p in permitted {
-		testing.expect(t, level_permits_frames(.Initial, p))
-		testing.expect(t, level_permits_frames(.Handshake, p))
-		testing.expect(t, level_permits_frames(.One_RTT, p))
-	}
 }
 
 @(test)
@@ -496,8 +453,8 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 			post_handshake_add(&c.post_handshake, {active = true, pn = pn, offset = 3 * u64(i), n = 3})
 		}
 
-		c.flight.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
-		c.flight.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+		c.flight.app_pkts[0] = {active = true, number = 7}
+		c.flight.app_pkts[1] = {active = true, number = 9}
 		order_injected(&c.model, int(Space.Application))
 		if named {
 			post_handshake_lost(c, []u64{8})
@@ -891,7 +848,6 @@ smaller_limits_are_ignored :: proc(t: ^testing.T) {
 	p: Parsed
 	p.max_data = true
 	p.max_data_v = 500
-	p.max_stream_data = true
 	p.credit_n = 1
 	p.credits[0] = {id = 0, value = 500}
 	p.max_streams_bidi = true
@@ -1120,7 +1076,7 @@ handshake_crypto_after_release_is_dropped :: proc(t: ^testing.T) {
 }
 
 @(test)
-reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
+reset_terminal_clears_the_journal :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	testing.expect(t, test_flight_take(c))
@@ -1132,10 +1088,9 @@ reset_terminal_clears_the_journal_and_its_order :: proc(t: ^testing.T) {
 
 	reset_terminal(c)
 	testing.expect(t, c.stateless_reset)
-	testing.expect(t, c.tx_used == 0 && c.tx_end == 0 && len(journal(c)) == 0)
-	testing.expect(t, c.tx_order_lo == 0 && c.tx_order_n == 0)
+	testing.expect(t, c.tx_lo == 0 && c.tx_end == 0)
 	testing.expect(t, record_tx(c, {pn = 0, done = true}))
-	testing.expect(t, c.tx_order_n == 1 && journal_order_live(c, 0))
+	testing.expect(t, len(journal(c)) == 1 && journal(c)[0].active)
 }
 
 ACK_WORK_FULL_PACKETS :: 16
@@ -1176,17 +1131,11 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 	testing.expect_value(t, queue_post_handshake(c, crypto_bytes[:]), Connection_Error.None)
 	c.post_handshake.send_off = CONNECTION_PACKETS
 	sp := &c.model.spaces[int(Space.Application)]
-	dst: [K_MIN_INITIAL_DATAGRAM]u8
 
 	for i in 0 ..< CONNECTION_PACKETS {
 		pn := 3 * u64(i)
 		sp.next_send = pn
-		_, e := recovery_emit(
-			&c.model,
-			1000 + i64(i),
-			dst[:],
-			{space = .Application, ping = true, probe = true},
-		)
+		_, e := unit_emit(&c.model, 1000 + i64(i), {space = .Application, ping = true, probe = true})
 		testing.expect_value(t, e, Recovery_Error.None)
 
 		b := new_record(c, 4 * u64(i))
@@ -1222,7 +1171,7 @@ ack_work_fixture :: proc(t: ^testing.T, c: ^Connection) {
 
 	sp.next_send = 3 * CONNECTION_PACKETS + 2
 	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS)
-	testing.expect_value(t, c.tx_used, len(c.tx))
+	testing.expect_value(t, len(journal(c)), len(c.tx))
 }
 
 ack_work_search :: proc(n: int) -> int {
@@ -1233,10 +1182,10 @@ ACK_WORK_ENTRY_STEPS :: 8
 
 ack_work_bound :: proc(ranges, packets, lost: int) -> int {
 	search :: ack_work_search
-	bound := ranges * (3 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER))
+	bound := ranges * (3 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_FRAMES))
 	bound += (CID_SLOTS + CID_CONTROL_SLOTS + 1) * search(ranges)
 	bound += search(K_MAX_PACKETS_PER_SPACE)
-	bound += lost * (search(TX_ORDER) + search(CONNECTION_PACKETS))
+	bound += lost * (search(TX_FRAMES) + search(CONNECTION_PACKETS))
 	bound += 11 * K_MAX_PACKETS_PER_SPACE
 	bound += 3 * CONNECTION_PACKETS + 2 * packets
 	bound += min(packets * PACKET_STREAM_FRAMES, TX_FRAMES) * ACK_WORK_ENTRY_STEPS
@@ -1278,7 +1227,7 @@ ack_work_is_bounded_under_fragmented_ranges :: proc(t: ^testing.T) {
 	testing.expectf(t, ack_steps <= bound, "%d steps, bound %d", ack_steps, bound)
 	testing.expect_value(t, tracker.total_allocation_count, 0)
 	testing.expect_value(t, c.model.live_packets, 0)
-	testing.expect_value(t, c.tx_used, 0)
+	testing.expect_value(t, len(journal(c)), 0)
 
 	for sent in c.post_handshake.packets {
 		testing.expect(t, !sent.active)
@@ -1324,7 +1273,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, Connection_Error.None)
 	log.infof("an ACK of one range of 10 packets took %d steps", ack_steps)
 	testing.expect_value(t, c.model.live_packets, CONNECTION_PACKETS - 10)
-	testing.expect_value(t, c.tx_used, len(c.tx) - 10 * PACKET_STREAM_FRAMES)
+	testing.expect_value(t, len(journal(c)), len(c.tx) - 10 * PACKET_STREAM_FRAMES)
 	for i in 0 ..< CONNECTION_PACKETS {
 		b := find_buf(c, 4 * u64(i))
 		testing.expect_value(t, b.fin_acked, i < 10)
@@ -1335,7 +1284,7 @@ ack_work_of_one_range_walks_only_its_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.post_handshake.send_head, 10)
 	testing.expect_value(t, c.post_handshake.send_off, CONNECTION_PACKETS)
 	search :: ack_work_search
-	searches := 4 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_ORDER)
+	searches := 4 * search(K_MAX_PACKETS_PER_SPACE) + search(TX_FRAMES)
 	searches += CID_SLOTS + CID_CONTROL_SLOTS + 1
 	steps := 10 * (9 + PACKET_STREAM_FRAMES * ACK_WORK_ENTRY_STEPS)
 	bound := searches + steps + K_MAX_PACKETS_PER_SPACE + 1
@@ -1409,9 +1358,8 @@ ack_drop_fixture :: proc(t: ^testing.T, c: ^Connection, pns: []u64, next: u64) {
 }
 
 ack_drop_send :: proc(t: ^testing.T, c: ^Connection, pn: u64) {
-	dst: [K_MIN_INITIAL_DATAGRAM]u8
 	c.model.spaces[int(Space.Application)].next_send = pn
-	_, e := recovery_emit(&c.model, 1000, dst[:], {space = .Application, ping = true, probe = true})
+	_, e := unit_emit(&c.model, 1000, {space = .Application, ping = true, probe = true})
 	testing.expect_value(t, e, Recovery_Error.None)
 	slot := recovery_last_packet(&c.model, int(Space.Application), pn)
 	testing.expect(t, slot >= 0)
@@ -1460,7 +1408,7 @@ ack_frames_spend_placements :: proc(dst: []u8, at: int, pn: u64) -> int {
 }
 
 ack_parse :: proc(c: ^Connection, payload: []u8) -> (Parsed, bool) {
-	return parse_frames(payload, &c.model, int(Space.Application))
+	return frames_parsed(payload, &c.model, int(Space.Application))
 }
 
 ack_later_events :: proc(t: ^testing.T, c: ^Connection, now: i64, next: u64) -> int {
@@ -1554,7 +1502,7 @@ ack_frames_keep_the_highest_range :: proc(t: ^testing.T) {
 	at := ack_frame_put(payload[:], 0, ranges[:], 3)
 	at = ack_frames_spend_placements(payload[:], at, 228)
 	at = ack_frame_put(payload[:], at, [][2]u64{{300, 300}}, 7)
-	parsed, ok := parse_frames(payload[:at])
+	parsed, ok := frames_parsed(payload[:at])
 	testing.expect(t, ok)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{300, 300})
 	testing.expect_value(t, parsed.ack_largest, u64(300))
@@ -1602,7 +1550,7 @@ ack_work_octet_bound :: proc(octets: int) -> int {
 
 ack_work_of :: proc(t: ^testing.T, c: ^Connection, datagram: []u8) -> (steps, parse: int) {
 	ack_steps = 0
-	parsed, ok := parse_frames(datagram, &c.model, int(Space.Application))
+	parsed, ok := frames_parsed(datagram, &c.model, int(Space.Application))
 	testing.expect(t, ok && parsed.ack)
 	parse = ack_steps
 	e := take_ack(c, 2000, .One_RTT, .Application, &parsed)

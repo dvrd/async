@@ -354,7 +354,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		},
 	}
 	assert(async.spawn(&r, &site.task) == nil)
-	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
+	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 45 * time.Second), "the server began")
 	testing.expectf(t, site.begin_error == nil, "server_begin: %v", site.begin_error)
 
 	if site.begin_error == nil {

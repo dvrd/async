@@ -301,15 +301,26 @@ next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 }
 
 Tx_Packet :: struct {
-	pn, id, offset:                 u64,
-	n:                              u16,
-	active:                         bool,
-	fin, reset, credit, done, stop: bool,
-	max_data:                       bool,
-	max_streams:                    [2]bool,
-	data_blocked, stream_blocked:   bool,
-	streams_blocked:                [2]bool,
+	pn, id, offset:  u64,
+	n:               u16,
+	using flags:     Tx_Flags,
+	max_streams:     [2]bool,
+	streams_blocked: [2]bool,
 }
+
+Tx_Flags :: bit_field u16 {
+	active:         bool | 1,
+	fin:            bool | 1,
+	reset:          bool | 1,
+	credit:         bool | 1,
+	done:           bool | 1,
+	stop:           bool | 1,
+	max_data:       bool | 1,
+	data_blocked:   bool | 1,
+	stream_blocked: bool | 1,
+}
+
+#assert(size_of(Tx_Packet) == 32)
 
 send_direction :: proc(c: ^Connection, id: u64) -> bool {
 	if id >= u64(1) << 62 {
@@ -456,7 +467,7 @@ stream_account :: proc(c: ^Connection, b: ^Buf, octets: []u8) -> Connection_Erro
 	end := b.recv_base + u64(len(octets))
 	contiguous := end
 
-	if b.held[.Recv] > 0 {
+	if b.recv_held > 0 {
 		ahead := max(c.streams.window[.Recv] - len(octets), 0)
 		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, ahead, true))
 	}
@@ -536,11 +547,18 @@ stream_unique :: proc(
 	from: u64,
 	octets: []u8,
 ) -> (unique: int, same: bool) {
-	if b.held[.Recv] == 0 {
-		return len(octets), true
+	frontier := b.recv_base + u64(b.recv_n)
+	known := int(min(max(frontier, from) - from, u64(len(octets))))
+
+	if !win_same(c, b, .Recv, from, octets[:known]) {
+		return 0, false
 	}
 
-	for done := 0; done < len(octets); {
+	if b.recv_held == b.recv_n {
+		return len(octets) - known, true
+	}
+
+	for done := known; done < len(octets); {
 		block, at, count := win_segment(c, b, .Recv, from + u64(done), len(octets) - done)
 		unique += count
 
@@ -651,10 +669,11 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 
 	if lo <= frontier && end > frontier {
 		contiguous = end
-	}
 
-	if lo <= frontier && end > frontier && b.held[.Recv] > 0 {
-		contiguous += u64(win_run(c, b, .Recv, PRESENT, end, int(b.recv_base + window - end), true))
+		if b.recv_held > b.recv_n {
+			ahead := int(b.recv_base + window - end)
+			contiguous += u64(win_run(c, b, .Recv, PRESENT, end, ahead, true))
+		}
 	}
 
 	admitted := recovery_stream_receive_admit(
@@ -683,7 +702,10 @@ receive_stream :: proc(c: ^Connection, f: Stream_Frame) -> Connection_Error {
 	}
 
 	win_write(c, b, .Recv, lo, data)
-	win_set(c, b, .Recv, PRESENT, lo, len(data), true)
+	if lo > frontier {
+		win_set(c, b, .Recv, PRESENT, lo, len(data), true)
+	}
+
 	b.recv_held += unique
 	b.recv_n = int(contiguous - b.recv_base)
 	c.credit.delivered += contiguous - frontier
@@ -835,20 +857,22 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 }
 
 journal_lost :: proc(c: ^Connection, lost: []u64) {
-	for pn in lost {
-		k := journal_order_search(c, c.tx_order_lo, pn)
+	reached := c.tx_lo
 
-		for ; k < c.tx_order_n && c.tx_order_pn[k] == pn; k += 1 {
+	for pn in lost {
+		at := journal_search(c, c.tx_lo, pn)
+
+		for ; at < c.tx_end && c.tx[at].pn == pn; at += 1 {
 			ack_step()
-			if journal_order_live(c, k) {
-				t := &c.tx[c.tx_order_slot[k]]
-				mark_retry(c, t^)
-				journal_drop(c, t)
+			if c.tx[at].active {
+				mark_retry(c, c.tx[at])
+				c.tx[at].active = false
+				reached = max(reached, at + 1)
 			}
 		}
 	}
 
-	journal_trim(c)
+	journal_close(c, reached)
 	when ODIN_TEST {
 		assert(journal_unheld(c) == 0, "an entry of a lost packet was kept")
 	}
@@ -864,13 +888,13 @@ sync_tx :: proc(c: ^Connection) {
 	}
 
 	for &t in journal(c) {
-		if t.active && !packet_set_has(&held, t.pn) {
+		if !packet_set_has(&held, t.pn) {
 			mark_retry(c, t)
-			journal_drop(c, &t)
+			t.active = false
 		}
 	}
 
-	journal_trim(c)
+	journal_close(c, c.tx_end)
 }
 
 PACKET_SET_SLOTS :: 2 * CONNECTION_PACKETS
@@ -906,18 +930,14 @@ packet_set_has :: proc(set: ^Packet_Set, pn: u64) -> bool {
 }
 
 retry_oldest :: proc(c: ^Connection) {
-	best := max(u64)
+	entries := journal(c)
 
-	for t in journal(c) {
-		if t.active && t.pn < best {
-			best = t.pn
+	for t in entries {
+		if t.pn != entries[0].pn {
+			return
 		}
-	}
 
-	for t in journal(c) {
-		if t.active && t.pn == best {
-			mark_retry(c, t)
-		}
+		mark_retry(c, t)
 	}
 }
 
@@ -930,29 +950,28 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 
 	when ODIN_TEST {
 		expected := journal_acked_by_scan(c, p)
-		before := c.tx_used
+		before := len(journal(c))
 	}
 
-	at := c.tx_order_lo
+	at, reached := c.tx_lo, c.tx_lo
 
 	for ri := p.ack_n - 1; ri >= 0; ri -= 1 {
 		r := p.ack_ranges[ri]
 		assert(r[0] <= r[1])
 		assert(ri == p.ack_n - 1 || r[0] > p.ack_ranges[ri + 1][1])
-		at = journal_order_search(c, at, r[0])
+		at = journal_search(c, at, r[0])
 
-		for ; at < c.tx_order_n && c.tx_order_pn[at] <= r[1]; at += 1 {
+		for ; at < c.tx_end && c.tx[at].pn <= r[1]; at += 1 {
 			ack_step()
-			if journal_order_live(c, at) {
-				acknowledge_entry(c, &c.tx[c.tx_order_slot[at]])
-			}
+			acknowledge_entry(c, &c.tx[at])
+			reached = at + 1
 		}
 	}
 
-	journal_trim(c)
+	journal_close(c, reached)
 
 	when ODIN_TEST {
-		assert(before - c.tx_used == expected, "the order missed an acknowledged entry")
+		assert(before - len(journal(c)) == expected, "the journal missed an acknowledged entry")
 	}
 }
 
@@ -980,7 +999,7 @@ acknowledge_entry :: proc(c: ^Connection, t: ^Tx_Packet) {
 			b.fin_acked = true
 			b.fin_retry = false
 			win_clear(c, b, .Send)
-			b.send_base = b.reset_final
+			b.send_base = send_end(b)
 			b.n = 0
 			b.sent = 0
 			b.send_acked = 0
@@ -991,7 +1010,11 @@ acknowledge_entry :: proc(c: ^Connection, t: ^Tx_Packet) {
 		reap_mark(c, b)
 	}
 
-	journal_drop(c, t)
+	t.active = false
+}
+
+send_end :: proc(b: ^Buf) -> u64 {
+	return b.send_base + u64(b.n)
 }
 
 send_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> (fresh: int) {
@@ -1038,57 +1061,45 @@ send_frontier_open :: proc(c: ^Connection, b: ^Buf) -> bool {
 	return !win_bit(c, b, .Send, .Acked, b.send_base)
 }
 
-journal_order_search :: proc(c: ^Connection, at: int, pn: u64) -> int {
-	assert(at >= c.tx_order_lo && at <= c.tx_order_n)
-	lo, hi := at, c.tx_order_n
+journal :: proc(c: ^Connection) -> []Tx_Packet {
+	return c.tx[c.tx_lo:c.tx_end]
+}
+
+journal_search :: proc(c: ^Connection, at: int, pn: u64) -> int {
+	assert(at >= c.tx_lo && at <= c.tx_end)
+	lo, hi := at, c.tx_end
 
 	for lo < hi {
 		ack_step()
 		mid := lo + (hi - lo) / 2
 
-		if c.tx_order_pn[mid] < pn {
+		if c.tx[mid].pn < pn {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
 
-	assert(lo == c.tx_order_n || c.tx_order_pn[lo] >= pn)
 	return lo
 }
 
-journal_order_live :: proc(c: ^Connection, k: int) -> bool {
-	t := &c.tx[c.tx_order_slot[k]]
+journal_close :: proc(c: ^Connection, reached: int) {
+	assert(reached >= c.tx_lo && reached <= c.tx_end)
+	kept := reached
 
-	return t.active && t.pn == c.tx_order_pn[k]
-}
-
-journal_order_add :: proc(c: ^Connection, slot: int) {
-	assert(slot >= 0 && slot < len(c.tx))
-	assert(c.tx[slot].active)
-	pn := c.tx[slot].pn
-
-	if c.tx_order_n == len(c.tx_order_pn) {
-		kept := 0
-
-		for k in c.tx_order_lo ..< c.tx_order_n {
-			if journal_order_live(c, k) {
-				c.tx_order_pn[kept] = c.tx_order_pn[k]
-				c.tx_order_slot[kept] = c.tx_order_slot[k]
-				kept += 1
-			}
+	for at := reached - 1; at >= c.tx_lo; at -= 1 {
+		ack_step()
+		if c.tx[at].active {
+			kept -= 1
+			c.tx[kept] = c.tx[at]
 		}
-
-		assert(kept == c.tx_used - 1)
-		c.tx_order_lo = 0
-		c.tx_order_n = kept
 	}
 
-	n := c.tx_order_n
-	assert(n == c.tx_order_lo || c.tx_order_pn[n - 1] <= pn, "a packet numbered out of order")
-	c.tx_order_pn[n] = pn
-	c.tx_order_slot[n] = u16(slot)
-	c.tx_order_n = n + 1
+	c.tx_lo = kept
+
+	if c.tx_lo == c.tx_end {
+		c.tx_lo, c.tx_end = 0, 0
+	}
 }
 
 when ODIN_TEST {
@@ -1104,7 +1115,7 @@ when ODIN_TEST {
 		count := 0
 
 		for t in journal(c) {
-			count += 1 if t.active && !packet_set_has(&held, t.pn) else 0
+			count += 1 if !packet_set_has(&held, t.pn) else 0
 		}
 
 		return count
@@ -1116,7 +1127,7 @@ when ODIN_TEST {
 		count := 0
 
 		for t in journal(c) {
-			if t.active && acked_number(p, t.pn) {
+			if acked_number(p, t.pn) {
 				count += 1
 			}
 		}
@@ -1130,67 +1141,46 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 		return false
 	}
 
-	for w in 0 ..< len(c.tx_active) {
-		free := ~c.tx_active[w]
-
-		if free == 0 {
-			continue
-		}
-
-		i := w * 64 + int(intrinsics.count_trailing_zeros(free))
-		assert(i < len(c.tx), "the journal has room past its capacity")
-		slot := &c.tx[i]
-		assert(!slot.active)
-		slot^ = t
-		slot.active = true
-		c.tx_active[w] |= u64(1) << uint(i % 64)
-		c.tx_used += 1
-		c.tx_end = max(c.tx_end, i + 1)
-		journal_order_add(c, i)
-		return true
+	if c.tx_end == len(c.tx) {
+		c.tx_end = copy(c.tx, journal(c))
+		c.tx_lo = 0
 	}
 
-	unreachable()
+	assert(c.tx_end < len(c.tx), "the journal has room past its capacity")
+	assert(c.tx_end == c.tx_lo || c.tx[c.tx_end - 1].pn <= t.pn, "a packet numbered out of order")
+	c.tx[c.tx_end] = t
+	c.tx[c.tx_end].active = true
+	c.tx_end += 1
+
+	return true
 }
 
 PACKET_STREAM_FRAMES :: 8
 JOURNAL_PACKET_FRAMES :: 4
 TX_FRAMES :: CONNECTION_PACKETS * JOURNAL_PACKET_FRAMES
-TX_ORDER :: 2 * TX_FRAMES
 
-#assert(TX_FRAMES <= 1 << 16)
-#assert(TX_FRAMES % 64 == 0)
 #assert(PACKET_STREAM_FRAMES >= JOURNAL_PACKET_FRAMES)
 #assert(K_MAX_DATAGRAM < 1 << 16)
-#assert(size_of(Tx_Packet) == 40)
 
 Connection_Flight :: struct {
 	app_pkts:      [CONNECTION_PACKETS]Recovery_Packet,
 	tx:            [TX_FRAMES]Tx_Packet,
-	tx_order_pn:   [TX_ORDER]u64,
-	tx_order_slot: [TX_ORDER]u16,
 }
 
 FLOOR_PACKETS :: K_INITIAL_WINDOW_PACKETS
 FLOOR_FRAMES :: FLOOR_PACKETS * JOURNAL_PACKET_FRAMES
-FLOOR_ORDER :: FLOOR_FRAMES
 
 #assert(FLOOR_PACKETS >= 1)
 #assert(FLOOR_PACKETS < CONNECTION_PACKETS)
 #assert(FLOOR_FRAMES < TX_FRAMES)
-#assert(FLOOR_ORDER < TX_ORDER)
 #assert(
 	size_of(Connection_Floor) ==
-	FLOOR_PACKETS * size_of(Recovery_Packet) +
-		FLOOR_FRAMES * size_of(Tx_Packet) +
-		FLOOR_ORDER * (size_of(u64) + size_of(u16)),
+	FLOOR_PACKETS * size_of(Recovery_Packet) + FLOOR_FRAMES * size_of(Tx_Packet),
 )
 
 Connection_Floor :: struct {
 	app_pkts:      [FLOOR_PACKETS]Recovery_Packet,
 	tx:            [FLOOR_FRAMES]Tx_Packet,
-	tx_order_pn:   [FLOOR_ORDER]u64,
-	tx_order_slot: [FLOOR_ORDER]u16,
 }
 
 flight_wire :: proc(c: ^Connection) {
@@ -1203,16 +1193,10 @@ floor_address :: proc(c: ^Connection) {
 	assert(c.flight == nil)
 	c.model.packets[int(Space.Application)] = c.floor.app_pkts[:]
 	c.tx = c.floor.tx[:]
-	c.tx_order_pn = c.floor.tx_order_pn[:]
-	c.tx_order_slot = c.floor.tx_order_slot[:]
 }
 
 floor_clear :: proc(c: ^Connection) {
 	c.floor = {}
-
-	for &p in c.floor.app_pkts {
-		p.stream_slot = -1
-	}
 }
 
 flight_packets_take :: proc(m: ^Recovery) -> bool {
@@ -1298,23 +1282,14 @@ flight_adopt :: proc(c: ^Connection, flight: ^Connection_Flight) {
 	assert(raw_data(c.tx) == raw_data(c.floor.tx[:]))
 	assert(raw_data(c.model.packets[space]) == raw_data(c.floor.app_pkts[:]))
 	assert(c.model.packet_active[space] >> FLOOR_PACKETS == 0)
-	assert(c.tx_end <= FLOOR_FRAMES)
-	assert(c.tx_order_n <= FLOOR_ORDER)
 
 	copy(flight.app_pkts[:], c.floor.app_pkts[:])
-	for &p in flight.app_pkts[FLOOR_PACKETS:] {
-		p.stream_slot = -1
-	}
-
-	copy(flight.tx[:], c.floor.tx[:c.tx_end])
-	copy(flight.tx_order_pn[:], c.floor.tx_order_pn[:c.tx_order_n])
-	copy(flight.tx_order_slot[:], c.floor.tx_order_slot[:c.tx_order_n])
+	c.tx_end = copy(flight.tx[:], journal(c))
+	c.tx_lo = 0
 	floor_clear(c)
 	c.flight = flight
 	c.model.packets[space] = flight.app_pkts[:]
 	c.tx = flight.tx[:]
-	c.tx_order_pn = flight.tx_order_pn[:]
-	c.tx_order_slot = flight.tx_order_slot[:]
 }
 
 flight_silent :: proc(c: ^Connection) -> bool {
@@ -1349,7 +1324,7 @@ flight_demote :: proc(c: ^Connection) {
 	assert(!flight_earned(c))
 	assert(c.model.order_n[space] == 0, "a packet outlived the flight that held its record")
 	assert(c.model.packet_active[space] == 0, "a packet outlived the flight that held its record")
-	assert(c.tx_used == 0, "a journal entry outlived its packet")
+	assert(len(journal(c)) == 0, "a journal entry outlived its packet")
 
 	for p in c.flight.app_pkts {
 		assert(!p.active, "a record given back in use")
@@ -1363,7 +1338,7 @@ flight_demote :: proc(c: ^Connection) {
 flight_settle :: proc(c: ^Connection) {
 	if c.flight == nil { return }
 	if c.model.packet_active[int(Space.Application)] != 0 { return }
-	if c.tx_used > 0 { return }
+	if len(journal(c)) > 0 { return }
 
 	flight_give(c)
 }
@@ -1374,11 +1349,7 @@ flight_give :: proc(c: ^Connection) {
 	flight := c.flight
 	c.flight = nil
 	c.model.order_n[space] = 0
-	c.tx_active = {}
-	c.tx_end = 0
-	c.tx_used = 0
-	c.tx_order_lo = 0
-	c.tx_order_n = 0
+	c.tx_lo, c.tx_end = 0, 0
 	floor_clear(c)
 	floor_address(c)
 
@@ -1410,44 +1381,9 @@ flight_zero :: proc(flight: ^Connection_Flight) -> bool {
 	return true
 }
 
-journal :: proc(c: ^Connection) -> []Tx_Packet {
-	assert(c.tx_end >= 0 && c.tx_end <= len(c.tx))
-
-	return c.tx[:c.tx_end]
-}
-
-journal_drop :: proc(c: ^Connection, t: ^Tx_Packet) {
-	assert(t.active)
-	t.active = false
-	i := intrinsics.ptr_sub(t, &c.tx[0])
-	assert(i >= 0 && i < len(c.tx))
-	c.tx_active[i / 64] &~= u64(1) << uint(i % 64)
-	c.tx_used -= 1
-}
-
-journal_trim :: proc(c: ^Connection) {
-	for c.tx_end > 0 && !c.tx[c.tx_end - 1].active {
-		c.tx_end -= 1
-	}
-
-	for c.tx_order_lo < c.tx_order_n && !journal_order_live(c, c.tx_order_lo) {
-		c.tx_order_lo += 1
-	}
-
-	if c.tx_order_lo == c.tx_order_n {
-		c.tx_order_lo = 0
-		c.tx_order_n = 0
-	}
-}
-
 journal_clear :: proc(c: ^Connection) {
 	mem.zero_slice(c.tx)
-
-	c.tx_active = {}
-	c.tx_end = 0
-	c.tx_used = 0
-	c.tx_order_lo = 0
-	c.tx_order_n = 0
+	c.tx_lo, c.tx_end = 0, 0
 }
 
 send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
@@ -1505,7 +1441,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			pn := c.model.spaces[2].next_send
-			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 			if e != .None {
 				return amount, e, true
@@ -1564,7 +1500,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			pn := c.model.spaces[2].next_send
-			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 			if e != .None {
 				return amount, e, true
@@ -1601,13 +1537,28 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		attach_ack(c, &req, .Application, now)
-		frame := scratch_take()
+		frame, inside := packet_room(c, dst)
+
+		if !inside {
+			frame = scratch_take()
+		}
 
 		if frame == nil {
 			return 0, .Capacity, true
 		}
 
-		defer scratch_give(frame)
+		sealed := false
+
+		defer {
+			if !sealed {
+				crypto.zero_explicit(raw_data(frame), min(len(frame), c.max_datagram))
+			}
+
+			if !inside {
+				scratch_give(frame)
+			}
+		}
+
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 
 		if ok && limits {
@@ -1624,7 +1575,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		frames[0] = { slot = i, off = off, n = n, fin = fin, reset = reset }
 
 		if reset {
-			at, ok = encode_reset(frame[:], at, b.id, b.reset_final, b.reset_error)
+			at, ok = encode_reset(frame[:], at, b.id, send_end(b), b.reset_error)
 		} else {
 			if room := stream_frame_room(c, len(dst), at, b.id, b.send_base + u64(off)); n > room {
 				if room <= 0 {
@@ -1705,7 +1656,8 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		pn := c.model.spaces[2].next_send
-		amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+		amount, e := seal_and_emit(c, now, dst, req, frame[:at])
+		sealed = e == .None
 
 		if e != .None {
 			return amount, e, true
@@ -1732,7 +1684,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			)
 			assert(recorded, "a packet was sealed with no journal entry reserved for it")
 
-			win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
+			if sent.retry_pending {
+				win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
+			}
+
 			sent.sent = max(sent.sent, f.off + f.n)
 
 			if f.fin {
@@ -1877,7 +1832,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	at += 1
 	copy(frame[at:at + 8], c.path_responses.items[0].token[:])
 	at += 8
-	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if e == .None {
 		path_response_drop(&c.path_responses, 0)
@@ -1888,9 +1843,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 }
 
 journal_free :: proc(c: ^Connection) -> int {
-	assert(c.tx_used >= 0 && c.tx_used <= len(c.tx))
-
-	return len(c.tx) - c.tx_used
+	return len(c.tx) - len(journal(c))
 }
 
 journal_reserve :: proc(c: ^Connection, entries: int) -> bool {
@@ -1989,7 +1942,7 @@ send_connection_limits :: proc(
 	}
 
 	pn := c.model.spaces[2].next_send
-	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	n, e := seal_and_emit(c, now, dst, req, frame[:at])
 
 	if e != .None {
 		return n, e, true
@@ -2244,7 +2197,7 @@ stream_send_room :: proc(c: ^Connection, id: u64) -> int {
 			tail = (p.block - int((b.send_base + u64(b.n)) & u64(p.block - 1))) & (p.block - 1)
 		}
 
-		near = p.slots[.Send] if b.table[.Send] != nil else STREAM_NEAR_BLOCKS - b.held[.Send]
+		near = p.slots[.Send] if b.table[.Send] != nil else STREAM_NEAR_BLOCKS - int(b.held[.Send])
 	}
 
 	blocks := pool_spares(c, .Send)
@@ -2660,7 +2613,7 @@ win_table_due :: proc(c: ^Connection, b: ^Buf, d: Direction, hi: u64) -> bool {
 			return false
 		}
 
-		base, _ = win_base(b, d)
+		base = win_base(b, d)
 	}
 
 	return (hi - 1) >> p.shift >= (base >> p.shift) + STREAM_NEAR_BLOCKS
@@ -2688,14 +2641,14 @@ win_table_take :: proc(c: ^Connection, b: ^Buf, d: Direction, need: ^int, own: b
 		b.table[d] = ([^]u32)(raw_data(pool_block(p, entry)))
 	}
 
-	_, head := win_base(b, d)
+	head := int(b.head[d])
 
 	for at in 0 ..< STREAM_NEAR_BLOCKS {
-		b.table[d][at] = b.near[d][(head^ + at) % STREAM_NEAR_BLOCKS]
+		b.table[d][at] = b.near[d][(head + at) % STREAM_NEAR_BLOCKS]
 	}
 
 	b.near[d] = {}
-	head^ = 0
+	b.head[d] = 0
 
 	return true
 }
@@ -2703,8 +2656,7 @@ win_table_take :: proc(c: ^Connection, b: ^Buf, d: Direction, need: ^int, own: b
 win_table_drop :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 	assert(b.held[d] == 0)
 	p := &c.streams
-	_, head := win_base(b, d)
-	head^ = 0
+	b.head[d] = 0
 	table := b.table[d]
 
 	if table == nil {
@@ -2721,7 +2673,7 @@ win_table_drop :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 }
 
 win_hold :: proc(c: ^Connection, b: ^Buf, d: Direction, delta: int) -> (emptied: bool) {
-	b.held[d] += delta
+	b.held[d] += i32(delta)
 	assert(b.held[d] >= 0)
 
 	if b.held[d] > 0 {
@@ -2732,23 +2684,18 @@ win_hold :: proc(c: ^Connection, b: ^Buf, d: Direction, delta: int) -> (emptied:
 	return true
 }
 
-win_base :: #force_inline proc(b: ^Buf, d: Direction) -> (u64, ^int) {
-	if d == .Send {
-		return b.send_base, &b.send_head
-	}
-
-	return b.recv_base, &b.recv_head
+win_base :: #force_inline proc(b: ^Buf, d: Direction) -> u64 {
+	return b.send_base if d == .Send else b.recv_base
 }
 
 win_slot :: #force_inline proc(c: ^Connection, b: ^Buf, d: Direction, ring: []u32, k: u64) -> int {
-	base, head := win_base(b, d)
-	first := base >> c.streams.shift
+	first := win_base(b, d) >> c.streams.shift
 
 	if k < first || k - first >= u64(len(ring)) {
 		return -1
 	}
 
-	return (head^ + int(k - first)) % len(ring)
+	return (int(b.head[d]) + int(k - first)) % len(ring)
 }
 
 win_segment :: proc(
@@ -2898,9 +2845,8 @@ win_fill :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64, own := fals
 
 win_reach :: proc(c: ^Connection, b: ^Buf, d: Direction, hi: u64) -> bool {
 	p := &c.streams
-	base, _ := win_base(b, d)
 
-	return (hi - 1) >> p.shift < (base >> p.shift) + u64(p.slots[d])
+	return (hi - 1) >> p.shift < (win_base(b, d) >> p.shift) + u64(p.slots[d])
 }
 
 win_take :: proc(p: ^Stream_Pool, d: Direction, need: ^int, own: bool) -> u32 {
@@ -2913,7 +2859,7 @@ win_take :: proc(p: ^Stream_Pool, d: Direction, need: ^int, own: bool) -> u32 {
 win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 	p := &c.streams
 	ring := win_ring(c, b, d)
-	base, head := win_base(b, d)
+	base := win_base(b, d)
 
 	if len(ring) == 0 || to <= base {
 		return
@@ -2928,32 +2874,32 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 
 	for _ in 0 ..< int(steps) {
 		ack_step()
-		if ring[head^] != 0 {
-			pool_give(p, d, ring[head^], p.block)
-			ring[head^] = 0
+		head := int(b.head[d])
+
+		if ring[head] != 0 {
+			pool_give(p, d, ring[head], p.block)
+			ring[head] = 0
 
 			if win_hold(c, b, d, -1) {
 				return
 			}
 		}
 
-		head^ = (head^ + 1) % len(ring)
+		b.head[d] = i32((head + 1) % len(ring))
 	}
 }
 
 win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
-	_, head := win_base(b, d)
-
 	if b.held[d] == 0 {
 		assert(b.table[d] == nil)
-		head^ = 0
+		b.head[d] = 0
 		return
 	}
 
 	p := &c.streams
 	ring := win_ring(c, b, d)
-	base, _ := win_base(b, d)
-	first := head^
+	base := win_base(b, d)
+	first := int(b.head[d])
 	top := b.send_base + u64(b.n) if d == .Send else b.recv_written
 
 	for &entry, at in ring {
@@ -2981,6 +2927,24 @@ win_written :: proc(b: ^Buf, d: Direction, end: u64) {
 	if d == .Recv {
 		b.recv_written = max(b.recv_written, end)
 	}
+}
+
+win_same :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, octets: []u8) -> bool {
+	done := 0
+
+	for done < len(octets) {
+		block, at, count := win_segment(c, b, d, off + u64(done), len(octets) - done)
+
+		assert(block != nil, "octets that arrived are held")
+
+		if !slice.equal(block[at:][:count], octets[done:][:count]) {
+			return false
+		}
+
+		done += count
+	}
+
+	return true
 }
 
 win_write :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, src: []u8) {
@@ -3318,69 +3282,82 @@ Parsed_List :: enum u8 {
 	Data_Blocked,
 }
 
+Frame_Trait :: enum u8 {
+	Eliciting,
+	Nonprobing,
+	One_RTT_Only,
+}
+
+Frame_Traits :: bit_set[Frame_Trait; u8]
+
+frame_traits :: proc(kind: u8) -> Frame_Traits {
+	switch kind {
+	case 0x00:
+		return {}
+	case 0x01, 0x06:
+		return { .Eliciting, .Nonprobing }
+	case 0x02, 0x03, 0x1c:
+		return { .Nonprobing }
+	case 0x18, 0x1a, 0x1b:
+		return { .Eliciting, .One_RTT_Only }
+	case 0x1d:
+		return { .Nonprobing, .One_RTT_Only }
+	}
+
+	return { .Eliciting, .Nonprobing, .One_RTT_Only }
+}
+
 Parsed :: struct {
+	using head:   Parsed_Head,
+	new_ids:      [16]CID_Frame,
+	retire_ids:   [16]u64,
+	paths:        [16]Path_Frame,
+	streams:      [32]Stream_Frame,
+	credits:      [32]Credit_Frame,
+	cryptos:      [32]Crypto_Frame,
+	resets:       [32]Reset_Frame,
+	stops:        [32]Stop_Frame,
+	data_blocked: [32]u64,
+	ack_ranges:   [ACK_RANGES][2]u64,
+}
+
+Parsed_Head :: struct {
 	payload:                                       []u8,
 	rest:                                          [Parsed_List]int,
-	new_token:                                     bool,
-	new_ids:                                       [16]CID_Frame,
 	new_id_n:                                      int,
-	retire_ids:                                    [16]u64,
 	retire_id_n:                                   int,
-	paths:                                         [16]Path_Frame,
 	path_n:                                        int,
-	streams:                                       [32]Stream_Frame,
 	stream_n:                                      int,
-	credits:                                       [32]Credit_Frame,
 	credit_n:                                      int,
-	cryptos:                                       [32]Crypto_Frame,
 	crypto_n:                                      int,
-	resets:                                        [32]Reset_Frame,
 	reset_n:                                       int,
-	stops:                                         [32]Stop_Frame,
 	stop_n:                                        int,
-	data_blocked:                                  [32]u64,
 	data_blocked_n:                                int,
-	data_blocked_frame:                            bool,
-	streams_blocked_frame:                         bool,
-	control_eliciting:                             bool,
-	path_challenge:                                bool,
-	path_token:                                    [8]u8,
-	ack:                                           bool,
-	ack_ecn:                                       bool,
 	ecn_counts:                                    ECN_Counts,
-	ack_largest, ack_smallest:                     u64,
+	ack_largest:                                   u64,
 	ack_delay:                                     u64,
-	ack_ranges:                                    [ACK_RANGES][2]u64,
 	ack_n:                                         int,
 	ack_held:                                      ^Recovery,
 	ack_space:                                     int,
 	ack_below:                                     int,
 	ack_refuse:                                    [2]u64,
-	ack_refused:                                   bool,
 	ack_placed:                                    int,
-	max_stream_data:                               bool,
-	max_stream_id, max_stream_value:               u64,
-	max_streams_bidi, max_streams_uni:             bool,
 	max_streams_bidi_value, max_streams_uni_value: u64,
-	crypto:                                        bool,
-	crypto_off:                                    u64,
-	crypto_data:                                   []u8,
-	stream:                                        bool,
-	stream_id, stream_off:                         u64,
-	stream_data:                                   []u8,
-	fin:                                           bool,
-	reset:                                         bool,
-	reset_id, reset_final, reset_error:            u64,
-	stop:                                          bool,
-	stop_id, stop_error:                           u64,
-	max_data:                                      bool,
 	max_data_v:                                    u64,
+	close_error:                                   u64,
+	traits:                                        Frame_Traits,
+	new_token:                                     bool,
+	data_blocked_frame:                            bool,
+	ack:                                           bool,
+	ack_ecn:                                       bool,
+	ack_refused:                                   bool,
+	max_streams_bidi, max_streams_uni:             bool,
+	crypto:                                        bool,
+	max_data:                                      bool,
 	close:                                         bool,
 	close_application:                             bool,
-	close_error:                                   u64,
 	handshake_done:                                bool,
 	datagram:                                      bool,
-	ping:                                          bool,
 }
 
 ACK_RANGES :: 65
@@ -3752,22 +3729,15 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 }
 
 parse_frames :: proc(
+	parsed: ^Parsed,
 	src: []u8,
 	held: ^Recovery = nil,
 	space := 0,
 	refuse: [2]u64 = {},
-) -> (
-	parsed: Parsed,
-	ok: bool,
-) {
-	parsed.ack_held = held
-	parsed.ack_space = space
-	parsed.ack_refuse = refuse
-	if !parse_frames_into(&parsed, src) {
-		return { datagram = parsed.datagram }, false
-	}
+) -> bool {
+	parsed.head = { ack_held = held, ack_space = space, ack_refuse = refuse }
 
-	return parsed, true
+	return parse_frames_into(parsed, src)
 }
 
 parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) = nil) -> bool {
@@ -3782,13 +3752,14 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 		kind := src[at]
 
 		if kind == 0x00 {
-			at += 1
+			at = padding_end(src, at)
 			continue
 		}
 
+		parsed.traits += frame_traits(kind)
+
 		switch kind {
 		case 0x01:
-			parsed.ping = true
 			at += 1
 		case 0x02, 0x03:
 			at += 1
@@ -3856,7 +3827,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			if !parsed.ack || largest > parsed.ack_largest {
 				parsed.ack_delay = delay
 				parsed.ack_largest = largest
-				parsed.ack_smallest = largest - first
 			}
 
 			if kind == 0x03 {
@@ -3896,13 +3866,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Reset] == 0 {
 				parsed.rest[.Reset] = start
 			}
-
-			if !parsed.reset {
-				parsed.reset = true
-				parsed.reset_id = id
-				parsed.reset_error = app
-				parsed.reset_final = final
-			}
 		case 0x05:
 			at += 1
 			id, app: u64
@@ -3921,12 +3884,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.stop_n += 1
 			} else if parsed.rest[.Stop] == 0 {
 				parsed.rest[.Stop] = start
-			}
-
-			if !parsed.stop {
-				parsed.stop = true
-				parsed.stop_id = id
-				parsed.stop_error = app
 			}
 		case 0x06:
 			at += 1
@@ -3950,12 +3907,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.rest[.Crypto] = start
 			}
 
-			if !parsed.crypto {
-				parsed.crypto = true
-				parsed.crypto_off = off
-				parsed.crypto_data = data
-			}
-
+			parsed.crypto = true
 			at += int(n)
 		case 0x08 ..= 0x0f:
 			fin := kind & 0x01 != 0
@@ -3995,15 +3947,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Stream] == 0 {
 				parsed.rest[.Stream] = start
 			}
-
-			if !parsed.stream {
-				parsed.stream_id = id
-				parsed.stream_off = off
-				parsed.stream_data = data
-				parsed.fin = fin
-			}
-
-			parsed.stream = true
 		case 0x10:
 			at += 1
 			value: u64
@@ -4024,7 +3967,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			}
 
 			at += int(n)
-			parsed.control_eliciting = true
 		case 0x14, 0x16, 0x17:
 			at += 1
 			value: u64
@@ -4033,13 +3975,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				return false
 			}
 
-			if kind == 0x14 {
-				parsed.data_blocked_frame = true
-			} else {
-				parsed.streams_blocked_frame = true
-			}
-
-			parsed.control_eliciting = true
+			parsed.data_blocked_frame ||= kind == 0x14
 		case 0x15:
 			at += 1
 			id: u64
@@ -4059,8 +3995,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Data_Blocked] == 0 {
 				parsed.rest[.Data_Blocked] = start
 			}
-
-			parsed.control_eliciting = true
 		case 0x18:
 			at += 1
 			seq, prior: u64
@@ -4092,7 +4026,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			}
 
 			at += n + 16
-			parsed.control_eliciting = true
 		case 0x19:
 			at += 1
 			seq: u64
@@ -4107,8 +4040,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Retire_ID] == 0 {
 				parsed.rest[.Retire_ID] = start
 			}
-
-			parsed.control_eliciting = true
 		case 0x1a, 0x1b:
 			at += 1
 			if len(src) - at < 8 {
@@ -4127,13 +4058,7 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 				parsed.rest[.Path] = start
 			}
 
-			if !f.response {
-				parsed.path_challenge = true
-				parsed.path_token = f.token
-			}
-
 			at += 8
-			parsed.control_eliciting = true
 		case 0x11:
 			at += 1
 			id, value: u64
@@ -4153,10 +4078,6 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 			} else if parsed.rest[.Credit] == 0 {
 				parsed.rest[.Credit] = start
 			}
-
-			parsed.max_stream_data = true
-			parsed.max_stream_id = id
-			parsed.max_stream_value = value
 		case 0x12, 0x13:
 			at += 1
 			value: u64
@@ -4219,6 +4140,21 @@ parse_frames_into :: proc(parsed: ^Parsed, src: []u8, stop: Maybe(Parsed_List) =
 	return true
 }
 
+padding_end :: proc(src: []u8, from: int) -> int {
+	WORD :: size_of(u64)
+	at := from
+
+	for at + WORD <= len(src) && intrinsics.unaligned_load(cast(^u64)&src[at]) == 0 {
+		at += WORD
+	}
+
+	for at < len(src) && src[at] == 0 {
+		at += 1
+	}
+
+	return at
+}
+
 when ODIN_TEST {
 	@(thread_local)
 	frame_steps: int
@@ -4252,7 +4188,7 @@ walk_next :: proc(walk: ^Parsed_Walk, list: Parsed_List) -> bool {
 	spare := &walk.spare
 
 	if walk.chunk != spare {
-		spare^ = {}
+		spare.head = {}
 	}
 
 	parsed_lists_clear(spare)

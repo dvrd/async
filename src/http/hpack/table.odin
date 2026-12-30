@@ -2,10 +2,20 @@ package hpack
 
 import "core:mem"
 
-Table_Entry :: struct {
-	offset, name_size, value_size: u32,
-	facts:                         Field_Facts,
+Table_Entry_Place :: bit_field u32 {
+	offset:      u32  | 20,
+	token:       u8   | 8,
+	name_valid:  bool | 1,
+	value_valid: bool | 1,
 }
+
+Table_Entry :: struct {
+	using place:           Table_Entry_Place,
+	name_size, value_size: u32,
+}
+
+#assert(MAX_TABLE_BYTES <= 1 << 20)
+#assert(size_of(Table_Entry) == 12)
 
 Table :: struct {
 	_self:                                   ^Table,
@@ -260,7 +270,11 @@ table_ref :: #force_inline proc(table: ^Table, index: u64) -> (Table_Ref, bool) 
 	return {
 			name_size = int(entry.name_size),
 			value_size = int(entry.value_size),
-			facts = entry.facts,
+			facts = {
+				token = entry.token,
+				name_valid = entry.name_valid,
+				value_valid = entry.value_valid,
+			},
 			offset = int(entry.offset),
 		},
 		true
@@ -337,7 +351,17 @@ table_insert :: proc(table: ^Table, field: Field, facts := Field_Facts{}) -> Err
 		slot -= len(table._entries)
 	}
 
-	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size), facts }
+	table._entries[slot] = {
+		place      = {
+			offset      = u32(table._tail),
+			token       = facts.token,
+			name_valid  = facts.name_valid,
+			value_valid = facts.value_valid,
+		},
+		name_size  = u32(name_size),
+		value_size = u32(value_size),
+	}
+
 	table_write(table, field.name)
 	table_write(table, field.value)
 	table._count += 1

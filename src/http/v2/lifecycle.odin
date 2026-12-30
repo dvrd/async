@@ -52,11 +52,10 @@ Stream_Lifecycle :: struct {
 	close_wire_watermark:                                         u64,
 }
 
-LIFECYCLE_DISPOSAL_LIFETIMES :: 64
+LIFECYCLE_DISPOSAL_LIFETIMES :: 16
 
 Lifecycle_Disposal :: struct {
 	headers:        Headers_Owner,
-	body:           owned.Chunk,
 	buffer:         Owned_Buffer,
 	lifetimes:      [LIFECYCLE_DISPOSAL_LIFETIMES]^Stream_Lifetime,
 	lifetime_count: int,
@@ -85,7 +84,6 @@ lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
 	return(
 		d.lifetime_count > 0 ||
 		d.headers._pool != nil ||
-		owned.valid(&d.body) ||
 		owned.valid(&d.buffer.chunk) ||
 		d.retirement != nil \
 	)
@@ -97,7 +95,6 @@ lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
 	return(
 		d.lifetime_count > len(d.lifetimes) - 2 ||
 		d.headers._pool != nil ||
-		owned.valid(&d.body) ||
 		owned.valid(&d.buffer.chunk) ||
 		d.retirement != nil \
 	)
@@ -105,15 +102,14 @@ lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
 
 lifecycle_disposal_take :: proc(s: ^Connection_State, d: ^Lifecycle_Disposal) {
 	source := &s._lifecycle.disposal
-	d.headers, d.body, d.buffer = source.headers, source.body, source.buffer
+	d.headers, d.buffer = source.headers, source.buffer
 	d.retirement, d.lifetime_count = source.retirement, source.lifetime_count
 	copy(d.lifetimes[:d.lifetime_count], source.lifetimes[:source.lifetime_count])
-	source.headers, source.body, source.buffer = {}, {}, {}
+	source.headers, source.buffer = {}, {}
 	source.retirement, source.lifetime_count = nil, 0
 }
 
 lifecycle_disposal_destroy :: proc(d: ^Lifecycle_Disposal) {
-	owned.destroy(&d.body)
 	owned_buffer_destroy(&d.buffer)
 	_ = headers_owner_destroy(&d.headers)
 
@@ -1853,6 +1849,7 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	}
 
 	result := Lifecycle_Result{ used, step.status, step.reason, step.error }
+
 	lifecycle_disposal_finish(c)
 
 	when ODIN_TEST {
@@ -2787,8 +2784,6 @@ detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> h
 		return hpack.section_reset(section)
 	}
 
-	used := hpack.section_bytes_used(section)
-
 	if error := hpack.section_release(section); error != nil {
 		return error
 	}
@@ -2796,7 +2791,7 @@ detached_section_end :: proc(pool: ^Detached_Pool, slot: ^Header_Pool_Slot) -> h
 	if slot.borrowed != nil {
 		buffer := slot.borrowed
 		slot.borrowed = nil
-		source.give(source.user, buffer, used)
+		source.give(source.user, buffer, 0)
 	}
 
 	return nil

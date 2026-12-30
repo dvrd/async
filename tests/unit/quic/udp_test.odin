@@ -100,13 +100,13 @@ encode_transport_ack_adds_ecn_counts_once_marks_were_seen :: proc(t: ^testing.T)
 	frame: [64]u8
 	n, ok := encode_transport_ack(c, frame[:], 0, 2, 20, 10)
 	testing.expect(t, ok && frame[0] == 0x02)
-	parsed, pok := parse_frames(frame[:n])
+	parsed, pok := frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack && !parsed.ack_ecn)
 	c.ecn.receive_valid[2] = true
 	c.ecn.received[2] = {ect0 = 5, ect1 = 1, ce = 300}
 	n, ok = encode_transport_ack(c, frame[:], 0, 2, 20, 10, 7)
 	testing.expect(t, ok && frame[0] == 0x03)
-	parsed, pok = parse_frames(frame[:n])
+	parsed, pok = frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack_ecn)
 	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{5, 1, 300})
 	testing.expect_value(t, parsed.ack_largest, u64(20))
@@ -135,7 +135,7 @@ encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
 	frame: [ACK_FRAME_MAX]u8
 	n, ok := encode_transport_ack(c, frame[:], 0, 2, hi, lo)
 	testing.expect(t, ok)
-	parsed, pok := parse_frames(frame[:n])
+	parsed, pok := frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, 3)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{107, 109})
@@ -147,7 +147,7 @@ encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
 	c.ecn.received[2] = {ect0 = 1 << 61, ect1 = 1 << 61, ce = 1 << 61}
 	n, ok = encode_transport_ack(c, frame[:], 0, 2, 162, 162, 1 << 61)
 	testing.expect(t, ok)
-	parsed, pok = parse_frames(frame[:n])
+	parsed, pok = frames_parsed(frame[:n])
 	testing.expect(t, pok && parsed.ack_ecn)
 	testing.expect_value(t, parsed.ack_n, 32)
 	testing.expect_value(t, parsed.ack_ranges[31], [2]u64{100, 100})

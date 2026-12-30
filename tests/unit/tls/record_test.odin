@@ -776,3 +776,47 @@ record_open_reports_a_wire_shorter_or_longer_than_the_header :: proc(t: ^testing
 		testing.expect_value(t, err, Error(Record_Error.Record_Length_Mismatch))
 	}
 }
+
+@(test)
+record_of_parts_equals_the_record_of_their_octets :: proc(t: ^testing.T) {
+	secret: [32]u8
+	joined: [700]u8
+	for &octet, i in joined do octet = u8(i * 7)
+	parts := [][]u8{joined[:100], joined[100:100], joined[100:350], joined[350:351], joined[351:]}
+
+	for span in ([][2]int{{0, 700}, {0, 100}, {0, 99}, {99, 2}, {100, 250}, {349, 3}, {350, 1}, {699, 1}, {700, 0}, {0, 0}}) {
+		offset, size := span[0], span[1]
+		whole, pieces: Record_Protection
+		record_protection_init(&whole, .TLS_AES_128_GCM_SHA256, secret[:])
+		record_protection_init(&pieces, .TLS_AES_128_GCM_SHA256, secret[:])
+		expected, got: [800]u8
+		n, failed := engine_record_seal(&whole, expected[:], .Application_Data, joined[offset:][:size])
+		testing.expect_value(t, failed, nil)
+		m, refused := engine_record_seal_parts(&pieces, got[:], .Application_Data, parts, offset, size)
+		testing.expect_value(t, refused, nil)
+		testing.expectf(t, n == m && expected == got, "octets %d to %d differ", offset, offset + size)
+	}
+}
+
+@(test)
+record_of_parts_refuses_a_part_inside_its_own_room :: proc(t: ^testing.T) {
+	secret: [32]u8
+	state: Record_Protection
+	record_protection_init(&state, .TLS_AES_128_GCM_SHA256, secret[:])
+	body: [64]u8
+	room: [200]u8
+	parts := [][]u8{body[:], room[10:30], body[:32]}
+
+	for span in ([][2]int{{0, 65}, {64, 20}, {83, 33}, {0, 116}}) {
+		_, refused := engine_record_seal_parts(&state, room[:], .Application_Data, parts, span[0], span[1])
+		testing.expect_value(t, refused, Error(Record_Error.Overlapping_Buffers))
+	}
+
+	testing.expect(t, mem.check_zero(room[:]), "a refused record leaves its room as it was")
+	testing.expect_value(t, state.seq, 0)
+
+	for span in ([][2]int{{0, 64}, {84, 32}}) {
+		_, refused := engine_record_seal_parts(&state, room[:], .Application_Data, parts, span[0], span[1])
+		testing.expect_value(t, refused, nil)
+	}
+}
